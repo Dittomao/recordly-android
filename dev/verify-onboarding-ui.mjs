@@ -45,7 +45,7 @@ api.requestMediaPermission = async (device) => {
 };
 api.showRecordingHud = async () => { window.__tourTest.hud++; return { success: true }; };
 `;
-const stageNames = ["Record", "Focus", "Cut Room", "Ready"];
+const stageNames = ["Record", "Focus", "Cut Room", "Account", "Ready"];
 
 async function pageWithinViewport(page, locator, label) {
 	const rect = await locator.boundingBox();
@@ -94,16 +94,16 @@ try {
 			const primary = tour.getByRole("button", { name: "Get started", exact: true });
 			await pageWithinViewport(page, primary, "Get started");
 			assert((await primary.boundingBox()).height >= 44);
-			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 4");
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 5");
 			await page.keyboard.press("Escape");
 			await page.waitForTimeout(400);
 			assert(await tour.isVisible(), "Escape must not dismiss required onboarding");
-			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 4");
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 5");
 			for (const [index, name] of stageNames.entries()) {
 				assert.equal(await tour.locator(".cut-onboarding-stage").count(), 1);
 				assert.equal(await tour.locator(".cut-demo").count(), 1);
 				if (index > 0) {
-					assert.equal(await tour.locator(".cut-onboarding-count").textContent(), `${index + 1} / 4`);
+					assert.equal(await tour.locator(".cut-onboarding-count").textContent(), `${index + 1} / 5`);
 				}
 				await page.screenshot({ path: join(out, `tour-${index + 1}-${width}.png`), animations: "disabled" });
 				const overflow = await tour.evaluate((node) => {
@@ -116,7 +116,22 @@ try {
 					await tour.getByRole("button", { name: next, exact: true }).tap();
 					await page.waitForFunction((expected) =>
 						document.querySelector(".cut-onboarding-count")?.textContent === expected,
-					`${index + 2} / 4`);
+					`${index + 2} / 5`);
+				} else if (index === 3) {
+					// Account step: Google is unconfigured in this build, so the button
+					// is disabled but Continue must stay available (no trap).
+					const account = tour.locator(".cut-onboarding-account");
+					await account.waitFor();
+					const google = account.getByRole("button", { name: /Google/ });
+					await google.waitFor();
+					assert(await google.isDisabled(), "Google sign-in must be disabled when unconfigured");
+					await account.getByText("not available yet", { exact: false }).waitFor();
+					const accountContinue = tour.getByRole("button", { name: "Continue", exact: true });
+					assert(!(await accountContinue.isDisabled()),
+						"Unavailable Google sign-in must not trap onboarding");
+					await accountContinue.tap();
+					await page.waitForFunction(() =>
+						document.querySelector(".cut-onboarding-count")?.textContent === "5 / 5");
 				}
 			}
 			const ready = page.locator(".cut-onboarding-permissions");
@@ -136,7 +151,7 @@ try {
 			assert.equal(await page.evaluate(() => window.__tourTest.microphone), true);
 			await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 			await page.waitForTimeout(1000);
-			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "4 / 4",
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "5 / 5",
 				"Returning from system settings must not restart the tour");
 			await ready.getByRole("button", { name: "Turn on tap focus", exact: true }).tap();
 			await ready.getByText("On", { exact: true }).waitFor();
@@ -159,12 +174,12 @@ try {
 			assert.equal(await page.locator("[data-tapswoop-onboarding]").count(), 0, "Tour repeats on reload");
 			await page.evaluate(() => window.dispatchEvent(new Event("recordly:tapswoop-onboarding")));
 			await tour.waitFor();
-			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 4");
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 5");
 			assert.equal(await tour.getByRole("button", { name: "Skip", exact: true }).count(), 0);
 			await tour.getByRole("button", { name: "Get started", exact: true }).tap();
-			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "2 / 4");
+			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "2 / 5");
 			await tour.locator("[data-cut-back]").tap();
-			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "1 / 4");
+			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "1 / 5");
 			await page.reload();
 			await page.locator(".cut-dashboard").waitFor();
 			await page.waitForTimeout(1100);
@@ -175,7 +190,7 @@ try {
 			await settings.getByRole("tab", { name: "Dev", exact: true }).tap();
 			await settings.getByRole("button", { name: "Take the tour", exact: true }).tap();
 			await tour.waitFor();
-			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 4");
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 5");
 			assert.equal(await tour.getByRole("button", { name: "Skip", exact: true }).count(), 0);
 			await page.reload();
 			await page.locator(".cut-dashboard").waitFor();

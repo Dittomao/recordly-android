@@ -172,7 +172,15 @@ try {
 			assert.equal(await face.evaluate((node) => getComputedStyle(node).transitionDuration.split(", ")[0]), "0.3s");
 			await home.getByText("Metro walkthrough", { exact: true }).waitFor();
 			await home.locator(".cut-project-row img").first().waitFor();
+			// Home keeps search in the Library navigation sheet so the tab strip,
+			// rows and bottom bar stay identical to the approved layout. Opening
+			// it must expose the same searchbox.
+			await home.getByRole("button", { name: "Library navigation", exact: true }).tap();
+			const searchDrawer = page.getByRole("dialog", { name: "Library navigation", exact: true });
+			await searchDrawer.getByRole("button", { name: "Search library", exact: true }).tap();
+			await searchDrawer.waitFor({ state: "detached" });
 			const search = home.getByRole("searchbox", { name: "Find in library" });
+			await search.waitFor();
 			await search.fill("Settings");
 			await home.getByText("Settings guide", { exact: true }).waitFor();
 			assert.equal(await home.getByText("Metro walkthrough", { exact: true }).count(), 0,
@@ -204,6 +212,7 @@ try {
 			await home.getByText("Clock tutorial.mp4", { exact: true }).waitFor();
 			await home.getByRole("button", { name: "Projects", exact: true }).tap();
 			await home.getByText("Metro walkthrough", { exact: true }).waitFor();
+			await page.waitForTimeout(260); // let the section entry fade finish
 			await page.screenshot({ path: join(out, `home-${width}.png`) });
 			if (width === 390) {
 				await home.getByRole("button", { name: "Library navigation", exact: true }).tap();

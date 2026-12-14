@@ -931,7 +931,11 @@ class ProjectStore(
         const val DEFAULT_WALLPAPER_PATH = "/wallpapers/tahoe-light.jpg"
         val PADDING_SIDES = arrayOf("top", "bottom", "left", "right")
 
-        /** Sidecars `discardFiles.ts` removes beside a source recording. */
+        /**
+         * Files removed beside a source recording. The first eight mirror
+         * `discardFiles.ts`; the camera track and its hints are added because
+         * `belongsToRecording` already treats them as part of the same take.
+         */
         val SOURCE_SIDECAR_SUFFIXES = arrayOf(
             ".recording-diagnostics.json",
             ".recordly-session.json",
@@ -941,6 +945,11 @@ class ProjectStore(
             ".mic.wav",
             ".system.wav.json",
             ".mic.wav.json",
+            // The front-camera track and its placement hints are part of the
+            // take (`belongsToRecording` in NativeBridge agrees): leaving them
+            // behind would orphan a playable file in the library.
+            "-webcam.mp4",
+            "-webcam.json",
         )
         val PNG_SIGNATURE = byteArrayOf(
             0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,

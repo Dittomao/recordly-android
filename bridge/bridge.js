@@ -167,7 +167,24 @@
 	}
 
 	var DEV_DEFAULTS = {
-		/* auth storage — dev keeps it in memory via localStorage */
+		/* Firebase (Android-only): unconfigured in browser/dev, so auth and
+		 * analytics stay inert and onboarding uses its fallback path. */
+		getFirebaseConfig: function () {
+			return { configured: false, analyticsConfigured: false };
+		},
+		getAuthUser: function () {
+			return null;
+		},
+		googleSignIn: function () {
+			return { success: false, error: "unconfigured" };
+		},
+		authSignOut: function () {
+			return { success: true };
+		},
+		logAnalyticsEvent: function () {
+			return { success: true };
+		},
+		/* auth storage - dev keeps it in memory via localStorage */
 		authStorageAvailable: function () {
 			return true;
 		},
@@ -520,7 +537,7 @@
 	var METHOD_NAMES = [
 	"ackAuthCallbackUrl", "appendExportDiagnostic", "appendRecordingFileStream",
 	"authStorageAvailable", "authStorageGetItem", "authStorageMigrate",
-	"authStorageRemoveItem", "authStorageSetItem", "cacheProjectThumbnail",
+	"authStorageRemoveItem", "authStorageSetItem", "authSignOut", "cacheProjectThumbnail",
 	"cancelCountdown", "cancelGifOptimization", "cancelRecordingImport",
 	"capturePickerReady", "checkForAppUpdates", "chooseRecordingsDirectory",
 	"clearCurrentVideoPath", "closeExportStream", "closeOnboardingWindow",
@@ -537,6 +554,7 @@
 	"generateAutoCaptions",
 	"generateWallpaperThumbnail", "getAccessibilityPermissionStatus",
 	"getActiveCountdown", "getAnnouncements", "getAppSetting",
+	"getAuthUser", "getFirebaseConfig",
 	"getAppSettingWithStatus", "getAppVersion", "getApplicationPreferences",
 	"getAssetBasePath", "getAutomaticUpdateDownloadsEnabled", "getCaptionModelStatus",
 	"getCapturePickerContext", "getCountdownDelay", "getCurrentRecordingSession",
@@ -553,6 +571,7 @@
 	"getScreenRecordingPermissionStatus", "getSelectedSource", "getShortcuts",
 	"getSources", "getSystemCursorAssets", "getUpdateStatusSummary",
 	"getVideoAudioFallbackPaths", "getWhisperSmallModelStatus", "getWindowChrome",
+	"googleSignIn",
 	"hideOsCursor", "hudOverlayClose", "hudOverlayDrag", "hudOverlayHide",
 	"hudOverlayRendererReady", "hudOverlaySetIgnoreMouse",
 	"hudOverlaySetInteractiveBounds", "hudOverlaySetSourceSelectionActive",
@@ -560,6 +579,7 @@
 	"installDownloadedUpdate", "isNativeWindowsCaptureAvailable",
 	"isWindowFullscreen", "listAssetDirectory", "listProjectFiles", "listRecordings",
 	"listReleaseVersions", "loadCurrentProjectFile", "loadProjectFile",
+	"logAnalyticsEvent",
 	"muxExportedVideoAudio", "muxExportedVideoAudioFromPath",
 	"muxNativeWindowsRecording", "nativeStaticLayoutExport",
 	"nativeStaticLayoutExportCancel", "nativeVideoExportCancel",
@@ -611,6 +631,10 @@
 		getAppSetting: true,
 		getAppSettingWithStatus: true,
 		setAppSetting: true,
+		// Android-only Firebase surface: the auth hook reads both synchronously
+		// at startup to learn configuration and any restored session.
+		getAuthUser: true,
+		getFirebaseConfig: true,
 	};
 
 	/**

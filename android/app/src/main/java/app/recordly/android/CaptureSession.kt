@@ -16,6 +16,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns the one screen-capture session the app can have at a time.
@@ -58,6 +59,11 @@ object CaptureSession {
     @Volatile
     var phase: Phase = Phase.IDLE
         private set
+
+    /** Incremented per take (under [lock]); stale async work checks it. */
+    private var takeGeneration = 0
+
+    private val fallbackStopScheduled = AtomicBoolean(false)
 
     /** The finished file of the last capture, for recovery paths. */
     @Volatile
@@ -124,6 +130,12 @@ object CaptureSession {
          * MediaProjection consent from a background activity.
          */
         val bringAppToFront: (() -> Unit)? = null,
+        /**
+         * Camera permission prompt for the bubble toggle in the recorder
+         * setup. Completes with the system answer; null when no activity
+         * is attached, in which case the toggle simply stays off.
+         */
+        val requestCameraPermission: (() -> CompletableFuture<Boolean>)? = null,
     )
 
     @Volatile
@@ -147,7 +159,11 @@ object CaptureSession {
         this.hooks = hooks
     }
 
-    fun detach() {
+    fun detach(expected: Hooks? = null) {
+        // Activity recreation attaches the new instance's hooks before the
+        // old instance is destroyed; an unguarded detach from the old
+        // instance would clear the live hooks and every later start fails.
+        if (expected != null && hooks !== expected) return
         hooks = null
         // An activity destroyed mid-dialog will never deliver a result.
         finishStart(failure("The app left the foreground before capture started"))
@@ -179,6 +195,10 @@ object CaptureSession {
     fun isRecording(): Boolean = phase == Phase.RECORDING || phase == Phase.PAUSED
 
     fun isStarting(): Boolean = synchronized(lock) { pendingStart != null }
+
+    /** Setup-side camera permission request (bubble toggle). */
+    fun requestCameraPermissionNow(): CompletableFuture<Boolean>? =
+        hooks?.requestCameraPermission?.invoke()
 
     // ------------------------------------------------------------------ //
     // Start
@@ -347,7 +367,19 @@ object CaptureSession {
 
     /** The service is encoding; the start request is satisfied. */
     fun onCaptureStarted(microphoneActive: Boolean = false) {
-        phase = Phase.RECORDING
+        val duplicate = synchronized(lock) {
+            if (phase == Phase.RECORDING || phase == Phase.PAUSED) {
+                true
+            } else {
+                phase = Phase.RECORDING
+                takeGeneration++
+                false
+            }
+        }
+        if (duplicate) {
+            Log.w(TAG, "duplicate capture-started callback ignored")
+            return
+        }
         finishStart(JSONObject().apply {
             put("success", true)
             put("microphoneActive", microphoneActive)
@@ -358,7 +390,20 @@ object CaptureSession {
 
     /** The service could not start capture, with a message for the user. */
     fun onCaptureFailed(message: String) {
-        phase = Phase.IDLE
+        val ignoreForFinalizing = synchronized(lock) {
+            if (phase == Phase.FINALIZING) {
+                true
+            } else {
+                phase = Phase.IDLE
+                false
+            }
+        }
+        if (ignoreForFinalizing) {
+            // A late start failure must not clobber the pending stop of a
+            // take that is already finalizing successfully.
+            Log.w(TAG, "capture failure ignored during finalization: $message")
+            return
+        }
         finishStart(failure(message))
         finishStop(failure(message))
         emit(EVENT_RECORDING_STATE, JSONObject().put("recording", false))
@@ -369,7 +414,7 @@ object CaptureSession {
             pendingMicrophone = false
             pendingStart.also { pendingStart = null }
         } ?: return
-        if (!result.optBoolean("success", false)) {
+        if (!result.optBoolean("success", false) && !result.optBoolean("canceled", false)) {
             notifyUser(result.optString("error", "Could not start the recording"))
         }
         future.complete(result)
@@ -389,7 +434,9 @@ object CaptureSession {
             Log.w(TAG, "pause was refused by the capture service (phase=$phase)")
             return failure("Could not pause the screen recording")
         }
-        phase = Phase.PAUSED
+        synchronized(lock) {
+            if (phase == Phase.RECORDING) phase = Phase.PAUSED
+        }
         Log.i(TAG, "paused")
         return JSONObject().put("success", true)
     }
@@ -404,7 +451,9 @@ object CaptureSession {
             Log.w(TAG, "resume failed: $error (phase=$phase)")
             return failure(error)
         }
-        phase = Phase.RECORDING
+        synchronized(lock) {
+            if (phase == Phase.PAUSED) phase = Phase.RECORDING
+        }
         Log.i(TAG, "resumed")
         return JSONObject().put("success", true)
     }
@@ -578,12 +627,29 @@ object CaptureSession {
      * notification and the file forever.
      */
     private fun scheduleFallbackStop() {
-        finalizer.execute {
-            Thread.sleep(FALLBACK_STOP_DELAY_MS)
-            if (isRecording()) {
-                Log.i(TAG, "renderer did not stop capture; finalizing directly")
-                runCatching { stop() }
+        if (!fallbackStopScheduled.compareAndSet(false, true)) return
+        val generation = synchronized(lock) { takeGeneration }
+        try {
+            finalizer.execute {
+                try {
+                    Thread.sleep(FALLBACK_STOP_DELAY_MS)
+                    val staleTake = synchronized(lock) { takeGeneration != generation }
+                    if (!staleTake && isRecording()) {
+                        Log.i(TAG, "renderer did not stop capture; finalizing directly")
+                        // Non-blocking: the blocking stop() timeout must not
+                        // occupy the sole finalizer thread (it also runs the
+                        // consent watchdog) while a long join completes.
+                        stopAsync()
+                    }
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } finally {
+                    fallbackStopScheduled.set(false)
+                }
             }
+        } catch (error: Throwable) {
+            fallbackStopScheduled.set(false)
+            Log.w(TAG, "fallback stop could not be scheduled", error)
         }
     }
 

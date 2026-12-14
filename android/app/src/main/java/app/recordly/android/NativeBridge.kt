@@ -1,23 +1,44 @@
 package app.recordly.android
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
 import android.webkit.JavascriptInterface
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.firebase.auth.AuthResult
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.GoogleAuthProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The native half of `window.electronAPI`.
@@ -56,6 +77,10 @@ class NativeBridge(
         { CompletableFuture.completedFuture(false) },
 ) {
     private val appContext: Context = context.applicationContext
+    /** The creating activity, for system UI (the Google account picker) that
+     *  needs an Activity context. The bridge is created per activity in
+     *  MainActivity, so this reference dies with the WebView surface. */
+    private val hostActivity: Activity? = context as? Activity
     private val settings = SettingsStore(context)
     private val projects = ProjectStore(
         context = context,
@@ -190,6 +215,176 @@ class NativeBridge(
         projects.setCurrentPath(null)
     }
 
+    /** True while one picker + Firebase exchange is in flight (single-flight). */
+    private val googleSignInInFlight = AtomicBoolean(false)
+
+    /**
+     * Native Google sign-in: Credential Manager shows the system account
+     * picker, then the ID token is exchanged with Firebase Auth. Runs on the
+     * main dispatcher (the picker needs the activity) and completes the
+     * returned future the bridge awaits. Error codes are small and stable —
+     * the renderer maps them to copy: cancelled, nocredential, unconfigured,
+     * noactivity, busy, unsupported-provider, network, failed.
+     */
+    private fun googleSignInAsync(): CompletableFuture<Any?> {
+        val future = CompletableFuture<Any?>()
+        fun failure(code: String): JSONObject =
+            JSONObject().put("success", false).put("error", code)
+        fun failureCodeFor(error: Throwable): String {
+            val authError = error as? FirebaseAuthException ?: return "failed"
+            return when (authError.errorCode) {
+                "ERROR_OPERATION_NOT_ALLOWED" -> "unsupported-provider"
+                "ERROR_NETWORK_REQUEST_FAILED" -> "network"
+                "ERROR_INVALID_API_KEY", "ERROR_APP_NOT_AUTHORIZED" -> "unconfigured"
+                else -> "failed"
+            }
+        }
+        if (!googleSignInInFlight.compareAndSet(false, true)) {
+            future.complete(failure("busy"))
+            return future
+        }
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                val activity = hostActivity
+                if (activity == null || activity.isFinishing || activity.isDestroyed) {
+                    future.complete(failure("noactivity"))
+                    return@launch
+                }
+                val auth = FirebaseHost.auth(appContext)
+                val webClientId = FirebaseHost.webClientId.takeIf { it.isNotBlank() }
+                if (auth == null || webClientId == null) {
+                    future.complete(failure("unconfigured"))
+                    return@launch
+                }
+                val nonceRaw = UUID.randomUUID().toString()
+                val nonceHash = MessageDigest.getInstance("SHA-256")
+                    .digest(nonceRaw.toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+                val option = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(webClientId)
+                    .setNonce(nonceHash)
+                    .build()
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(option)
+                    .build()
+                val response = try {
+                    CredentialManager.create(activity).getCredential(activity, request)
+                } catch (error: GetCredentialCancellationException) {
+                    future.complete(failure("cancelled"))
+                    return@launch
+                } catch (error: NoCredentialException) {
+                    future.complete(failure("nocredential"))
+                    return@launch
+                } catch (error: GetCredentialException) {
+                    Log.w(TAG, "credential request failed", error)
+                    future.complete(failure("failed"))
+                    return@launch
+                }
+                val credential = response.credential
+                if (credential !is CustomCredential ||
+                    credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    future.complete(failure("failed"))
+                    return@launch
+                }
+                val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                if (activity.isFinishing || activity.isDestroyed) {
+                    future.complete(failure("noactivity"))
+                    return@launch
+                }
+                val authResult = try {
+                    suspendCancellableCoroutine<AuthResult> { continuation ->
+                        auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+                            .addOnCompleteListener { task ->
+                                if (!continuation.isActive) return@addOnCompleteListener
+                                try {
+                                    if (task.isSuccessful) {
+                                        val result = task.result
+                                        if (result != null) {
+                                            continuation.resume(result)
+                                        } else {
+                                            continuation.resumeWithException(
+                                                IllegalStateException("sign-in failed"),
+                                            )
+                                        }
+                                    } else {
+                                        continuation.resumeWithException(
+                                            task.exception ?: IllegalStateException("sign-in failed"),
+                                        )
+                                    }
+                                } catch (listenerError: Throwable) {
+                                    if (continuation.isActive) {
+                                        continuation.resumeWithException(listenerError)
+                                    }
+                                }
+                            }
+                    }
+                } catch (error: Exception) {
+                    val originalCode = (error as? FirebaseAuthException)?.errorCode
+                    Log.w(TAG, "Firebase sign-in failed (${originalCode ?: "failed"})", error)
+                    future.complete(failure(failureCodeFor(error)))
+                    return@launch
+                }
+                val user = authResult.user
+                if (user == null) {
+                    future.complete(failure("failed"))
+                    return@launch
+                }
+                future.complete(
+                    JSONObject()
+                        .put("success", true)
+                        .put("user", FirebaseHost.userJson(user))
+                        .put("isNewUser", authResult.additionalUserInfo?.isNewUser ?: false),
+                )
+            } catch (error: Throwable) {
+                val originalCode = (error as? FirebaseAuthException)?.errorCode
+                Log.w(TAG, "googleSignIn failed (${originalCode ?: "failed"})", error)
+                future.complete(failure(failureCodeFor(error)))
+            } finally {
+                googleSignInInFlight.set(false)
+            }
+        }
+        return future
+    }
+
+    /** One Firebase Analytics event. Names/params are re-validated here so a
+     *  renderer bug can never send reserved or malformed measurements. */
+    private fun logAnalyticsEvent(args: JSONArray): JSONObject {
+        val analytics = FirebaseHost.analytics(appContext)
+            ?: return JSONObject().put("success", false).put("error", "unconfigured")
+        val namePattern = Regex("^[A-Za-z][A-Za-z0-9_]{0,39}$")
+        fun reserved(value: String): Boolean =
+            value.startsWith("firebase_", ignoreCase = true) ||
+                value.startsWith("google_", ignoreCase = true) ||
+                value.startsWith("ga_", ignoreCase = true)
+        val name = args.optString(0, "")
+        if (!namePattern.matches(name) || reserved(name)) {
+            return JSONObject().put("success", false).put("error", "invalid")
+        }
+        val bundle = Bundle()
+        val params = args.optJSONObject(1)
+        if (params != null) {
+            val keys = params.keys()
+            var count = 0
+            while (keys.hasNext() && count < 25) {
+                val key = keys.next()
+                if (!namePattern.matches(key) || reserved(key)) continue
+                when (val value = params.opt(key)) {
+                    is String -> bundle.putString(key, value.take(100))
+                    is Boolean -> bundle.putString(key, value.toString())
+                    is Int -> bundle.putLong(key, value.toLong())
+                    is Long -> bundle.putLong(key, value)
+                    is Double -> if (value.isFinite()) bundle.putDouble(key, value) else continue
+                    else -> continue
+                }
+                count++
+            }
+        }
+        analytics.logEvent(name, bundle)
+        return JSONObject().put("success", true)
+    }
+
     // ------------------------------------------------------------------ //
     // Sync surface — four preload methods plus Android transport metadata
     // ------------------------------------------------------------------ //
@@ -197,6 +392,10 @@ class NativeBridge(
     private fun dispatchSync(method: String, args: JSONArray): Any? = when (method) {
         // The shim reads this once to authorize /media and export requests.
         "getBridgeToken" -> tokenProvider()
+        // Android-only Firebase surface (see scripts/check-parity.mjs): the
+        // auth hook reads configuration and any restored session synchronously.
+        "getFirebaseConfig" -> FirebaseHost.configJson()
+        "getAuthUser" -> FirebaseHost.auth(appContext)?.currentUser?.let { FirebaseHost.userJson(it) }
         // The native recorder uses Android's default audio routing. Publishing
         // this device avoids a WebView getUserMedia prompt just to label the
         // microphone picker; recording permission is requested on capture start.
@@ -326,7 +525,13 @@ class NativeBridge(
             }
             JSONObject().apply {
                 put("success", true)
-                put("webcamPath", JSONObject.NULL)
+                // JSON null, never the string "null": `optString` renders a
+                // JSONObject.NULL as the literal text "null", which a caller
+                // would treat as a real camera path.
+                put(
+                    "webcamPath",
+                    currentSession?.let { usableString(it, "webcamPath") } ?: JSONObject.NULL,
+                )
             }
         }
 
@@ -353,14 +558,49 @@ class NativeBridge(
         "setCurrentRecordingSession" -> {
             val session = args.optJSONObject(0)
             val options = args.optJSONObject(1)
-            val video = session?.optString("videoPath")?.takeIf { it.isNotEmpty() }
-                ?.let { resolveMediaArg(it) }
+            val video = usableString(session, "videoPath")?.let { resolveMediaArg(it) }
             currentVideo = video
-            currentSession = session?.let {
-                JSONObject(it.toString()).apply {
+            currentSession = session?.let { supplied ->
+                JSONObject(supplied.toString()).apply {
                     // Keep the field set even when only a path was resolvable, so
                     // the editor never reads a half-populated session.
-                    put("videoPath", video?.path ?: optString("videoPath", ""))
+                    put("videoPath", video?.path ?: usableString(supplied, "videoPath") ?: "")
+                    if (video != null) {
+                        // `setCurrentVideoPath` opened this take and discovered its
+                        // sibling `<stem>-webcam.mp4`; the renderer's own session
+                        // calls know nothing about a native camera track. So:
+                        //   - a path the caller names wins (and must still exist);
+                        //   - an explicitly empty/null path means the caller cleared
+                        //     it and is honoured;
+                        //   - a session that never mentions the camera is filled in
+                        //     from the take's sidecar.
+                        val mentionsWebcam = supplied.has("webcamPath")
+                        val named = usableString(supplied, "webcamPath")
+                            ?.let { resolveMediaArg(it) }
+                        val hints = webcamSessionFields(video)
+                        val discovered = if (mentionsWebcam) null else {
+                            usableString(hints, "webcamPath")?.let { File(it) }
+                        }
+                        val webcam = named ?: discovered
+                        if (webcam != null) {
+                            put("webcamPath", webcam.path)
+                            // Placement hints (offset, shape, position, size) the
+                            // caller left out come from the sidecar. A named track
+                            // keeps the caller's numbers; a discovered one replaces
+                            // them, because they described a camera it did not record.
+                            for (key in WEBCAM_HINT_KEYS) {
+                                val missing = !has(key) || get(key) == JSONObject.NULL
+                                if (missing || named == null) {
+                                    if (hints.has(key)) put(key, hints.get(key))
+                                }
+                            }
+                            if (!has("timeOffsetMs")) put("timeOffsetMs", 0L)
+                        } else if (has("webcamPath")) {
+                            // Never leave a dead path in the session: the editor
+                            // would arm a bubble whose video can never decode.
+                            put("webcamPath", JSONObject.NULL)
+                        }
+                    }
                 }
             }
             currentSession?.let { emit(EVENT_SESSION_CHANGED, it) }
@@ -797,6 +1037,12 @@ class NativeBridge(
         // Upstream restricts this to web pages and its two support addresses;
         // the allowlist is kept, because everything else is a way to launch an
         // arbitrary intent from renderer-controlled text.
+        "googleSignIn" -> googleSignInAsync()
+        "authSignOut" -> {
+            FirebaseHost.auth(appContext)?.signOut()
+            JSONObject().put("success", true)
+        }
+        "logAnalyticsEvent" -> logAnalyticsEvent(args)
         "openExternalUrl" -> {
             val raw = args.optString(0, "")
             val scheme = runCatching { Uri.parse(raw).scheme?.lowercase() }.getOrNull()
@@ -1212,16 +1458,72 @@ class NativeBridge(
 
     /**
      * The session `set-current-video-path` synthesises when the recording has
-     * no manifest of its own — which is every take here: the only sidecar this
-     * build writes is the cursor telemetry, and it is read back by path.
+     * no manifest of its own. Cursor telemetry is read back by path; the
+     * front-camera track, when the take recorded one, is discovered by its
+     * sibling filename (`<stem>-webcam.mp4` + `.json` hints).
      */
     private fun sessionFor(video: File, hideOverlayCursor: Boolean): JSONObject =
         JSONObject().apply {
             put("videoPath", video.path)
-            put("webcamPath", JSONObject.NULL)
-            put("timeOffsetMs", 0)
+            val fields = webcamSessionFields(video)
+            fields.keys().forEach { key -> put(key, fields.get(key)) }
+            if (!has("webcamPath")) put("webcamPath", JSONObject.NULL)
+            if (!has("timeOffsetMs")) put("timeOffsetMs", 0)
             put("hideOverlayCursorByDefault", hideOverlayCursor)
         }
+
+    /**
+     * A string field that is actually usable. A JSON null, a blank string and
+     * the literal `"null"`/`"undefined"` (what `optString` yields for them when
+     * a JS caller supplied `null`) all mean "not supplied".
+     */
+    private fun usableString(source: JSONObject?, key: String): String? =
+        source?.optString(key, "")?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("null", true) && !it.equals("undefined", true)
+        }
+
+    /**
+     * Sibling webcam-track fields for a screen recording: the companion file
+     * plus its placement hints (sync offset, shape, position, size), when the
+     * take has them. Older takes recorded before the separate track existed
+     * have neither file and simply produce no fields.
+     */
+    private fun webcamSessionFields(video: File): JSONObject {
+        val result = JSONObject()
+        val dir = video.parentFile ?: return result
+        val stem = video.nameWithoutExtension
+        // A camera file is never itself a take: `<x>-webcam.mp4` must not
+        // discover `<x>-webcam-webcam.mp4`.
+        if (stem.endsWith(WEBCAM_STEM_SUFFIX, ignoreCase = true)) return result
+        val prefix = "$stem$WEBCAM_STEM_SUFFIX."
+        // Joining always writes `.mp4`; the scan keeps any playable sibling a
+        // future encoder might choose, and prefers the canonical name.
+        val webcam = File(dir, "$prefix$CANONICAL_WEBCAM_EXTENSION")
+            .takeIf { it.isFile }
+            ?: (dir.listFiles() ?: emptyArray<File>()).firstOrNull {
+                it.isFile && it.name.startsWith(prefix) && VIDEO_MEDIA.matches(it.name)
+            }
+            ?: return result
+        result.put("webcamPath", webcam.path)
+        result.put("timeOffsetMs", 0)
+        val sidecar = File(dir, "$stem$WEBCAM_STEM_SUFFIX.json")
+        if (!sidecar.isFile) return result
+        val hints = runCatching { JSONObject(sidecar.readText()) }.getOrNull() ?: return result
+        // Coerce on the way out: the editor treats a non-number as "no hint",
+        // and a stringified offset would silently drop the camera sync.
+        hints.optDouble("timeOffsetMs")
+            .takeIf { it.isFinite() }
+            ?.let { result.put("timeOffsetMs", Math.round(it)) }
+        hints.optString("webcamShape", "").trim().lowercase()
+            .takeIf { it in WEBCAM_SHAPES }
+            ?.let { result.put("webcamShape", it) }
+        for (key in listOf("webcamPositionX", "webcamPositionY", "webcamSize")) {
+            hints.optDouble(key)
+                .takeIf { it.isFinite() }
+                ?.let { result.put(key, it) }
+        }
+        return result
+    }
 
     /**
      * `"granted" | "denied"`, the two values this host can distinguish.
@@ -2549,6 +2851,26 @@ class NativeBridge(
         val SOURCE_MEDIA =
             Regex(".*\\.(mp4|mov|webm|mkv|m4v|wav|m4a|mp3|ogg|flac)$", RegexOption.IGNORE_CASE)
         val WEBCAM_TAGGED = Regex("[.-]webcam[.-]", RegexOption.IGNORE_CASE)
+
+        /**
+         * The sibling camera track a take may carry: `<stem>-webcam.mp4` plus
+         * its `<stem>-webcam.json` placement hints. `ScreenCaptureService` joins
+         * the camera segments to the `.mp4` name; anything else is only read.
+         */
+        const val WEBCAM_STEM_SUFFIX = "-webcam"
+        const val CANONICAL_WEBCAM_EXTENSION = "mp4"
+
+        /** The four editor shapes `webcamShape` may name. */
+        val WEBCAM_SHAPES = setOf("circle", "squircle", "rectangle", "triangle")
+
+        /** Session fields that describe where the camera bubble sits. */
+        val WEBCAM_HINT_KEYS = listOf(
+            "timeOffsetMs",
+            "webcamShape",
+            "webcamPositionX",
+            "webcamPositionY",
+            "webcamSize",
+        )
 
         // `COMPANION_AUDIO_LAYOUTS` in `electron/ipc/constants.ts`.
         val COMPANION_LAYOUTS = listOf(

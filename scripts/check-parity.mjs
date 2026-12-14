@@ -37,6 +37,15 @@ const ANDROID_ONLY = new Set([
 	// Second half of the wallpaper upload: upstream's preload takes a File;
 	// here the bytes arrive over the export channel and this seals the temp file.
 	"finishWallpaperImport",
+	// Firebase on Android (replaces the browser OAuth round-trip, whose
+	// deep-link return was never finished natively): the Credential Manager
+	// picker and the verifier call live in Kotlin because the WebView's
+	// loopback origin cannot hold a stable web session across launches.
+	"getFirebaseConfig",
+	"getAuthUser",
+	"googleSignIn",
+	"authSignOut",
+	"logAnalyticsEvent",
 ]);
 
 function read(relative) {

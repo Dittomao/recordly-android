@@ -46,10 +46,42 @@ treating the API level as the gate.
 ## Implemented
 
 - Cut Room Home and Editor on Android. Home puts the approved Record and
-  Import buttons above a searchable Projects/Recordings library. Editor uses
-  the upstream preview and timeline, with labeled tracks and a bottom rail
-  for Trim, Zoom, Look, Audio and Clips. The same capture, editing and
-  export commands sit behind the new controls.
+  Import buttons above a Projects/Recordings library. The section tabs are a
+  segmented pill with live counts. Projects to Recordings uses the same
+  shared-surface spring as Library to Studio: one pill travels between the
+  labels, both labels compress on press, and the new list settles with a
+  200 ms opacity/translateY fade. Reduced motion changes tabs without travel.
+  Search and filters move to the Library
+  navigation sheet (the header ••• menu) so the tab strip, rows and bottom bar
+  match the approved Home layout. Each project row shows its thumbnail and
+  duration, name, a status pill (`Currently editing`, `Trimmed` or `Exported`),
+  the date, and a display-only resolution/frame-rate/audio line. Status and
+  media facts use the read-only project preview plus the native video metadata
+  probe — never `loadProjectFile`, which would move the current-project pointer;
+  unreadable projects simply omit the facts line. The bottom bar holds Library
+  and Studio and stays docked at the bottom. Studio opens the editor surface
+  (its empty state when no project is loaded). The switch is one shared-surface
+  move: the active pill springs between Library and Studio, then the Home sheet
+  lifts, blurs and dissolves for 380 ms while the editor settles in behind it
+  for 520 ms. Reduced motion changes tabs without travel. Home uses a neutral
+  gray surface; recording starts from Home's New recording control, not the bar.
+  The header holds the Library navigation (•••), the account/sign-in control and
+  Settings — there is no Resume arrow on Android Home. A tips carousel above
+  the bar uses the vendored Bencho `ToastStack` (MIT, bencho.dev/licence): it
+  shows the newest tip first, fans out on hover/tap, and the next tip rises when
+  one is dismissed. Its design tokens resolve locally to the Home
+  ink/surface/rule/accent roles. Selection, rename, folders, share links and the
+  overflow actions are unchanged. Editor uses the upstream
+  preview and timeline, with labeled tracks and a bottom rail for Trim, Zoom,
+  Look, Audio and Clips. The same capture, editing and export commands sit
+  behind the new controls.
+- Editor chrome is gray/black in both themes, so the footage is the only
+  colour: `#0A0A0A` ground, `#141414` sheet, `#0F0F0F` insets, `#2A2A2A` rules
+  and `#F5F5F5` ink, with a white filled Export (light: `#F2F2F2` ground, white
+  sheet, `#141414` ink). The stage stays black, the play control is a raised
+  disc, the export progress and every timeline block are grayscale with a ring
+  for selection, and status reds/greens, brand marks and the blue tap pulse
+  keep their semantics.
 - MediaProjection screen capture with foreground service, pause, resume, and
   stop, plus AAC microphone audio. An API 37 emulator recording was verified
   through notification pause, resume, stop, and editor handoff. The recorder
@@ -106,7 +138,7 @@ treating the API level as the gate.
   **Cancel** dismisses it. The setup exists only after Home's **New recording**
   is pressed; leaving TapSwoop dismisses it, so a fresh launch never shows a
   leftover setup. The setup uses the same **Record** control as Home, with
-  **Mic** and **Screen**. Home's press starts the overlay while its own reveal
+  **Mic**, **Camera** (off by default) and **Screen**. Home's press starts the overlay while its own reveal
   is still running, but the press itself never expands the pill.
   Start removes the overlay before Android's screen-sharing consent, so the
   captured frames are clean. The foreground notification owns **Pause** and
@@ -116,7 +148,31 @@ treating the API level as the gate.
   overlay left a black pill-shaped cutout in the raw MP4 on the API 37
   emulator, and an ordinary overlay is recorded. Removing it before the first
   frame is the only verified way to keep both the setup usable and the footage
-  clean. Camera capture is not implemented, so the setup has no camera toggle.
+  clean. With **Camera** on, the front camera shows as a draggable bubble in
+  the setup (its centre persists). The preview SurfaceTexture arrives already
+  display-oriented from the camera HAL, so the client only undoes the
+  TextureView stretch, cover-crops to the shaped bubble and applies the
+  selfie mirror; adding the sensor rotation on top put faces on their side on
+  both the API 37 emulator and the Nord 5. The camera records to a separate
+  sibling track, `<take>-webcam.mp4`, segment-for-segment with the screen
+  capture. Its frames are raw landscape and unmirrored, so the recorder
+  writes an MP4 orientation hint (90 for the Nord 5's 270 front sensor in
+  portrait) and the pause/resume join re-applies it. The bubble window hides
+  before the first camera segment configures, and the Camera2 session
+  excludes the torn-down preview surface while a track is active; without
+  that ordering Camera2 threw `Surface was abandoned` and the take had no
+  camera file. The join also waits for MediaRecorder's final `moov` atom
+  before copying, since `stop()` can return a few milliseconds early. A
+  `<stem>-webcam.json` sidecar carries the sync offset and the bubble's
+  shape/position/size into the recording session, where the editor seeds its
+  webcam overlay defaults from them. The setup's Mic and Camera rows use the
+  same Liquid toggle as the settings sheet. In the editor the overlay is
+  fully adjustable: drag it on the preview to move, corner-drag (44px touch
+  target) or pinch with two fingers to resize, and use **Look → Webcam** for
+  shape (**Circle**, **Square**, **Rectangle**, **Triangle**), position
+  presets, mirror, crop and frame.
+  Preview and export composite the track with the shared shape path, so a
+  shape chosen in the editor is what lands in the exported video.
   The overlay WebView's page exposes real buttons and labels, but TalkBack
   traversal of that page has not been validated on a device.
 - The portrait editor gives the preview the full width above the timeline.
@@ -140,8 +196,11 @@ treating the API level as the gate.
   commits the release position. The track area remains available for vertical
   scrolling and clip gestures. **Split here** is disabled at clip boundaries.
   Crop uses the full editing area and retains usable controls at short heights.
-  Back, rename, and Export share a single 44 px editor header. The compact
-  Export label leaves room for the project name while keeping its touch target.
+  Back, rename, an **App settings** gear, and Export share a single 44 px
+  editor header; the gear opens the app Settings sheet (General first) from
+  the editor, distinct from the Zoom/Trim tool's inline Settings panel. The
+  compact Export label leaves room for the project name while keeping its
+  touch target, and the title truncates as one line at 360 px.
   Aspect ratio and Crop sit at the start of the preview toolbar.
   Android Back closes the current crop, aspect,
   rename or export overlay before leaving the editor. A completed export
@@ -157,17 +216,49 @@ treating the API level as the gate.
 - Settings opens over the current library or editor without replacing it.
   The library drawer and Settings use short transform/opacity transitions
   without background blur. Reduced motion removes translation; Android Back
-  dismisses the active sheet or drawer before leaving the app.
+  dismisses the active sheet or drawer before leaving the app. The Settings
+  sheet now follows Home's neutral gray system: a #1c1c1c sheet, #1d1d1d
+  category rail, #3a3a3a rules, uppercase micro-section labels, equal-width
+  General/Recording/Motion/Dev tabs and teal only on the active tab and the
+  selected appearance card. Every settings switch is the vendored Bencho
+  Liquid toggle (MIT, bencho.dev/licence): the thumb follows a drag, stretches
+  while moving and crosses over at the midpoint; the parent's accepted value
+  settles it. Every settings slider is the existing Bencho Wake slider (the
+  Dev camera and cursor tuning rows). Both honour reduced motion, and the
+  toggle keeps a 44 px target while the visible track stays 30 px.
 - First-run onboarding replaces the desktop account/sign-in tour on Android.
-  Four pages show recording, tap focus, the Cut Room and a required setup
-  checklist. **Start recording** stays disabled until Tap focus is on and the
-  microphone is allowed; the microphone prompt is shown from the tour, and
-  screen sharing is confirmed in the tour and still requested by Android on
-  every take. Both **Explore library** and **Start recording** stay disabled
-  until all three rows are complete; the tour has no Skip and system Back or
-  Escape cannot dismiss it. It stores completion in app settings, uses the same
-  light and dark Cut Room palette, and can be replayed from
+  Five pages show recording, tap focus, the Cut Room, an account step and a
+  required setup checklist. The account step is Google-only via Android's
+  Credential Manager picker (one tap both signs in and creates the account;
+  no browser opens) verified by Firebase Auth, and is required only when
+  Firebase is configured in the build; unconfigured builds, a disabled
+  provider and failed discovery all keep Continue available with an
+  explanation, so the tour can never trap the user offline. **Start
+  recording** stays disabled until Tap focus is on and the microphone is
+  allowed; the microphone prompt is shown from the tour, and screen sharing
+  is confirmed in the tour and still requested by Android on every take.
+  Both **Explore library** and **Start recording** stay disabled until all
+  three setup rows (and the account step, when it applies) are complete; the
+  tour has no Skip and system Back or Escape cannot dismiss it. Recordings
+  still stay on the phone until export/share — creating an account does not
+  upload them. It stores completion in app settings, uses the same light and
+  dark Cut Room palette, and can be replayed from
   **Settings → Dev → Take the tour**.
+- Firebase (Android only): the native side owns auth and analytics because
+  the renderer's loopback origin changes per launch. Kotlin initializes
+  Firebase manually from public client identifiers in
+  `android/local.properties` (`tapswoop.firebaseApiKey`,
+  `tapswoop.firebaseApplicationId`, `tapswoop.firebaseProjectId`,
+  `tapswoop.googleWebClientId` — no `google-services.json`, no secrets in the
+  repo; the Google OAuth secret stays in the Firebase console). Blank values
+  keep Firebase inert. The bridge gains five Android-only methods
+  (`getFirebaseConfig`, `getAuthUser`, `googleSignIn`, `authSignOut`,
+  `logAnalyticsEvent`, allowlisted in `scripts/check-parity.mjs`). Desktop
+  keeps the upstream Supabase auth untouched. Firebase Analytics automatic
+  events (first_open, session_start) plus renderer events (`app_opened`,
+  `onboarding_step/completed`, `signin_completed`, `feature_used`) supply
+  DAU/retention and per-feature usage in GA4; events carry coarse buckets
+  only, never file names or content.
 - Phone-first dashboard. The 192 px navigation column became a drawer opened
   from the header, leaving the project card the full viewport width.
 - Settings persistence; cursor telemetry sidecar read/write.
@@ -210,13 +301,37 @@ treating the API level as the gate.
 
 ## Open work
 
-- Floating pause/stop controls **during** capture. The Sileo setup is removed
-  before the first frame because a `FLAG_SECURE` overlay left a black cutout in
-  the emulator's raw MP4 and an ordinary overlay is recorded. Re-enable only
-  after a device comparison proves secure layers are omitted cleanly, or offer
-  single-app capture.
-- Camera capture. The setup deliberately has no camera toggle until the
-  native encoder can composite a front camera into the take.
+- Floating controls **during** capture reuse the recorder WebView (its host
+  is reparented into a secure system overlay window on capture start) but
+  render an **HTML pill**, not Sileo's SVG silhouette: the overlay WebView
+  painted the SVG goo shape from a stale, shrunken raster (a 138x40 rect
+  painting at ~60x18 in measured frames), while HTML layers painted
+  correctly — that mismatch read as the dots/timer popping out of the pill.
+  The pill is a flat 94x40dp capsule (1px outline, no shadow) matching the
+  reference Halogen timer, with the dot-wave + pause-aware timer inside one
+  fixed-size graphic; it never resizes or reflows during a take. Tapping it
+  opens a **separate controls panel window** (Pause/Resume, Stop, Hide)
+  anchored below/above the pill and clamped to the display, which fades and
+  scales in inside its fixed-size window — the pill's window is untouched,
+  so opening controls cannot move or wiggle it. The pill is draggable:
+  `OverlayRoot` treats it as a drag handle and applies at most one window
+  move per animation frame; its position persists as display fractions
+  (`hudCenterX/Y`) across takes and app restarts, and dragging dismisses an
+  open panel. The HUD windows deliberately do **not** use `FLAG_SECURE`:
+  both the API 37 emulator and the tested Nord 5 paint secure overlay
+  windows as a window-sized black patch inside MediaProjection recordings,
+  which looked like a hole punched through the captured content. Without
+  the flag the take shows the counter exactly as it floats (the real
+  pill/panel over the content). A counter-free take is available by
+  choosing the single app in the Android consent dropdown. **Hide**
+  dismisses the HUD for a take (the notification remains as fallback).
+- Camera capture is verified on the API 37 emulator and the Nord 5: a valid
+  1280×720 H.264 `<take>-webcam.mp4` with rotation −90, the `-webcam.json`
+  offset, and a decoded 720×1280 bubble in the editor (including after the
+  late recorder echo). A pause/resume take joins two camera parts into one
+  track and preserves the display matrix. Exported-video compositing of the
+  camera track uses the upstream renderer path; an export check of a camera
+  take on the phone is still open.
 - Real-device checks of the Sileo setup, the centre-to-top entrance, outside
   tap, permission flow, notification handoff, microphone level and capture
   synchronization.
@@ -284,9 +399,14 @@ See [Motion parity](../docs/MOTION-PARITY.md#cut-room-regression-check).
 
 `node dev/verify-cut-room-ui.mjs` exercises the packaged renderer at 360, 390,
 and 430 px with fixture media and a test bridge for library data and pickers.
-The capture and export verifiers below exercise the actual Android host.
+`node dev/verification/settings-revamp.mjs` adds the Settings surface checks:
+the dark sheet is #262626 with a #1d1d1d rail and #0d5a5e active tab, four
+equal tabs, six 178 px Wake sliders, a Liquid-toggle drag crossing false to
+true, keyboard activation, and a reduced-motion toggle with no track
+transition. The capture and export verifiers below exercise the actual Android host.
 `node dev/verify-onboarding-ui.mjs` covers the TapSwoop tour at the same
-widths: all four pages, required microphone, Tap focus and screen-sharing
+widths: all five pages (including the Google account step's unconfigured
+fallback), required microphone, Tap focus and screen-sharing
 gating, the disabled Explore/Start actions, no Skip or Escape dismissal,
 completion, one-time persistence, Settings replay, Back, dark mode and reduced
 motion.

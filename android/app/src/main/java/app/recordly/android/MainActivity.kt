@@ -62,6 +62,9 @@ class MainActivity : ComponentActivity() {
     }
     private var bridge: NativeBridge? = null
 
+    /** This instance's capture hooks, so onDestroy only detaches its own. */
+    private var captureHooks: CaptureSession.Hooks? = null
+
     /** Origin of the installed renderer; every surface is a path under it. */
     private var baseUrl = ""
 
@@ -101,6 +104,14 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             microphoneRequest?.complete(granted)
             microphoneRequest = null
+        }
+
+    /** Camera counterpart for the bubble toggle in the recorder setup. */
+    private var cameraRequest: CompletableFuture<Boolean>? = null
+    private val cameraLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            cameraRequest?.complete(granted)
+            cameraRequest = null
         }
 
     private val documentLauncher =
@@ -228,10 +239,12 @@ class MainActivity : ComponentActivity() {
         settingsStore.unregisterListener(chromeThemeListener)
         microphoneRequest?.complete(false)
         microphoneRequest = null
+        cameraRequest?.complete(false)
+        cameraRequest = null
         // An uncancelled callback leaves the page's input permanently busy.
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
-        CaptureSession.detach()
+        CaptureSession.detach(captureHooks)
         SileoOverlay.detach(this)
         DocumentPicker.detach(this)
         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -279,6 +292,23 @@ class MainActivity : ComponentActivity() {
         return result
     }
 
+    /** Prompt for the camera from the activity that can show the dialog. */
+    private fun requestCameraAccess(): CompletableFuture<Boolean> {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            return CompletableFuture.completedFuture(true)
+        }
+        cameraRequest?.let { return it }
+        val result = CompletableFuture<Boolean>()
+        cameraRequest = result
+        try {
+            cameraLauncher.launch(Manifest.permission.CAMERA)
+        } catch (error: Exception) {
+            cameraRequest = null
+            result.completeExceptionally(error)
+        }
+        return result
+    }
+
     /** The native safe-area padding must carry the same color as the web app. */
     private fun applyWindowChrome() {
         val light = when (settingsStore.get(SettingsStore.PREF_THEME)) {
@@ -301,7 +331,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------------ //
 
     private fun attachCaptureHooks() {
-        CaptureSession.attach(
+        val hooks =
             CaptureSession.Hooks(
                 requestPermissions = { permissions -> permissionsLauncher.launch(permissions) },
                 requestProjection = {
@@ -357,8 +387,10 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 bringAppToFront = { runOnUiThread { returnToForeground() } },
-            ),
-        )
+                requestCameraPermission = ::requestCameraAccess,
+            )
+        captureHooks = hooks
+        CaptureSession.attach(hooks)
     }
 
     /**

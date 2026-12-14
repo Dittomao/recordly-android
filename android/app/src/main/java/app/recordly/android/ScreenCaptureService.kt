@@ -107,6 +107,21 @@ class ScreenCaptureService : Service() {
     private var densityDpi = 0
 
     private var microphoneEnabled = false
+    private var cameraEnabled = false
+
+    /**
+     * Consecutive camera-track failures, reset by a segment that produced a
+     * usable part.
+     *
+     * One failure is usually transient — the setup preview's surface is being
+     * torn down, the camera was briefly busy, or a session configure lost a
+     * race — so the next segment tries again instead of a single missed start
+     * silencing the camera for the rest of the take. [MAX_CAMERA_TRACK_FAILURES]
+     * in a row is treated as deterministic (no camera device, permission
+     * revoked mid-take) and ends the retries. The screen track is never
+     * affected either way.
+     */
+    private var cameraTrackFailures = 0
     private var microphoneUnavailableNotified = false
     private var recoveryAttempts = 0
 
@@ -159,9 +174,11 @@ class ScreenCaptureService : Service() {
 
             // A pause waits for the encoder to flush EOS, which can take a few
             // seconds; the main thread is not where that belongs.
-            ACTION_TOGGLE_PAUSE -> finalizer.execute {
-                if (paused) CaptureSession.resume() else CaptureSession.pause()
-            }
+            ACTION_TOGGLE_PAUSE -> runCatching {
+                finalizer.execute {
+                    if (paused) CaptureSession.resume() else CaptureSession.pause()
+                }
+            }.onFailure { Log.w(TAG, "pause toggle dropped: finalizer shut down", it) }
 
             else -> Log.w(TAG, "unknown action ${intent?.action}")
         }
@@ -172,6 +189,8 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         instance = null
+        SileoOverlay.hideRecordingHud()
+        CameraBubble.stop()
         if (recording) {
             // The projection dies with this service, so finish the file now on
             // a background thread rather than lose every segment on disk.
@@ -208,6 +227,13 @@ class ScreenCaptureService : Service() {
         microphoneEnabled = intent.getBooleanExtra(EXTRA_MICROPHONE, false) &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+        // The front camera records to a separate sibling track (the editor
+        // composites it), so only the camera grant gates it — overlay drawing
+        // is needed solely for the setup preview bubble.
+        cameraEnabled = SettingsStore(this).preferredCameraEnabled() &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        cameraTrackFailures = 0
         microphoneUnavailableNotified = false
         timelineBasePtsUs = -1L
         originAligned.set(false)
@@ -243,8 +269,10 @@ class ScreenCaptureService : Service() {
         encodeWidth = resolvedWidth
         encodeHeight = resolvedHeight
 
-        // Segment files are scratch; a failed run must not accumulate them.
-        segmentDir.deleteRecursively()
+        // Fresh scratch per take. A previous take's unjoined segments are
+        // preserved (not wiped) so a process death mid-take stays
+        // recoverable for diagnosis instead of being erased at next start.
+        segmentDirOverride = File(filesDir, "capture-${System.nanoTime()}")
         segmentDir.mkdirs()
 
         val display = try {
@@ -277,6 +305,20 @@ class ScreenCaptureService : Service() {
         TouchTelemetry.startSession()
         TouchTelemetry.setScreenSize(width, height)
 
+        // The setup preview must not burn into the screen track, and it must be
+        // gone before the first camera-track segment configures its recorder.
+        // Removing the preview window destroys its TextureView surface, and
+        // CameraBubble answers that by reconfiguring (or closing) the camera
+        // session. When the segment recorder configured first, that teardown
+        // landed on top of the freshly configured session; the recorder then
+        // never started and the take had no `-webcam.mp4` at all (seen on a
+        // Nord 5, screen track and cursor sidecar both intact). Calling this
+        // from the main thread before startSegment() posts the teardown to the
+        // camera thread ahead of the recorder setup, so the queue orders them.
+        // This only detaches the preview: the camera thread and component stay
+        // alive, and beginTrackSegment reopens the device.
+        if (cameraEnabled) CameraBubble.hideForRecording()
+
         val first = startSegment(pauseOffsetMs = 0L)
         if (first == null) {
             TouchTelemetry.stopSession()
@@ -289,6 +331,7 @@ class ScreenCaptureService : Service() {
         recording = true
         paused = false
         stopping = false
+        SileoOverlay.showRecordingHud(this)
         showNotification()
         CaptureSession.onCaptureStarted(microphoneEnabled)
         Log.i(TAG, "capture started ${width}x$height (encode ${encodeWidth}x$encodeHeight) @ $densityDpi (microphone=$microphoneEnabled)")
@@ -338,13 +381,16 @@ class ScreenCaptureService : Service() {
     }
 
     private fun pauseInternalLocked(): Boolean {
-        if (!recording || paused) return false
+        if (!recording || paused || stopping) return false
         paused = true
         // Same instant for the telemetry clock and for the next segment's
         // offset, so the two timelines stay in lockstep.
         val boundary = SystemClock.uptimeMillis()
         val endMonoUs = System.nanoTime() / 1000L
         TouchTelemetry.pauseClock(boundary)
+        SileoOverlay.dispatchRecordingEvent("tapswoop-recording-paused")
+        // The camera track stops with the segment below (endCurrentSegment),
+        // in lockstep with the screen encoder and the telemetry clock.
         // Detach before ending the segment so SurfaceFlinger cleanly disconnects
         // before the encoder releases its BufferQueue consumer.
         runCatching { virtualDisplay?.surface = null }
@@ -359,7 +405,12 @@ class ScreenCaptureService : Service() {
     }
 
     private fun resumeInternalLocked(): String? {
-        if (!recording || !paused) return null
+        // Explicit errors, never an overloaded null: callers treat null as
+        // success, and a resume that lands after stop must not be able to
+        // resurrect a RECORDING phase over a finished take.
+        if (!recording) return "No screen recording is active"
+        if (stopping) return "Recording is stopping"
+        if (!paused) return null
         val offset = TouchTelemetry.resumeClock(SystemClock.uptimeMillis())
         val segment = startSegment(offset)
         if (segment == null) {
@@ -368,6 +419,7 @@ class ScreenCaptureService : Service() {
             return "Could not restart the video encoder"
         }
         paused = false
+        SileoOverlay.dispatchRecordingEvent("tapswoop-recording-resumed")
         showNotification()
         Log.i(TAG, "capture resumed (segment ${segment.index})")
         return null
@@ -381,7 +433,8 @@ class ScreenCaptureService : Service() {
         if (stopping) return
         stopping = true
         showNotification(finishing = true)
-        finalizer.execute { stopInternal() }
+        runCatching { finalizer.execute { stopInternal() } }
+            .onFailure { Log.w(TAG, "stop dropped: finalizer shut down", it) }
     }
 
     /**
@@ -396,6 +449,7 @@ class ScreenCaptureService : Service() {
         stopping = true
         recording = false
         paused = false
+        SileoOverlay.hideRecordingHud()
         val endMonoUs = System.nanoTime() / 1000L
         TouchTelemetry.stopSession()
         runCatching { virtualDisplay?.surface = null }
@@ -403,8 +457,39 @@ class ScreenCaptureService : Service() {
         teardown()
 
         val target = outputFile()
+        val webcamTarget = webcamFileFor(target)
+        val cameraSidecarTarget = cameraSidecarFor(target)
+        // Snapshot both joins' inputs before either runs: joinSegments() ends by
+        // clearing the segment list and deleting the scratch directory. The
+        // camera parts follow exactly the segments the screen join keeps, so the
+        // two tracks stay slot-for-slot; a camera part whose screen segment was
+        // dropped would shift every frame after it.
+        val usableSegments = usableScreenSegments()
+        val cameraOffsetMs = cameraTrackOffsetMs(usableSegments)
+        var webcamWritten = false
+        if (cameraEnabled) {
+            webcamWritten = try {
+                joinCameraSegments(webcamTarget, usableSegments)
+            } catch (error: Throwable) {
+                Log.e(TAG, "could not join camera segments", error)
+                false
+            }
+            if (!webcamWritten) {
+                // No track means no sidecar: a `-webcam.json` beside a take with
+                // nothing to composite would claim a camera track that is not
+                // there.
+                Log.w(
+                    TAG,
+                    "camera enabled but no webcam track for ${target.name} " +
+                        "(segments=${usableSegments.size}, " +
+                        "cameraTrackFailures=$cameraTrackFailures)",
+                )
+                webcamTarget.delete()
+                cameraSidecarTarget.delete()
+            }
+        }
         val written = try {
-            joinSegments(target)
+            joinSegments(target, usableSegments)
         } catch (error: Throwable) {
             Log.e(TAG, "could not join recording segments", error)
             false
@@ -412,12 +497,17 @@ class ScreenCaptureService : Service() {
 
         if (!written) {
             target.delete()
+            webcamTarget.delete()
+            cameraSidecarTarget.delete()
+            CameraBubble.stop()
             CaptureSession.onCaptureStopped(null)
             stopSelf()
             return
         }
 
         writeSidecar(target)
+        if (webcamWritten) writeCameraSidecar(target, webcamTarget, cameraOffsetMs)
+        CameraBubble.stop()
         Log.i(TAG, "recording written: ${target.path} (${target.length()} bytes)")
         CaptureSession.onCaptureStopped(target)
         notifySaved(target)
@@ -463,6 +553,44 @@ class ScreenCaptureService : Service() {
             }
             if (!microphone.hasSamples()) notifyMicrophoneUnavailable()
         }
+        segment.cameraTrack?.let { handle ->
+            CameraBubble.stopTrackSegment(handle)
+            val stopped = handle.stopped.await(SEGMENT_DRAIN_TIMEOUT_S, TimeUnit.SECONDS)
+            recordCameraTrackOutcome(segment.index, handle, stopped)
+        }
+    }
+
+    /**
+     * Counts one segment's camera track as usable or not, and says why in the
+     * log. A take that ended without a `-webcam.mp4` used to leave no trace
+     * beyond the missing file.
+     *
+     * A clean result resets [cameraTrackFailures] so a transient failure early
+     * in a take cannot accumulate into the limit.
+     */
+    private fun recordCameraTrackOutcome(
+        index: Int,
+        handle: CameraBubble.TrackHandle,
+        stopped: Boolean,
+    ) {
+        val reason = when {
+            !stopped -> "recorder did not stop within ${SEGMENT_DRAIN_TIMEOUT_S}s"
+            handle.failed -> "camera recorder reported a failure"
+            handle.startedMonoUs < 0L -> "camera recorder never started"
+            !handle.file.isFile -> "camera segment file is missing"
+            handle.file.length() <= 0L -> "camera segment file is empty"
+            else -> null
+        }
+        if (reason == null) {
+            cameraTrackFailures = 0
+            return
+        }
+        cameraTrackFailures += 1
+        Log.w(
+            TAG,
+            "camera segment $index unusable: $reason " +
+                "(consecutive failures: $cameraTrackFailures); screen capture continues",
+        )
     }
 
     private fun outputFile(): File {
@@ -480,11 +608,13 @@ class ScreenCaptureService : Service() {
     /**
      * Copies encoded video and audio into one MP4 without re-encoding. Always
      * rebases the first screen frame to zero, including a take with one segment.
+     *
+     * [usable] is the snapshot the camera join also used, so both tracks are
+     * built from the same segments even if a stalled drain finishes late.
      */
-    private fun joinSegments(target: File): Boolean {
-        val (usable, stalled) = synchronized(segments) {
-            segments.filter { it.finished.count == 0L && it.sampleCount > 0 && it.firstVideoMonoUs >= 0L } to
-                segments.count { it.sampleCount > 0 && it.finished.count != 0L }
+    private fun joinSegments(target: File, usable: List<Segment>): Boolean {
+        val stalled = synchronized(segments) {
+            segments.count { it.sampleCount > 0 && it.finished.count != 0L }
         }
         if (usable.isEmpty()) {
             Log.w(TAG, "no encoded samples; nothing to write")
@@ -715,6 +845,231 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun webcamFileFor(video: File): File =
+        File(video.parentFile, video.nameWithoutExtension + "-webcam.mp4")
+
+    /** Placement hints for the camera track; the same stem as [webcamFileFor]. */
+    private fun cameraSidecarFor(video: File): File =
+        File(video.parentFile, video.nameWithoutExtension + "-webcam.json")
+
+    /**
+     * The screen segments that can contribute samples to the joined take.
+     *
+     * Also the camera join's input: limiting the camera parts to these segments
+     * keeps the webcam file slot-for-slot with the screen file, and a camera
+     * part from a segment the screen join drops would shift every following
+     * frame of the overlay.
+     */
+    private fun usableScreenSegments(): List<Segment> = synchronized(segments) {
+        segments.filter { it.finished.count == 0L && it.sampleCount > 0 && it.firstVideoMonoUs >= 0L }
+    }
+
+    /**
+     * When the webcam track starts on the joined screen timeline, in ms, or `0`
+     * with no usable camera part.
+     *
+     * Read from the first segment that actually has a usable camera part, not
+     * from segment 0: when the first track failed, the old segment-0 read
+     * reported a silent `0` even though the webcam file began one or more
+     * segments later. The screen base keeps the segment's pause offset so the
+     * value matches the instant joinSegments() rebases the screen track to.
+     */
+    private fun cameraTrackOffsetMs(usable: List<Segment>): Long {
+        val base = usable.firstOrNull() ?: return 0L
+        val cameraStartUs = usable.asSequence()
+            .mapNotNull { it.cameraTrack }
+            .firstOrNull { !it.failed && it.startedMonoUs >= 0L }
+            ?.startedMonoUs ?: return 0L
+        val screenBaseUs = if (base.firstVideoMonoUs >= 0L) base.firstVideoMonoUs else base.startedMonoUs
+        val timelineBaseUs = screenBaseUs - base.pauseOffsetMs * 1000L
+        return (cameraStartUs - timelineBaseUs) / 1000L
+    }
+
+    /**
+     * Joins the per-segment camera MP4s into `<take>-webcam.mp4` by copying
+     * samples (no re-encode), rebasing each segment after the previous one.
+     * Pause gaps are removed the same way the screen join removes them, so
+     * the two tracks stay aligned segment-for-segment.
+     *
+     * A segment without a usable camera part is skipped and the next part is
+     * appended directly; the sidecar offset can only place the track's start,
+     * so a camera gap in the middle of a take would compress what follows. That
+     * is a limit of the one-offset contract, not of this join.
+     *
+     * [usableScreen] is the segment snapshot [usableScreenSegments] returned
+     * before the screen join ran (that join clears and deletes the segments).
+     */
+    private fun joinCameraSegments(target: File, usableScreen: List<Segment>): Boolean {
+        val parts = usableScreen.mapNotNull { it.cameraTrack }
+        val usableHandles = parts.mapNotNull { handle ->
+            if (handle.failed || handle.startedMonoUs < 0L) return@mapNotNull null
+            val file = handle.file
+            if (!file.isFile || file.length() <= 0L) return@mapNotNull null
+            // MediaRecorder.stop() can report done just before its writer
+            // appends the MP4 `moov` atom; copying at that instant produced a
+            // 720p camera file ffprobe rejected with "moov atom not found"
+            // (seen on the API 37 emulator). Wait for a readable container.
+            if (!awaitFinalizedCameraFile(file)) {
+                Log.w(TAG, "camera segment ${file.name} never finalized; skipping it")
+                return@mapNotNull null
+            }
+            handle
+        }
+        val usable = usableHandles.map { it.file }
+        if (usable.isEmpty()) {
+            Log.w(
+                TAG,
+                if (parts.isEmpty()) {
+                    "camera enabled but no segment started a camera track"
+                } else {
+                    "camera enabled: ${parts.size} camera part(s), none usable"
+                },
+            )
+            return false
+        }
+        target.parentFile?.mkdirs()
+        if (usable.size == 1) {
+            usable.first().copyTo(target, overwrite = true)
+            return target.length() > 0L
+        }
+        val muxer = MediaMuxer(target.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val buffer = java.nio.ByteBuffer.allocateDirect(MAX_SAMPLE_BYTES)
+        val info = MediaCodec.BufferInfo()
+        var muxerStarted = false
+        var written = 0
+        try {
+            val track = muxer.addTrack(trackFormat(usable.first(), "video/"))
+            // MediaMuxer does not carry the input file's rotation metadata
+            // through a re-mux; without this a pause/resume take played the
+            // camera sideways even though each segment was written with 90.
+            muxer.setOrientationHint(usableHandles.first().orientationHint)
+            muxer.start()
+            muxerStarted = true
+            var offsetUs = 0L
+            var lastOutUs = -1L
+            for (file in usable) {
+                val extractor = MediaExtractor()
+                try {
+                    extractor.setDataSource(file.path)
+                    val sourceTrack = (0 until extractor.trackCount).first { index ->
+                        extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                            ?.startsWith("video/") == true
+                    }
+                    extractor.selectTrack(sourceTrack)
+                    var segmentFirstUs = -1L
+                    var segmentLastUs = -1L
+                    while (true) {
+                        val sampleTime = extractor.sampleTime
+                        if (sampleTime < 0L) break
+                        if (segmentFirstUs < 0L) segmentFirstUs = sampleTime
+                        segmentLastUs = sampleTime
+                        buffer.clear()
+                        val size = extractor.readSampleData(buffer, 0)
+                        if (size < 0) break
+                        val ptsUs = maxOf(offsetUs + (sampleTime - segmentFirstUs), lastOutUs + 1L)
+                        info.offset = 0
+                        info.size = size
+                        info.presentationTimeUs = ptsUs
+                        info.flags = extractor.sampleFlags
+                        muxer.writeSampleData(track, buffer, info)
+                        lastOutUs = ptsUs
+                        written++
+                        extractor.advance()
+                    }
+                    if (segmentLastUs >= segmentFirstUs && segmentFirstUs >= 0L) {
+                        offsetUs += (segmentLastUs - segmentFirstUs) + 33_333L
+                    }
+                } finally {
+                    extractor.release()
+                }
+            }
+            muxer.stop()
+            muxerStarted = false
+        } finally {
+            runCatching { if (muxerStarted) muxer.stop() }
+            runCatching { muxer.release() }
+        }
+        return written > 0 && target.length() > 0L
+    }
+
+    /**
+     * True once [file] is a readable MP4 with at least one track.
+     *
+     * The camera recorder's Java `stop()` and the MPEG4Writer's final `moov`
+     * append are not ordered strongly enough for a join that starts right
+     * after the segment latch releases: the mdat was complete but the file
+     * was still 3 KB short and ffprobe could not open it. This polls briefly
+     * instead of trusting the file length alone.
+     */
+    private fun awaitFinalizedCameraFile(file: File, timeoutMs: Long = 3_000L): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (file.isFile && file.length() > 0L) {
+                val extractor = MediaExtractor()
+                try {
+                    extractor.setDataSource(file.path)
+                    if (extractor.trackCount > 0) return true
+                } catch (error: Throwable) {
+                    // The writer is still appending the moov atom.
+                } finally {
+                    extractor.release()
+                }
+            }
+            Thread.sleep(20L)
+        }
+        return false
+    }
+
+    /**
+     * Placement/sync hints for the editor, beside the take at
+     * `<stem>-webcam.json`. The bridge copies these into the recording
+     * session; the editor seeds its overlay defaults from them. Position and
+     * size are approximations of the setup bubble — the editor owns the
+     * final placement and can move everything afterwards.
+     */
+    private fun writeCameraSidecar(video: File, webcam: File, offsetMs: Long) {
+        try {
+            val store = SettingsStore(this)
+            val shape = CameraBubble.Shape.fromName(store.preferredCameraShape())
+            val density = resources.displayMetrics.density
+            val bubbleW = shape.widthDp * density
+            val bubbleH = shape.heightDp * density
+            val center = store.cameraCenter()
+            val displayW = width.coerceAtLeast(1)
+            val displayH = height.coerceAtLeast(1)
+            val marginPx = 12f * density
+            fun axis(centerPx: Float, displaySize: Int, bubbleSize: Float): Double {
+                val available = (displaySize - bubbleSize - 2f * marginPx).coerceAtLeast(1f)
+                return ((centerPx - bubbleSize / 2f - marginPx) / available)
+                    .toDouble().coerceIn(0.0, 1.0)
+            }
+            val centerX = (center?.first ?: 0.83f) * displayW
+            val centerY = (center?.second ?: 0.80f) * displayH
+            val minDim = minOf(displayW, displayH).coerceAtLeast(1)
+            val sizePercent = (bubbleW / minDim * 100f).coerceIn(10f, 100f)
+            val editorShape = when (shape) {
+                CameraBubble.Shape.CIRCLE -> "circle"
+                CameraBubble.Shape.SQUARE -> "squircle"
+                CameraBubble.Shape.RECTANGLE -> "rectangle"
+                CameraBubble.Shape.TRIANGLE -> "triangle"
+            }
+            val body = JSONObject().apply {
+                put("timeOffsetMs", offsetMs)
+                put("webcamShape", editorShape)
+                put("webcamPositionX", axis(centerX, displayW, bubbleW))
+                put("webcamPositionY", axis(centerY, displayH, bubbleH))
+                put("webcamSize", sizePercent.toDouble())
+            }
+            cameraSidecarFor(video).writeText(body.toString())
+            Log.i(
+                TAG,
+                "camera sidecar: offset=${offsetMs}ms shape=$editorShape webcam=${webcam.name}",
+            )
+        } catch (error: Throwable) {
+            Log.w(TAG, "could not write camera sidecar", error)
+        }
+    }
+
     // ------------------------------------------------------------------ //
     // Encoding
     // ------------------------------------------------------------------ //
@@ -749,6 +1104,8 @@ class ScreenCaptureService : Service() {
         var failedUnexpectedly = false
 
         var microphone: MicrophoneCapture? = null
+
+        var cameraTrack: CameraBubble.TrackHandle? = null
 
         @Volatile
         var endRequested = false
@@ -879,6 +1236,33 @@ class ScreenCaptureService : Service() {
                     null
                 }
             }
+            if (cameraEnabled) {
+                if (cameraTrackFailures < MAX_CAMERA_TRACK_FAILURES) {
+                    val handle = CameraBubble.beginTrackSegment(
+                        this,
+                        File(segmentDir, "webcam-$index.mp4"),
+                    )
+                    // Stored even when the recorder failed: endCurrentSegment
+                    // logs why and the camera join skips failed handles. Keeping
+                    // the handle is also what lets a later segment (pause or
+                    // resume, a recovered encoder) try the camera again instead
+                    // of a single missed start silencing it for the take.
+                    segment.cameraTrack = handle
+                    if (handle.failed) {
+                        Log.w(
+                            TAG,
+                            "camera track segment $index failed to start; " +
+                                "screen capture continues without it",
+                        )
+                    }
+                } else {
+                    Log.w(
+                        TAG,
+                        "camera track skipped for segment $index after " +
+                            "$cameraTrackFailures consecutive failures",
+                    )
+                }
+            }
             synchronized(segments) { segments.add(segment) }
 
             Thread({ drain(segment) }, "recordly-encoder-$index").apply {
@@ -888,6 +1272,7 @@ class ScreenCaptureService : Service() {
         } catch (error: Throwable) {
             Log.e(TAG, "cannot start encoder segment $index", error)
             runCatching { virtualDisplay?.surface = null }
+            segment.cameraTrack?.let { CameraBubble.stopTrackSegment(it) }
             segment.microphone?.requestStop()
             runCatching { segment.codec.stop() }
             runCatching { segment.codec.release() }
@@ -1019,6 +1404,18 @@ class ScreenCaptureService : Service() {
         }
         recoveryAttempts++
         Log.w(TAG, "recovering encoder on live virtual display (attempt $recoveryAttempts)")
+        // The failed segment's camera recorder is still holding the session:
+        // release it before the replacement asks for its own track, otherwise
+        // the new handle fails immediately because the old track is active and
+        // the old file never gets its index written. Its screen file stays in
+        // the join; the camera part is counted like any other segment's.
+        current?.let { failed ->
+            failed.cameraTrack?.let { handle ->
+                CameraBubble.stopTrackSegment(handle)
+                val stopped = handle.stopped.await(SEGMENT_DRAIN_TIMEOUT_S, TimeUnit.SECONDS)
+                recordCameraTrackOutcome(failed.index, handle, stopped)
+            }
+        }
         val replacement = startSegment(TouchTelemetry.currentPausedTotalMs())
         if (replacement == null) {
             CaptureSession.onCaptureInterrupted("Could not recover the screen capture encoder.")
@@ -1138,7 +1535,8 @@ class ScreenCaptureService : Service() {
                 NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                    (if (microphoneEnabled) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0),
+                    (if (microphoneEnabled) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+                    (if (cameraEnabled) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0),
             )
             true
         } catch (error: Throwable) {
@@ -1200,8 +1598,10 @@ class ScreenCaptureService : Service() {
     // Shared entry points
     // ------------------------------------------------------------------ //
 
+    private var segmentDirOverride: File? = null
+
     private val segmentDir: File
-        get() = File(filesDir, "capture")
+        get() = segmentDirOverride ?: File(filesDir, "capture")
 
     companion object {
         private const val TAG = "ScreenCapture"
@@ -1230,6 +1630,15 @@ class ScreenCaptureService : Service() {
         private const val AUDIO_TAIL_TOLERANCE_US = 40_000L
         private const val MAX_SAMPLE_BYTES = 8 * 1024 * 1024
         private const val MAX_RECOVERY_ATTEMPTS = 3
+
+        /**
+         * Consecutive camera segments that may fail before the track is given
+         * up for the rest of the take. A camera start can lose to a transient
+         * condition (preview teardown, camera briefly busy, a session configure
+         * race), so one strike must not disable it; a missing device or revoked
+         * permission fails the same way every time, which is the third strike.
+         */
+        private const val MAX_CAMERA_TRACK_FAILURES = 3
 
         /** Upstream names recordings `recording-<stamp>`; exports rely on it. */
         const val RECORDING_PREFIX = "recording-"

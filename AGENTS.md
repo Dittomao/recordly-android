@@ -246,8 +246,8 @@ The reference measurements and the verified outputs are in
   TapSwoop dismisses it, and a fresh launch shows no leftover setup.
 - Start → Android consent → notification Stop opened the 7.57 s take in the
   editor. Its raw 720×1600 MP4 has no overlay and no black cutout.
-- Still open: persistent pause/stop during capture, camera, TalkBack traversal
-  of the overlay WebView, and real-device checks.
+- Still open: persistent pause/stop during capture, TalkBack traversal of the
+  overlay WebView, and some real-device checks.
 
 ### Verified state (2026-11-25)
 
@@ -261,15 +261,50 @@ The reference measurements and the verified outputs are in
 - The HUD fallback still runs when the overlay appop is denied; `verify-capture`
   expects that state.
 
+### Camera track check (2026-12-14)
+
+- `node dev/verify-camera-track.mjs` passes on the API 37 emulator and the
+  Nord 5: the setup preview is upright and proportional; the take writes a
+  valid 1280×720 H.264 `<take>-webcam.mp4` with a −90° display matrix and a
+  `-webcam.json` offset; the editor session carries `webcamPath` and mounts a
+  decoded 720×1280 `<video>` with `data-webcam-ready="true"`, still present
+  after the late recorder echo.
+- `CAMERA_PAUSE=1` adds a pause/resume to the same verifier; the emulator
+  joined two camera segments into one valid track and kept the −90° matrix
+  (`MediaMuxer.setOrientationHint` on the join).
+- Fixed en route: the preview no longer double-rotates (the camera HAL
+  already orients the SurfaceTexture); the Camera2 session excludes the
+  torn-down preview surface while a track is active (`Surface was
+  abandoned`); the join waits for MediaRecorder's final `moov`; the bridge
+  treats an explicit JSON-null `webcamPath` as absent and restores a real
+  track after the recorder's camera-less echo.
+
 ## Open work and known limits
 
-- **Floating recording setup is setup-only.** The overlay is removed before
-  the first captured frame because a `FLAG_SECURE` overlay left a black cutout
-  in the API 37 raw MP4. Controls during the take remain in the foreground
-  notification. Re-enable on-screen controls only after the Nord 5 (and a
-  device with clean secure-layer omission) proves no artifact, or with
-  single-app capture. Camera capture is not implemented; the setup has no
-  camera toggle.
+- **Floating recording setup is setup-only; the in-take HUD is secure.**
+  The Sileo overlay is removed before the first captured frame because a
+  `FLAG_SECURE` overlay left a black cutout in the API 37 raw MP4. During the
+  take, the same recorder WebView renders a fixed-size HTML pill (secure
+  system window, Halogen dot-wave timer, draggable with a persisted
+  position; Sileo's SVG silhouette is not used there — the overlay WebView
+  painted it from a stale raster) and a separate small panel window for
+  Pause/Stop/Hide, so opening controls never resizes or moves the pill.
+  The HUD does not use `FLAG_SECURE`: both the API 37 emulator and the
+  Nord 5 paint secure overlay windows as a window-sized black patch inside
+  MediaProjection recordings, so the flag is dropped and the take shows the
+  real pill/panel exactly as it floats. Single-app capture in the Android
+  consent dropdown yields a counter-free take on any device, and the
+  foreground notification remains the fallback for the take.
+  Front-camera capture records a separate `<take>-webcam.mp4` track plus a
+  `-webcam.json` placement/sync sidecar (see `android/README.md`); the setup
+  bubble is preview-only. The preview arrives display-oriented from the HAL,
+  so the client only applies square-pixel cover-crop and the selfie mirror.
+  The raw landscape track carries the MP4 orientation hint (90 on the Nord
+  5's 270 sensor in portrait), which the pause/resume join re-applies. The
+  Camera2 session excludes the preview surface while a track is active and
+  the join waits for MediaRecorder's final `moov`. Verified on the API 37
+  emulator and Nord 5: 1280×720 H.264 rotation −90, editor bubble 720×1280
+  ready, pause/resume joined track upright.
 - **Recordly misses the status bar and notification shade on the tested Nord
   5 build.** Explicit full-display consent reproduced it in the raw MP4.
   The Play-installed XRecorder captured both on the same phone, verified in

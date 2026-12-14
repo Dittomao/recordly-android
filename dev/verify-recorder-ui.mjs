@@ -36,6 +36,38 @@ window.TapswoopRecorder = {
   close() {
     window.__rec.closed = true;
   },
+  camera() {
+    return window.__rec.cameraEnabled === true;
+  },
+  setCamera(enabled) {
+    window.__rec.cameraEnabled = enabled;
+  },
+  cameraShape() {
+    return window.__rec.cameraShape || "CIRCLE";
+  },
+  setCameraShape(shape) {
+    window.__rec.cameraShape = shape;
+  },
+  hudPause() {
+    window.__rec.hud = window.__rec.hud || {};
+    window.__rec.hud.pause = (window.__rec.hud.pause || 0) + 1;
+  },
+  hudResume() {
+    window.__rec.hud = window.__rec.hud || {};
+    window.__rec.hud.resume = (window.__rec.hud.resume || 0) + 1;
+  },
+  hudStop() {
+    window.__rec.hud = window.__rec.hud || {};
+    window.__rec.hud.stop = (window.__rec.hud.stop || 0) + 1;
+  },
+  hudHide() {
+    window.__rec.hud = window.__rec.hud || {};
+    window.__rec.hud.hide = (window.__rec.hud.hide || 0) + 1;
+  },
+  hudPanel() {
+    window.__rec.hud = window.__rec.hud || {};
+    window.__rec.hud.panel = (window.__rec.hud.panel || 0) + 1;
+  },
 };
 `;
 
@@ -131,7 +163,7 @@ try {
 				// All setup controls are reachable, inside the surface, and at
 				// least 44px tall where they are ordinary buttons.
 				for (const [name, locator] of [
-					["Microphone", page.locator(".recorder-mic")],
+					["Microphone", page.getByRole("switch", { name: "Microphone" })],
 					["New recording", page.getByRole("button", { name: "New recording" })],
 					["Cancel", page.getByRole("button", { name: "Cancel" })],
 				]) {
@@ -140,7 +172,31 @@ try {
 					assert(target.x >= 0 && target.x + target.width <= width + 1, `${tag}: ${name} clipped horizontally`);
 					assert(target.height >= 43.5, `${tag}: ${name} is ${target.height}px tall`);
 				}
-				assert.equal(await page.locator(".recorder-mic").getAttribute("aria-pressed"), "true");
+				assert.equal(await page.getByRole("switch", { name: "Microphone" }).getAttribute("aria-checked"), "true");
+
+				// Front camera is off by default and the setup sheet carries no
+				// shape picker: shape/placement are editor decisions. Toggling
+				// only reports the native camera switch.
+				const cameraToggle = page.getByRole("switch", { name: "Front camera" });
+				assert.equal(await cameraToggle.getAttribute("aria-checked"), "false", `${tag}: camera must default off`);
+				// The switches live in stacked full-width rows: they must fit
+				// the sheet width and never overlap each other.
+				const micBox = await page.getByRole("switch", { name: "Microphone" }).boundingBox();
+				const camBox = await cameraToggle.boundingBox();
+				assert(micBox && camBox, `${tag}: switch boxes missing`);
+				assert(camBox.x + camBox.width <= width + 1, `${tag}: camera switch clipped horizontally`);
+				assert(
+					micBox.y + micBox.height <= camBox.y || camBox.y + camBox.height <= micBox.y,
+					`${tag}: switches overlap ${JSON.stringify({ micBox, camBox })}`,
+				);
+				assert.equal(await page.locator(".recorder-shapes").count(), 0, `${tag}: setup must not carry a shape picker`);
+				await cameraToggle.tap();
+				await page.waitForFunction(() => document.querySelector('[aria-label="Front camera"]')?.getAttribute("aria-checked") === "true");
+				assert.equal(await page.evaluate(() => window.__rec.cameraEnabled), true, `${tag}: setCamera not reported`);
+				assert.equal(await page.locator(".recorder-shapes").count(), 0, `${tag}: setup grew a shape picker`);
+				await cameraToggle.tap();
+				await page.waitForFunction(() => document.querySelector('[aria-label="Front camera"]')?.getAttribute("aria-checked") === "false");
+				assert.equal(await page.evaluate(() => window.__rec.cameraEnabled), false, `${tag}: camera toggle-off not reported`);
 				await page.screenshot({ path: join(out, `recorder-${width}.png`), animations: "disabled" });
 
 				// The whole visible pill is the fold control, including its
@@ -170,11 +226,11 @@ try {
 				await page.waitForFunction(
 					() => document.querySelector("[data-sileo-content]")?.getAttribute("data-visible") === "true",
 				);
-				await page.locator(".recorder-mic").tap();
+				await page.getByRole("switch", { name: "Microphone" }).tap();
 				await page.waitForFunction(
-					() => document.querySelector(".recorder-mic")?.getAttribute("aria-pressed") === "false",
+					() => document.querySelector('[aria-label="Microphone"]')?.getAttribute("aria-checked") === "false",
 				);
-				assert.match(await page.locator(".recorder-mic").innerText(), /Mic\s+off/);
+				assert.match(await page.locator(".recorder-option").first().innerText(), /Mic\s+off/);
 				const record = page.getByRole("button", { name: "New recording" });
 				await record.tap();
 				await page.waitForFunction(() => window.__rec.start !== null, null, { timeout: 4000 });
@@ -227,9 +283,9 @@ try {
 			await expand(idle.page);
 			await wait(700);
 			assert.equal(await idle.toast.getAttribute("data-expanded"), "true", "Idle timeout fired too early");
-			await idle.page.locator(".recorder-mic").tap();
+			await idle.page.getByRole("switch", { name: "Microphone" }).tap();
 			await idle.page.waitForFunction(
-				() => document.querySelector(".recorder-mic")?.getAttribute("aria-pressed") === "false",
+				() => document.querySelector('[aria-label="Microphone"]')?.getAttribute("aria-checked") === "false",
 			);
 			await wait(700);
 			assert.equal(await idle.toast.getAttribute("data-expanded"), "true", "Interaction must reset the idle timer");
@@ -262,6 +318,52 @@ try {
 			assert(compactIdle.errors.length === 0, `Compact idle console errors ${compactIdle.errors.join(" | ")}`);
 		} finally {
 			await compactIdle.page.close();
+		}
+
+		// Recording phase: the same page becomes the in-take HUD — an HTML
+		// capsule with the Halogen timer compact, Pause/Stop/Hide expanded,
+		// pause/resume/stop reported to the native bridge, stopped closes.
+		const hud = await open(browser, 390, 790);
+		try {
+			await arrive(hud.page);
+			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-started")));
+			await hud.page.waitForFunction(
+				() => document.querySelector(".recording-hud") !== null,
+				null,
+				{ timeout: 4000 },
+			);
+			await hud.page.waitForFunction(
+				() => /^\d+:\d{2}$/.test(document.querySelector("svg text")?.textContent?.trim() ?? ""),
+				null,
+				{ timeout: 4000 },
+			);
+			await wait(900); // entrance spring settles
+			const hudBox = await hud.page.locator(".recording-hud").boundingBox();
+			assert(hudBox && hudBox.width <= 140 && hudBox.width >= 80, `pill width ${hudBox?.width}`);
+			assert(hudBox && Math.abs(hudBox.height - 40) <= 1, `pill height ${hudBox?.height}`);
+			// Compact recording pill must not auto-dismiss.
+			await wait(1200);
+			assert.equal(await hud.page.evaluate(() => window.__rec.closed), false, "recording pill dismissed itself");
+			// Tapping the pill asks the native host for the controls panel;
+			// the pill itself must not resize or move.
+			const before = await hud.page.locator(".recording-hud").boundingBox();
+			await hud.page.locator(".recording-hud").tap();
+			await hud.page.waitForFunction(() => window.__rec.hud?.panel === 1);
+			const after = await hud.page.locator(".recording-hud").boundingBox();
+			assert(
+				before && after && Math.abs(before.x - after.x) < 0.5 && Math.abs(before.y - after.y) < 0.5 && Math.abs(before.width - after.width) < 0.5 && Math.abs(before.height - after.height) < 0.5,
+				`pill moved on panel toggle ${JSON.stringify({ before, after })}`,
+			);
+			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-paused")));
+			await hud.page.waitForFunction(
+				() => document.querySelector("svg text")?.textContent?.trim().startsWith("0:") === true,
+			);
+			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-resumed")));
+			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-stopped")));
+			await hud.page.waitForFunction(() => window.__rec.closed === true, null, { timeout: 4000 });
+			assert(hud.errors.length === 0, `HUD console errors ${hud.errors.join(" | ")}`);
+		} finally {
+			await hud.page.close();
 		}
 
 		console.log("Recorder UI: compact arrival, 10 s unexpanded auto-dismiss, tap-to-expand, 20 s idle fold, controls, Back, reduced motion and phone containment pass.");

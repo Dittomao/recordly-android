@@ -71,6 +71,12 @@ class SettingsStore(context: Context) {
         /** Recording device preferences shared between the bridge and Sileo setup. */
         const val PREF_RECORDING = "recordly.recording.preferences"
         const val KEY_MICROPHONE_ENABLED = "microphoneEnabled"
+        const val KEY_CAMERA_ENABLED = "cameraEnabled"
+        const val KEY_CAMERA_SHAPE = "cameraShape"
+        const val KEY_CAMERA_CENTER_X = "cameraCenterX"
+        const val KEY_CAMERA_CENTER_Y = "cameraCenterY"
+        const val KEY_HUD_CENTER_X = "hudCenterX"
+        const val KEY_HUD_CENTER_Y = "hudCenterY"
     }
 
     fun mergeRecordingPreference(key: String, value: Any?) {
@@ -87,5 +93,42 @@ class SettingsStore(context: Context) {
         } else {
             defaultValue
         }
+    }
+
+    /** Camera bubble is opt-in: screen-only recording stays the default. */
+    fun preferredCameraEnabled(): Boolean {
+        val stored = get(PREF_RECORDING) as? JSONObject ?: return false
+        return stored.optBoolean(KEY_CAMERA_ENABLED, false)
+    }
+
+    fun preferredCameraShape(): String {
+        val stored = get(PREF_RECORDING) as? JSONObject ?: return "CIRCLE"
+        return stored.optString(KEY_CAMERA_SHAPE, "CIRCLE").ifBlank { "CIRCLE" }
+    }
+
+    /** Bubble centre as fractions of the display, or null before first drag. */
+    fun cameraCenter(): Pair<Float, Float>? {
+        val stored = get(PREF_RECORDING) as? JSONObject ?: return null
+        if (!stored.has(KEY_CAMERA_CENTER_X) || !stored.has(KEY_CAMERA_CENTER_Y)) return null
+        return stored.optDouble(KEY_CAMERA_CENTER_X, -1.0).toFloat() to
+            stored.optDouble(KEY_CAMERA_CENTER_Y, -1.0).toFloat()
+    }
+
+    fun setCameraCenter(xFraction: Float, yFraction: Float) {
+        mergeRecordingPreference(KEY_CAMERA_CENTER_X, xFraction.toDouble())
+        mergeRecordingPreference(KEY_CAMERA_CENTER_Y, yFraction.toDouble())
+    }
+
+    /** Recording HUD position as display fractions, or null before first drag. */
+    fun hudCenter(): Pair<Float, Float>? {
+        val stored = get(PREF_RECORDING) as? JSONObject ?: return null
+        if (!stored.has(KEY_HUD_CENTER_X) || !stored.has(KEY_HUD_CENTER_Y)) return null
+        return stored.optDouble(KEY_HUD_CENTER_X, -1.0).toFloat() to
+            stored.optDouble(KEY_HUD_CENTER_Y, -1.0).toFloat()
+    }
+
+    fun setHudCenter(xFraction: Float, yFraction: Float) {
+        mergeRecordingPreference(KEY_HUD_CENTER_X, xFraction.toDouble())
+        mergeRecordingPreference(KEY_HUD_CENTER_Y, yFraction.toDouble())
     }
 }

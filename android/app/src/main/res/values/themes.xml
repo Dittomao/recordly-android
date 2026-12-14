@@ -1,7 +1,7 @@
 <resources>
-    <!-- Keep these colors in sync with CutRoom.css. -->
-    <color name="cut_room_light_ground">#E7EEF0</color>
-    <color name="cut_room_dark_ground">#182327</color>
+    <!-- Keep these colors in sync with the Home surface in CutRoom.css. -->
+    <color name="cut_room_light_ground">#F0F0F0</color>
+    <color name="cut_room_dark_ground">#1C1C1C</color>
     <style name="Theme.Recordly.System" parent="@android:style/Theme.Material.Light.NoActionBar" />
     <style name="Theme.Recordly" parent="Theme.Recordly.System">
         <item name="android:windowBackground">@color/cut_room_ground</item>
