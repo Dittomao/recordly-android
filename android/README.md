@@ -88,27 +88,61 @@ treating the API level as the gate.
   now actually leaves the foreground on every take (`moveTaskToBack(false)`);
   the old non-root call was a no-op on a cold start and recorded the HUD.
 - Accessibility touch telemetry is wired into capture and can supply cursor
-  samples when the user enables the service in Android settings. Play Store
-  bottom navigation and Chrome's overflow button have narrow fallbacks for
-  controls that report selection or popup opening instead of a click. On the
-  tested OxygenOS Home, a direct launch can use the actual dock bounds of
-  Play Store or Chrome when the launcher does not emit a click, including
-  cold launches that display a splash screen. A Nord 5 take verified both
-  dock icons, both Play Store tabs, and the Chrome menu without adding a zoom
-  for a swipe or Recents return. The service only inspects controls during
-  active capture and does not record their text.
+  samples when the user enables the service in Android settings. The service
+  and its private bridge run in a separate `:telemetry` process; the editor and
+  capture process talk to them through `TelemetryClient.kt`. This keeps tap
+  tracking alive when the WebView process is killed or busy, and exceptions
+  raised by a vendor accessibility node are contained inside the service.
+  For ordinary clicks, a short-lived in-memory map of clickable node bounds
+  (keyed by source node ID, never persisted or containing text) recovers a
+  click whose source node disappears during an immediate panel transition; it
+  also resolves a unique clickable child of an oversized wrapper or a nearby
+  clickable ancestor. Play Store bottom navigation and Chrome's overflow
+  button have narrow fallbacks for controls that report selection or popup
+  opening instead of a click. Selection events on tab cells are accepted even
+  when the view's
+  `selected` flag updates after the event; a peer strip and non-scrollable
+  parent are still required, and ViewPager or scrollable-bar selection is
+  rejected. On the tested OxygenOS Home, a direct launch can use the actual
+  dock bounds of Play Store or Chrome when the launcher does not emit a click,
+  including cold launches that display a splash screen. A Nord 5 take verified
+  the dock launch, all three tested Play Store tabs (Apps, Games, Search), and
+  the Chrome menu without adding a zoom for a swipe or Recents return. The
+  service only inspects controls during active capture and does not record
+  their text. `getAccessibilityPermissionStatus` reports `trusted` only when
+  the system switch is on **and** the service is actually connected; `enabled`
+  and `connected` are also exposed separately. Home, the floating recorder,
+  onboarding and Settings show live Tap focus state and offer a one-tap action
+  to turn it on or fix a disconnected service. The setup row reports the
+  live Android click subscription. If the switch is on but the subscription
+  is unusable, capture reports the problem before starting the encoder.
+  Android does not promise to deliver usable taps from every app. A saved
+  take warns when no taps were detected, when Tap focus
+  disconnected during the take (including a mid-take disable/re-enable), when
+  samples could not be read completely, or when the sidecar write failed.
 - Taps are presented as a touch indicator, never a mouse cursor. A tap at
   `(cx, cy)` renders blue concentric rings and no cursor sprite, in preview and
   export alike.
-- Auto-zoom uses reported accessibility taps: each scheduled visit starts
-  200 ms before the press and uses adaptive depth. Repeats in the same area
-  can share a visit; different targets get separate visits when both fit.
+- Auto-zoom starts a spaced visit 250 ms before the press and frames it at
+  1.5× for up to 2000 ms before extending for repeats. A rush of nearby
+  presses can share a frame; separate compact visits glide between targets
+  over 1000–1300 ms when space permits. The camera slows into the next tap
+  and finishes settling under its ripple. A quick turn carries the previous
+  motion into the next pan. Widely separated targets in a burst
+  stay wide. Every press has its own anchored ring, including overlapping repeats.
+  Focused fields, keyboard opening and checkable controls can supply
+  missing clicks. API 36+ checked-state events are recognized too.
   Swipes and notification/SystemUI controls produce no zoom, and a tap too
   late to fit cannot erase an earlier visit. Auto-apply does not depend on a
   visible preview canvas.
-- Spaced taps return to the wide frame between visits. Short blocks fit the
+- Spaced taps return to the wide frame between visits. Identical automatic
+  fragments at a split share a continuous camera move. Short blocks fit the
   shared spring to the available time instead of running competing ramps. Touch
-  rings fade in 420 ms and light blur follows fast camera movement. See
+  rings guide the eye for 150 ms before an isolated press, then fade in
+  420 ms. Light blur follows fast camera movement. Preview samples the media
+  clock at up to 60 fps and updates the editor playhead at about 30 Hz.
+  Android export keeps sparse screen changes within half an output tick of
+  their source presentation time, even across long holds. See
   [Motion parity](../docs/MOTION-PARITY.md) for the Windows measurements.
 - The recording HUD bar fits phone widths: the desktop-width idle bar used to
   overflow to the left and clip the Record button (449 px bar on a 411 px
@@ -178,9 +212,13 @@ treating the API level as the gate.
 - The portrait editor gives the preview the full width above the timeline.
   Decoded frames are copied through a 2D canvas before Pixi upload on Android
   (this WebView returns black for a Pixi `VideoSource`); playback copies are
-  capped at 960 px, and paused frames return to full resolution. The preview
-  refreshes its first frame after a cold start, and filmstrip extraction
-  retries once on a slow decoder.
+  capped at 960 px, and paused frames return to full resolution. Each composed
+  preview update refreshes that canvas directly; it must not wait on
+  `requestVideoFrameCallback`, which arrives far below source rate for the
+  off-screen WebView video and causes stale touch/camera overlays and dropped
+  decoder frames. The preview ticker is capped at 60 fps to match export.
+  The preview refreshes its first frame after a cold start, and filmstrip
+  extraction retries once on a slow decoder.
   Editing panels temporarily replace the timeline and its action strip. The
   preview and playback controls stay visible and usable without a dimming layer.
   Close, Android Back, or a different tool returns to the timeline or switches
@@ -202,9 +240,16 @@ treating the API level as the gate.
   compact Export label leaves room for the project name while keeping its
   touch target, and the title truncates as one line at 360 px.
   Aspect ratio and Crop sit at the start of the preview toolbar.
-  Android Back closes the current crop, aspect,
-  rename or export overlay before leaving the editor. A completed export
-  offers **Open export**.
+  Android Back walks the active flow instead of leaving: it dismisses an open
+  menu or dialog, closes the current crop, aspect, rename or export overlay,
+  inline tool panel or Settings sheet, or cancels a Home rename/search/
+  selection first; from the editor it opens Home, and only Home with nothing
+  open falls through to the system. A completed export offers **Open export**.
+  On Android 14+ with predictive gestures, the editor reveals an inert Home
+  using the library already in memory. Only release invokes the normal Home
+  action (pause, save, refresh). Sheets, menus and inline tools follow Back
+  progress, and the tour previews the preceding page. Unobstructed Home
+  releases the callback so Android can render its own task transition.
   The ruler keeps its labels below the playhead timestamp and omits the
   desktop hover guide. Zoom blocks show a complete icon or depth only when
   they fit. The phone's aspect picker fits the standard presets without
@@ -216,7 +261,11 @@ treating the API level as the gate.
 - Settings opens over the current library or editor without replacing it.
   The library drawer and Settings use short transform/opacity transitions
   without background blur. Reduced motion removes translation; Android Back
-  dismisses the active sheet or drawer before leaving the app. The Settings
+  walks one step back through Home and editor surfaces (menus, popovers,
+  Settings/drawer/cleanup/account dialogs, search, selection, inline rename,
+  inline crop/tools, Export, the editor's Home button) before exiting the app.
+  Inline rename cancels without saving and stops Escape from closing the Home
+  sheet behind it. The Settings
   sheet now follows Home's neutral gray system: a #1c1c1c sheet, #1d1d1d
   category rail, #3a3a3a rules, uppercase micro-section labels, equal-width
   General/Recording/Motion/Dev tabs and teal only on the active tab and the
@@ -299,10 +348,31 @@ treating the API level as the gate.
   webcam, audio, video wallpaper), so library cleanup does not treat a project
   as having no dependencies.
 
+### Android MP4 export
+
+The Android renderer uses WebCodecs for video and the local MP4 muxer for
+audio. Unedited AAC can pass through, including a split that leaves every
+sample in place. Audio edits, cuts, gaps and speed changes use the offline
+timeline mixer and AAC encoder. Desktop FFmpeg IPC is unavailable in this
+host. An expected audio track with zero encoded packets fails before publication.
+Use the container start as the shared origin: the embedded mic can start
+later than the screen. Preserve that delay on AAC passthrough and place the
+decoded track at its source offset **before** mapping edits and speed changes.
+When mixing edits, a short in-memory WebCodecs round trip measures whole
+packets of encoder delay once per format. Discard only confirmed priming
+packets, keep the decoder configuration and drain the tail. This probe
+never plays sound or uses the recording. Android reads the source dimensions
+from video metadata at export time, even before the first Pixi frame is ready.
+For variable-rate captures, repeat frames reuse the uploaded screen texture.
+Only an effect-free scene with a static background can reuse a finished frame;
+each output timestamp still goes through the encoder. Android limits the
+encoder backlog to 24 frames and samples intermediate rendering progress at
+most every 100 ms. Export diagnostics include the audio processing time.
+
 ## Open work
 
 - Floating controls **during** capture reuse the recorder WebView (its host
-  is reparented into a secure system overlay window on capture start) but
+  is reparented into a system overlay window on capture start) but
   render an **HTML pill**, not Sileo's SVG silhouette: the overlay WebView
   painted the SVG goo shape from a stale, shrunken raster (a 138x40 rect
   painting at ~60x18 in measured frames), while HTML layers painted
@@ -382,6 +452,170 @@ treating the API level as the gate.
 
 ## Verification
 
+### Recording load (2026-12-18)
+
+In an API 37 emulator take, freezing only the floating timer's presentation
+while capture continued reduced main-app + WebView CPU on a static Settings
+screen from 199% to 13% of one logical core. The recorder WebView was still
+animating even though Settings suppressed the overlay in the recording. The
+production HUD now uses synchronized opacity tracks at the Halogen reference
+cadence (36 steps per 1.2 s), updates the clock once per second and stops
+setup permission polls during a take. The editor remains available for the
+notification stop handler. Tap focus also coalesces repeat content changes
+in covered windows and bounds child queries during snapshots and recovery
+([details](../docs/MOTION-PARITY.md#tap-focus-during-continuous-content-changes-2026-12-18)).
+
+A matched adjacent before/after pair after an emulator reboot
+(`0f12a4ac` → `a34c1947`, 720×1600, Tap focus on, microphone off, debugger
+detached for sampling): combined app, WebView and telemetry CPU dropped
+from 84.2% to 30.4% of one core over six still seconds, and from 97.0% to
+49.7% over 12 alternating 535 ms Settings swipes. Settings reported 163/343
+versus 135/386 janky frames, p95 65 versus 34 ms, and 38 versus 7 slow UI
+thread frames. Whole-take bounds snapshots fell from 19 to 16 with both
+subsequent row taps matched in the cache both times. An earlier pair before
+the tap-cache changes (`0f12a4ac` → `709448de`) measured 192.5% → 103.6%
+idle and 156.2% → 104.7% scrolling; host load changes absolute emulator
+numbers. The emulator uses software AVC; these observations do not establish
+Nord 5 performance. See
+[recording load](../docs/COMMANDS.md#recording-load-emulator-or-phone)
+for the passive device check.
+
+The final integration build `a34c1947` adds the coalesced background tap
+cache, bounded child queries and Chrome cold-start probe fixes. On the same
+emulator it passed the recorder renderer checks, both Settings taps with
+pause/resume telemetry, real-overlay wave/freeze and Pause/Resume/Stop with
+editor handoff, and `--apps --rapid` (all 11 taps, nine fitted visits, no
+main-thread stall). After a host-load Settings ANR, a reboot cleared the
+emulator before the final paired timing run and a repeat of the real-overlay
+HUD handoff check. The same APK is installed on the Nord 5; its four
+preserved project, recording and sidecar files still match the SHA-256
+baseline and no projection is active. A phone before/after lag measurement
+still needs a take approved on the phone.
+
+### Camera motion and filter visibility (2026-12-16)
+
+The [rendered Clock comparison](../docs/MOTION-PARITY.md#rendered-android-comparison-2026-12-16)
+covers the four-key take with webcam and microphone. The 1,331-frame export
+passed the 60 fps timestamp and visual travel checks. An Intel emulator GLES
+issue made the recorded layer transparent whenever a blur filter was active.
+`vite.android.config.mjs` changes Pixi's stencil setup order at build time:
+allocate storage before attaching it. Recheck this when updating Pixi.
+The physical Nord 5 measurements in this repository predate this build.
+
+### Tap focus reliability (2026-12-16)
+
+On the Nord 5, Android's Accessibility page showed Tap focus as "Not working"
+after it had been turned on. `dumpsys accessibility` and the system log showed
+the service in `mEnabledServices` but also in `mCrashedServices`: the service
+was bound in the WebView editor's process, and when that process was killed or
+distressed, Android marked the service crashed and waited for the user to
+toggle it. The bridge only checked the Settings switch, so the app kept saying
+Tap focus was on. This is a known behavior of OEM battery management on
+OnePlus/ColorOS Android 16, not just this app.
+
+The accessibility service and a private `ContentProvider` now live in the
+separate `:telemetry` process. Capture sends its session clock, pause/resume,
+screen size, origin alignment and sample reads through that provider. A bad
+node event cannot crash the service. On the API 37 emulator:
+
+- `app.tapswoop.android.debug:telemetry` (~140 MB virtual / lightweight RSS) and
+  the WebView process ran separately; `kill -9` of the WebView process left the
+  service bound and `Crashed services` empty. A fresh activity reconnected with
+  `trusted:true, enabled:true, connected:true`.
+- Disabling the service in settings changed the bridge result to
+  `trusted:false, enabled:false, connected:false`, logged `service disconnected:
+  unbound`; re-enabling logged `service connected` and returned true again.
+- A native take with two real Settings taps (`Network & internet`, then
+  `Display & touch`) produced two click/mouseup pairs in its sidecar. The
+  center coordinates were 0.5, 0.3034 and 0.5, 0.8796; both full-width rows
+  had normalized height 0.0906. The dump helper unbinds and rebinds the
+  emulator's accessibility services during its temporary UiAutomation session;
+  the telemetry process kept the session state through those rebinds.
+- `node dev/verification/tap-focus-ui-check.mjs` verified the Home warning and
+  RecorderSetup row in Chrome, including the live switch from off to active.
+  The packaged onboarding, Cut Room and recorder UI gates still pass at 360,
+  390 and 430 px.
+
+The switch, connection and capture results are distinct. An enabled but
+disconnected service gets **Fix**. On the Nord 5 the 18:01 and 18:03 tests
+both saved empty tap files before OxygenOS killed the app and its tracking
+process on swipe-away. The later `Crashed services` entry alone cannot
+explain those misses. Android rebound the service at 18:04:22. A diagnostic
+take at 18:16 showed the event stream was reaching the service, but two Play
+Store tabs were dropped because their `isSelected` flags had not updated when
+the selection event was read. The revised resolver accepted all three Play
+Store tabs on API 37 fixtures and on a real Nord 5 take at 18:42; the dock
+launch, Apps, Games and Search all produced paired clicks with no warning.
+`verify-telemetry.mjs --empty`, `--interrupt` and `--pause` cover the save
+notices and clock recovery.
+
+A later Nord 5 take (`20261216-184836-47e7f7`) showed the Play Store profile
+panel opening at about 14.6 s with no corresponding tap sample. Its counters
+had `clicks=1, noClickSource=1`: the click arrived while the panel transition
+had invalidated the source node. The service now keeps up to three
+pre-transition snapshots of clickable bounds keyed by node ID (in memory,
+during active capture only) and recovers a source-less click from the event's
+node ID. On the phone, six profile taps matched the cache (`cacheMatch=6`);
+a forced source-less build recovered all six (`cachedSource=6, clicks=6`)
+with the expected `(0.8888, 0.0857)` bounds. That APK was `a546c9b1…2faf53903`.
+
+The 22:54 and 22:55 Nord 5 takes exposed a separate failure: both tap files
+were empty and the last take had **zero accessibility callbacks** despite a
+bound service. After a process restart and a Settings toggle, two Android
+16 bindings could share one client. A late reset from one invalidated the
+other without `onUnbind`. The recorder now checks `getServiceInfo()` for a
+live click subscription, including at the start of each take. On Android 16
+it labels every framework main-executor initialization task, checks again
+after binding settles, and retries the initialization once if the user still
+has this service enabled and Android still lists it as bound. After that
+retry it waits for an actual callback before reporting connected. Final APK
+`d7c48bcb…9bcf5979` (94,324,192 bytes) preserved all eight existing Nord 5
+files; it passed startup/late reset checks, three consecutive real six-tap
+takes with six matching zooms, and all emulator telemetry and auto-zoom
+verifiers. See `docs/MOTION-PARITY.md` for the reproduction and verification.
+
+The next user take (00:26) still saved no taps: it passed the start check,
+then received only five callbacks in 18.76 s with no bind/unbind or kill in
+Android's event log — a reset arriving after startup. The service now
+retains the initialization runnable and a watchdog re-checks the live
+subscription every second for the life of the binding, replaying it only
+while Tap focus is still enabled and listed as bound, and reports connected
+again only after a real callback. A heartbeat also logs the main thread's
+stack if event handling stalls over 2.5 s instead of failing silently.
+Watchdog APK `bb459bbd…79b48cd` (94,328,652 bytes) is installed in place on
+the Nord 5 and emulator with all 12 existing phone files intact. A reset
+injected **during** a live Nord take logged `subscriptionLost=1`, recovered
+to trusted inside the repair window, and still saved all six taps with six
+matching zooms; the same reset while idle was repaired before the next take.
+
+The following user take saved six taps but missed both Play Store profile
+taps: the clicks arrived source-less during the panel transition and only
+one bounds snapshot had succeeded (`cacheSnapshots=1, mainStall=1`). The
+saved stall stack showed launcher-label loading (`loadLabel` for every
+app) blocking the service main thread on the first Home event of a fresh
+process. Labels now load once on a background thread, preloaded at
+connect. Snapshot builds are breadth-first, time-boxed at 800 ms, and
+keep partial bounds on timeout; a broader concurrent builder was tried,
+flooded the target app with node requests, and was reverted. Source-less
+clicks re-ask for their source at +100/+550 ms and finally search the live
+windows for the tapped node ID behind its panel. Final APK
+`30a5438a…df3254` (94,337,508 bytes) passed warm and cold Play Store takes
+6/6 with no stall, the mid-take reset injection 6/6, and preserved all 14
+existing phone files. See `docs/MOTION-PARITY.md`.
+
+On API 37, `node dev/verify-audio-export.mjs --motion --delayed` preserved all
+172 source AAC packets and their timestamps through a split (first packet
+315 ms). Adding `--mute` forced a mix and silenced the second clip. The
+encoder introduced 2,048 samples of delay at 48 kHz; compensating restored
+the tone onset from 379.125 ms to **336.5 ms**, matching the source. Both
+exports had 240 frames at 60 fps, 576×1280. Immediately after reopening, the
+old exporter had used the 1280×720 placeholder despite 360×800 metadata.
+
+The floating HUD on the same emulator stayed at (298, 132), 236×128 px
+while its separate panel opened. Pause, resume, stop and editor handoff
+completed. A separate camera take retained its upright 720×1280 bubble and
+−90° track rotation across pause/resume.
+
 The Cut Room debug APK was built and installed on the API 37 emulator. APK
 metadata reports `TapSwoop` and `app.tapswoop.android.debug`. On the new package,
 the microphone verifier passed fresh capture consent, notification pause/resume
@@ -444,7 +678,20 @@ Three Android-specific behaviours were fixed:
   clip on the emulator.
 
 `previewFrameTexture.test.ts` covers the Android canvas path, stable texture
-reuse, and the playback cap with full-resolution paused frames.
+reuse, per-update frame refresh without `requestVideoFrameCallback`, and the
+playback cap with full-resolution paused frames.
+
+On the Nord 5, the latest `20261216-184836-47e7f7` project had six Play Store
+tab taps and six fitted zoom blocks, each starting exactly 250 ms before its
+tap. The sidecar and video clock were aligned; preview playback was not.
+Before the fix, `requestVideoFrameCallback` gated canvas uploads and a 6.2 s
+sample dropped 131 of 275 decoded frames while copying only ~19 frames/s. The
+same MP4 played smoothly in a standalone hidden video. After the fix the
+preview updated from the canvas on every composed frame (about 1.3 ms per
+copy), ran through the full zoom sequence with zero new dropped frames and
+matched real time after startup. Existing project and recording files stayed
+byte-identical across the in-place install and tests. The final APK
+(SHA-256 `c69adb6d…cd236d229`) is installed on the Nord 5.
 
 `node --test bridge/bridge.test.mjs bridge/android.test.mjs` runs 9 tests:
 export byte transport, whole-buffer saves, upload abort, wallpaper upload,
@@ -892,3 +1139,100 @@ video was already in app storage created a separate project ID, and its
 
 For WebView diagnostics, use `chrome://inspect` with a connected device.
 Android logs: `adb logcat -s Recordly RecordlyWeb RecordlyServer NativeBridge`.
+
+### Feedback mail handoff (2026-12-17)
+
+Android feedback goes to the maintainer's Gmail
+(`neerubhavidittomao@gmail.com`) through the device's own mail app; the
+desktop Supabase path is untouched. `NativeBridge.sendFeedbackEmail`
+builds an `ACTION_SENDTO` intent with a `mailto:` URI whose query carries
+`to`/`subject`/`body` (`mailto:?to=…&subject=…&body=…`), keeps the picker
+to mail apps, and attaches user files from `cache/feedback/` as
+`EXTRA_STREAM` with `ClipData` read grants (verified readable back
+before handing off — without ClipData the grant dies at the chooser hop
+and Gmail reports "failed to attach").
+
+Two Gmail quirks shaped this form, both verified in Gmail compose on the
+Nord 5 (`b4ba93a8`): extras-only SENDTO drops Subject/Body, and a path
+form (`mailto:addr?subject=…`) drops or mangles the recipient chip. The
+`?to=` query form is the only tested variant that shows the correct To
+chip, Subject, Body, and attachment chip at once.
+
+Mail apps do not reliably report send vs. discard back — Gmail returns
+`RESULT_CANCELED` even after a successful send (confirmed: the test
+email reached Sent while TapSwoop was told "canceled"). Completion
+therefore only means "handed off": the dialog closes with a toast
+("Finish sending in your mail app — your draft is kept here until you
+do."), never claims delivery, and the draft (text + attachments) stays
+in TapSwoop until the user clears it. Backing out of compose or
+cancelling the chooser loses nothing.
+
+Every Android feedback also attaches a bug report by default
+(`tapswoop-bug-report-<yyyymmdd-hhmmss>.json`, report v2, built by
+`collectFeedbackBundle()`):
+
+- **Session log** since diagnostic capture installed at app start
+  (`main.tsx`; warn/error console lines, window errors/rejections,
+  explicit milestones — auth, editor source load/unload, capture
+  start/stop with outcomes — visibility/online/navigation breadcrumbs;
+  300-entry ring, consecutive repeats collapsed to `×N`, byte-capped at
+  290 KB dropping oldest).
+- **Export diagnostics**, now persistent on Android
+  (`appendExportDiagnostic`/`getExportDiagnostics` implemented in
+  Kotlin, `files/export-diagnostics.log`, last 60 entries), so they
+  survive restarts instead of living only in renderer memory.
+- **Native section** (`getBugReportNativeSection`, Android-only):
+  device/app facts (model, Android/WebView versions), live tap-telemetry
+  state (enabled/connected/active/disconnects) plus the last take's
+  aggregate signal counters (`last-tap-counts.txt`, written on every
+  stop), capture lifecycle (`CaptureSession` event ring + last-take
+  size/duration, persisted in `cache/capture-diagnostics.json` across
+  restarts; also served by `getLastNativeCaptureDiagnostics`),
+  permission states, storage headroom, and process runtime/memory.
+- **Renderer facts**: GPU renderer/vendor (WebGL probe), JS heap, a
+  content-free live-view snapshot (dialog/canvas/video counts,
+  dimensions, form-control count), registered feature snapshots
+  (`sessionSnapshot.ts`; the editor registers clip/zoom/cursor-sample
+  counts, duration, preview readiness — never names or paths), and the
+  last React crash persisted by `AppErrorBoundary`.
+
+Everything passes the existing redactor (native/snapshot strings are
+sanitized recursively) — no emails, tokens, URLs, local paths, project
+names, or DOM text. The email body carries only a short summary
+pointing at the attachment (the user can still remove it in their mail
+app before sending). This replaced the earlier behaviour of dumping up
+to 20,000 characters of diagnostics into the body. Gmail's SENDTO
+compose reliably reads only a single `EXTRA_STREAM` Uri — list forms
+(Serializable or Parcelable) attach nothing, verified on device — so
+when user files ride along with the bug report, Kotlin packs everything
+into one `tapswoop-attachments-<stamp>.zip` (original safe names kept
+inside) and attaches that single file.
+
+Verified live on the Nord 5 and emulator with build
+`6ee2de14…32b07ff`: with-attachment send (To/Subject/Body/diagnostics/
+attachment all present in Gmail compose; marked test email accepted and
+queued in Gmail Outbox), text-only compose, chooser-cancel and
+compose-discard paths (draft preserved, no false "sent"), and the
+feedback dialog/Contact showing only the maintainer's Gmail. The
+receiving address was later changed to `neerubhavidittomao@gmail.com`
+and the bug-report attachment added; both re-verified on device. The
+v2 report (build `50956c0a…20c0c63`) was verified by generating a real
+report from an open editor project on the Nord 5, pulling the attached
+file, and inspecting it: persisted export probe and capture events
+survived a force-stop, and the editor/GPU/native sections carried the
+values above.
+
+### Startup destination (2026-12-17)
+
+A fresh launch lands on Home (the dashboard inside the editor surface),
+not in the most recent project. `MainActivity` states the intent per
+surface load via `startupView`: `home` for the cold launch, `editor`
+for recording handoffs (surface navigation, overlay-take reload, and
+the orphan-adopt cold load). Kotlin's `getEditorStartupView` returns
+empty so the URL param decides. On a `home` load the renderer still
+hydrates the current project/session behind the dashboard
+(`useInitialEditorSource`, Android-only gate), so the "Currently
+editing" card tap reveals the loaded editor — the same shape as
+desktop's open-dashboard choice. Verified on the emulator: cold launch
+→ Home, tapping a project → editor; a recorded take reloads with
+`startupView=editor` and opens the new recording in the editor.

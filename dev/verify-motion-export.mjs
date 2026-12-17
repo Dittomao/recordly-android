@@ -69,7 +69,9 @@ try {
 	try {
 		await action.click();
 		saved = await (await page.waitForFunction((state) => state.saved, binding, {
-			timeout: 300_000,
+			// Software encoding a camera track alongside the screen can take
+			// more than five minutes on the API 37 emulator.
+			timeout: 600_000,
 		})).jsonValue();
 	} finally {
 		await binding.evaluate((state) => state.restore()).catch(() => {});

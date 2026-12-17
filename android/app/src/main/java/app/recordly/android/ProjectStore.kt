@@ -296,10 +296,14 @@ class ProjectStore(
         TouchPresentation.applyToProject(project, legacyMotion = needsTouchMotionMigration(file))
         applyTouchLookMigration(file, project)
         setCurrentPath(file.path)
+        val displayName = idOf(file)?.let { readMeta(it).optString("name", "") }
+            ?.takeIf { it.isNotEmpty() }
+            ?: defaultName(file)
         return JSONObject().apply {
             put("success", true)
             put("project", project)
             put("path", file.path)
+            put("name", displayName)
             put("recovered", false)
         }
     }

@@ -7,4 +7,7 @@
      must never be toastable to another app. -->
 <paths>
     <files-path name="media" path="media/" />
+    <!-- Feedback attachments decoded from the renderer, shared only as
+         mail-intent EXTRA_STREAM grants for files written there. -->
+    <cache-path name="feedback" path="feedback/" />
 </paths>

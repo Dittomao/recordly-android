@@ -22,8 +22,12 @@ const origin = `http://127.0.0.1:${port}`;
 const server = spawn(process.execPath, ["dev/serve.mjs", "--port", String(port), "--root", "android/app/src/main/assets/renderer"], { cwd: root });
 
 const nativeShim = `
-window.__rec = { resizes: [], start: null, closed: false, ready: false };
+window.__rec = { resizes: [], start: null, closed: false, ready: false, focusChecks: 0 };
 window.TapswoopRecorder = {
+  tapFocusStatus() {
+    window.__rec.focusChecks++;
+    return JSON.stringify({ trusted: true, enabled: true, connected: true });
+  },
   ready() {
     window.__rec.ready = true;
   },
@@ -117,6 +121,10 @@ async function expand(page) {
 		() => document.querySelector("[data-sileo-toast]")?.getAttribute("data-expanded") === "true",
 	);
 }
+
+const readDots = (page) => page.locator(".recording-hud circle").evaluateAll(
+	(nodes) => nodes.map((node) => getComputedStyle(node).opacity),
+);
 
 try {
 	await new Promise((resolve, reject) => {
@@ -271,6 +279,13 @@ try {
 			await wait(60);
 			const height = await page.locator("[data-sileo-body]").evaluate((node) => node.getBoundingClientRect().height);
 			assert(height > 120, `reduced motion body ${height}`);
+			await page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-started")));
+			await page.locator(".recording-hud").waitFor();
+			const still = await readDots(page);
+			assert.equal(still.length, 21);
+			await wait(340);
+			assert.deepEqual(await readDots(page), still, "Reduced motion must hold the wave still");
+			await page.waitForFunction(() => document.querySelector(".recorder-halogen-time")?.textContent === "0:01");
 		} finally {
 			await page.close();
 		}
@@ -341,9 +356,15 @@ try {
 			const hudBox = await hud.page.locator(".recording-hud").boundingBox();
 			assert(hudBox && hudBox.width <= 140 && hudBox.width >= 80, `pill width ${hudBox?.width}`);
 			assert(hudBox && Math.abs(hudBox.height - 40) <= 1, `pill height ${hudBox?.height}`);
-			// Compact recording pill must not auto-dismiss.
+			const checks = await hud.page.evaluate(() => window.__rec.focusChecks);
+			assert(checks > 0, "Setup must check Tap focus");
+			const initialDots = await readDots(hud.page);
+			await wait(330);
+			assert.notDeepEqual(await readDots(hud.page), initialDots, "Recording wave did not advance");
+			// Compact recording pill must not auto-dismiss or poll the closed setup.
 			await wait(1200);
 			assert.equal(await hud.page.evaluate(() => window.__rec.closed), false, "recording pill dismissed itself");
+			assert.equal(await hud.page.evaluate(() => window.__rec.focusChecks), checks, "HUD is polling Tap focus");
 			// Tapping the pill asks the native host for the controls panel;
 			// the pill itself must not resize or move.
 			const before = await hud.page.locator(".recording-hud").boundingBox();
@@ -354,11 +375,19 @@ try {
 				before && after && Math.abs(before.x - after.x) < 0.5 && Math.abs(before.y - after.y) < 0.5 && Math.abs(before.width - after.width) < 0.5 && Math.abs(before.height - after.height) < 0.5,
 				`pill moved on panel toggle ${JSON.stringify({ before, after })}`,
 			);
-			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-paused")));
+			await hud.page.evaluate(() => window.dispatchEvent(
+				new CustomEvent("tapswoop-recording-paused", { detail: { elapsedMs: 59_800 } }),
+			));
 			await hud.page.waitForFunction(
-				() => document.querySelector("svg text")?.textContent?.trim().startsWith("0:") === true,
+				() => document.querySelector(".recorder-halogen-time")?.textContent === "0:59",
 			);
+			const frozenDots = await readDots(hud.page);
+			await wait(360);
+			assert.deepEqual(await readDots(hud.page), frozenDots, "Paused wave moved");
+			assert.equal(await hud.page.locator(".recorder-halogen-time").textContent(), "0:59");
 			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-resumed")));
+			await hud.page.waitForFunction(() => document.querySelector(".recorder-halogen-time")?.textContent === "1:00");
+			assert.notDeepEqual(await readDots(hud.page), frozenDots, "Resuming did not restart the wave");
 			await hud.page.evaluate(() => window.dispatchEvent(new Event("tapswoop-recording-stopped")));
 			await hud.page.waitForFunction(() => window.__rec.closed === true, null, { timeout: 4000 });
 			assert(hud.errors.length === 0, `HUD console errors ${hud.errors.join(" | ")}`);

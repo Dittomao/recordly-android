@@ -69,6 +69,7 @@ try {
 	});
 	await mkdir(out, { recursive: true });
 	const shim = await readFile(join(root, "bridge", "bridge.js"), "utf8");
+	const androidAdapter = await readFile(join(root, "bridge", "android.js"), "utf8");
 	const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || "chrome" });
 	try {
 		for (const [width, height] of [[360, 720], [390, 790], [430, 850]]) {
@@ -85,7 +86,7 @@ try {
 			}, seenKey);
 			await page.route("**/__bridge/bridge.js", (route) => route.fulfill({
 				contentType: "application/javascript",
-				body: `${shim}\n(() => {${testHost}})();`,
+				body: `${shim}\n(() => {${testHost}})();\n${androidAdapter}`,
 			}));
 			await page.goto(`${origin}/?windowType=editor&onboardingPreview=0`);
 			const tour = page.locator("[data-tapswoop-onboarding]");
@@ -179,6 +180,20 @@ try {
 			await tour.getByRole("button", { name: "Get started", exact: true }).tap();
 			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "2 / 5");
 			await tour.locator("[data-cut-back]").tap();
+			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "1 / 5");
+			assert(await page.evaluate(() => window.__recordlyDismissCutRoomOverlay()),
+				"Android Back on the first tour page is swallowed");
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 5");
+			await tour.getByRole("button", { name: "Get started", exact: true }).tap();
+			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "2 / 5");
+			await page.evaluate(() => {
+				window.__recordlyBackPreview.start(1);
+				window.__recordlyBackPreview.progress(.55);
+			});
+			await tour.locator("[data-back-destination] .cut-onboarding-stage").waitFor();
+			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "2 / 5");
+			assert(await page.evaluate(() => window.__recordlyDismissCutRoomOverlay()),
+				"Android Back steps back one tour page");
 			await page.waitForFunction(() => document.querySelector(".cut-onboarding-count")?.textContent === "1 / 5");
 			await page.reload();
 			await page.locator(".cut-dashboard").waitFor();

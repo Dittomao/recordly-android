@@ -13,7 +13,12 @@
     controls, and tab bars across apps (filtering out scroll/pager noise).
     `typeWindowStateChanged` confirms Chrome's overflow popup or a direct
     launch from a known Home/dock app icon when the launcher consumes its click.
-    Focus changes, content floods, and scrolls are ignored.
+    Focus events are restricted to editable controls. Scrolls are ignored.
+
+  * `typeWindowContentChanged` coalesces refreshes of the bounds cache on a
+    worker. Only state-description or API 36+ checked-state changes can report
+    switches/checkboxes/chips that toggle without `typeViewClicked`. Ordinary
+    content changes never generate a tap without a confirmed control activation.
 
   * `canRetrieveWindowContent="true"` is required to read `event.source`, and
     `getBoundsInScreen` is the only way to turn a clicked *view* into a
@@ -25,7 +30,7 @@
     toolbar button behind it. No raw touch input is intercepted.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeViewClicked|typeViewLongClicked|typeViewFocused|typeViewSelected|typeWindowStateChanged|typeTouchInteractionStart|typeTouchInteractionEnd"
+    android:accessibilityEventTypes="typeViewClicked|typeViewLongClicked|typeViewFocused|typeViewSelected|typeWindowStateChanged|typeWindowContentChanged|typeTouchInteractionStart|typeTouchInteractionEnd"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"

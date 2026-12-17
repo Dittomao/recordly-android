@@ -20,7 +20,9 @@ import org.json.JSONObject
  *   cursorClickEffect       echo    (concentric rings at the tap)
  *   cursorClickEffectColor  #2563EB (visible on light and dark UI)
  *   cursorIdleHide.enabled  false   (see below)
- *   connectZooms            false   (each tap gets its own zoom in/out)
+ *   connectZooms            true    (glide smoothly across nearby taps; return wide on pauses)
+ *   connectedZoomGapMs      700     (outer connection limit; touch runs use at most 100 ms)
+ *   connectedZoomDurationMs 500     (crisp pan glide between targets)
  *   zoomClassicMode         true    (frame the tap, do not follow a cursor)
  *   zoomMotionBlur          0.20    (subtle shutter blur, only in motion)
  *
@@ -29,11 +31,9 @@ import org.json.JSONObject
  * instant of the tap and fades in over 150 ms — the pulse would start after
  * the finger. Disabling idle hide makes the pulse begin with the tap.
  *
- * Touch framing has no continuous pointer to follow. Connected zooms keep the
- * camera between nearby taps instead of zooming out, and automatic framing
- * follows move samples (including a swipe's scroll position). Classic framing
- * anchors every auto region on the tapped view and gives each tap a complete
- * zoom in and out.
+ * Touch framing has no continuous pointer to follow, so classic framing
+ * anchors every auto region on the tapped view. The renderer only connects
+ * compressed automatic visits; spaced presses each get a return to wide.
  *
  * The click effect is a platform policy, like hiding the sprite: a white or
  * gray pulse disappears on a light notification card, and Recordly's desktop
@@ -65,6 +65,8 @@ object TouchPresentation {
     private const val TOUCH_EFFECT = "echo"
     private const val TOUCH_COLOR = "#2563EB"
     private const val TOUCH_ZOOM_BLUR = 0.20
+    private const val TOUCH_CONNECTED_ZOOM_GAP_MS = 700
+    private const val TOUCH_CONNECTED_ZOOM_DURATION_MS = 500
     private const val MOTION_PREFS_FLAG = "_androidTouchMotionV1"
 
     /**
@@ -74,7 +76,9 @@ object TouchPresentation {
     fun applyToEditor(editor: JSONObject, legacyMotion: Boolean = false) {
         editor.put("showCursor", false)
         editor.put("loopCursor", false)
-        editor.put("connectZooms", false)
+        editor.put("connectZooms", true)
+        editor.put("connectedZoomGapMs", TOUCH_CONNECTED_ZOOM_GAP_MS)
+        editor.put("connectedZoomDurationMs", TOUCH_CONNECTED_ZOOM_DURATION_MS)
         editor.put("zoomClassicMode", true)
         // Recordly's default Focused preset: 200 ms in, 200 / 0.7 ms out.
         // Its visible curve matches the Windows reference. The shared

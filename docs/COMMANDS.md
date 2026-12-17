@@ -38,6 +38,12 @@ Start-Process $emulator -ArgumentList @(
 On a low-memory host use `-no-window`; the verifiers use `adb` and a forwarded
 WebView DevTools socket, so a window is not required.
 
+For the four-key motion gate, run `verify-autozoom.mjs` **without** flags,
+then `verify-motion-export.mjs`, then `dev/measure-zoom.py` with `--clock`
+as shown below. Do this before the rapid or cross-app tests replace the open
+take. A 60 fps file can still lose the recorded screen during filtered frames;
+the optical check catches this. See the [Intel emulator comparison](MOTION-PARITY.md#rendered-android-comparison-2026-12-16).
+
 ## Gates
 
 ```powershell
@@ -85,6 +91,10 @@ It refuses an emulator without a visible Windows window, checks the timeline
 during a finger drag, opens the aspect picker, Export and inline tools, and
 saves native screenshots and a replay under `dev/verification/cut-room/visible/`.
 
+The Cut Room harness also checks swipe progress and cancellation over Settings,
+both editor swipe directions, and the transition to an interactive Home only
+after commit. `dev/verification/cut-room/peek-*.png` shows the midpoint.
+
 ## Emulator verifiers
 
 The app must be installed and running. Each verifier brings the task forward.
@@ -94,18 +104,30 @@ helper process carrying the package in its command line, such as
 
 | Command | Asserts |
 |---|---|
-| `node dev/verify-autozoom.mjs` | 4 Clock keypad taps + 1 swipe → matching click targets and four saved, fitted zoom regions, 200 ms lead, adaptive depth, and a wide beat between visits |
+| `node dev/verify-autozoom.mjs` | 4 Clock keypad taps + 1 swipe → matching click targets and four fitted zooms with 250 ms lead and 1.5× depth. The first pair connects, then two full visits return to wide. `--rapid` adds a repeated key and a neighboring key in a burst. `--apps` adds Clock tab switches, the Chrome launcher icon and overflow menu (requires Chrome set up and pinned on Home). `--apps --rebind` deliberately reconnects Tap focus on a static Chrome toolbar before the menu opens. |
 | `node dev/verify-motion-export.mjs` | Exports the open auto-zoom test take through **Export → Save to device** and uses `ffprobe` to verify 60 fps frame timestamps |
+| `uv run --no-project --with opencv-python-headless --with numpy python dev/measure-zoom.py dev/verification/android-motion-parity.mp4 --clock dev/verification/android-motion-parity-export.json` | After the standard four-key fixture and export, check scale, approach, release, settling, step acceleration, pan displacement, 90–99% coast time, position at contact and return to wide. On a reference MP4 use `--visit START END` (seconds, repeatable) for a stable full move. With just the video path the script finds visible runs for exploration; these omit the slow tails. |
+| `node dev/verify-predictive-back.mjs` | Start in the editor with gesture navigation on API 34+. Inject a real left-edge swipe, capture `back-peek.png`, cancel, then commit from the right edge. Ends on Home. Emulator-only unless `--phone` is passed. |
+| `node dev/verify-audio-export.mjs` | On an onboarded test emulator, load a generated four-second portrait video, split it, export through Save to device, and verify portrait dimensions, 240 H.264 frames and audible AAC on both sides of the split. `--uncut` skips the split. `--motion` adds two tap visits and checks for changes between source frames. `--delayed` starts AAC 315 ms after video and checks audible onset, plus all packet timestamps and hashes for passthrough. `--mute` silences the second clip to exercise the offline mixer. Requires `ffmpeg` and `ffprobe`; writes a fixture, project and gallery export (requires `--phone` on a physical device; clean those up afterwards). |
 | `node dev/verify-export-save.mjs dev/verification/phone-av-sync-fixture.mp4` | A failed save keeps the rendered bytes; retry publishes one byte-identical, visible gallery copy |
 | `node dev/verify-capture.mjs` | microphone take through notification pause/resume/stop, A/V delta ≤ 250 ms, audio ≥ 115 kbps, editor handoff. Requires the overlay appop **denied** so the HUD surface is used; see below. |
 | `node dev/verify-capture.mjs --interrupt` | Android revokes projection when a second app starts recording; editor opens the first take, and a new take asks for fresh consent and saves separately |
-| `node dev/verify-telemetry.mjs` | real Settings taps reach the sidecar as click/mouseup pairs |
+| `node dev/verify-telemetry.mjs` | enables Tap focus, starts a native take, taps real Settings rows, and verifies live `trusted`/`enabled`/`connected` status plus click/mouseup pairs in the sidecar. `--empty` checks a no-tap take saves an empty sidecar with a no-tap notice; `--interrupt` disables and re-enables Tap focus mid-take, preserves samples and checks the disconnect notice; `--pause` verifies the telemetry clock skips the paused span. Emulator only. |
 | `node dev/verify-editor.mjs` | library listing, same-format append, wallpaper byte upload |
 | `node dev/verify-mixed-append.mjs` | mixed resolution, distinct encoder profile, different audio formats, silence, join timing, tap coordinate fit, and lossless compatible append |
 | `node dev/verify-token.mjs` | project URLs persist without the loopback token and are re-authorized on load |
 
 `dev/verification/` receives the artifacts; it is not tracked. The latest
 results are summarized in `android/README.md` and `PORTING-PLAN.md` §18–19.
+
+For a Nord 5 **connected but silent** report, preserve the state before
+installing, toggling the switch or using UIAutomator. Set `RECORDLY_DEVICE`
+to the phone serial and inspect `node dev/adb.mjs shell run-as
+app.tapswoop.android.debug cat cache/last-tap-counts.txt` and
+`node dev/adb.mjs shell dumpsys accessibility`. Empty `signals={}` means
+no callbacks reached an active take, distinct from rejected click bounds.
+Even a consent-dialog UI dump can rebind the service. See the
+[Android 16 binding check](MOTION-PARITY.md#connected-service-with-no-event-delivery-2026-12-16).
 
 ## Floating recording setup
 
@@ -131,23 +153,23 @@ whole 40 px pill to open the body; tap it again to fold it. A tap outside folds
 it and still reaches the app underneath (`FLAG_WATCH_OUTSIDE_TOUCH`). System
 **Back** or **Cancel** dismisses it. It is created only by Home's **New
 recording**; leaving TapSwoop dismisses it, so relaunching never shows a stale
-setup. Apps that hide non-system overlays, such as Settings, hide it while they
-are in front. Start removes the overlay before consent. The notification owns
-pause and stop, and stopping opens the editor. The overlay is intentionally not
-on screen during capture: a secure overlay left a black pill in the raw MP4 on
-API 37, and an ordinary overlay is recorded. To verify a take, record with the
-notification and inspect a frame; `dev/verification/` holds the latest local
-evidence.
+setup. During capture, tap the floating timer for Pause/Resume, Stop or Hide.
+The notification also supports pause and stop. Apps such as Settings can
+suppress the overlay. Where visible, it appears in full-display recordings;
+choose single-app capture for a counter-free take. A secure overlay left a
+black patch in the raw MP4 on API 37 and the Nord 5.
 
 `node dev/verify-recorder-ui.mjs` checks the packaged recorder page in Chromium
 at 360, 390 and 430 px: compact arrival without auto-expansion, tap-to-expand
 with the real Sileo spring, the 20 s idle fold and its interaction reset,
-outside-tap event, Mic toggle, Record reveal, Cancel/Back, reduced motion and
-phone containment. It is a renderer check; the native window, consent and
-notification handoff need the emulator or a device.
+outside-tap event, Mic toggle, Record reveal, Cancel/Back, reduced motion,
+phone containment, timer rollover, wave pause/resume and setup poll shutdown.
+It is a renderer check; the native window, consent and notification handoff
+need the emulator or a device.
 
-The HUD verifiers (`verify-autozoom`, `verify-capture`, `verify-telemetry` and
-the other HUD flows) expect the overlay appop denied:
+`verify-autozoom` supports both the floating setup and the fallback HUD.
+For the fallback HUD notification flow in `verify-capture`, deny the overlay
+appop:
 
 ```powershell
 node dev/adb.mjs shell appops set app.tapswoop.android.debug SYSTEM_ALERT_WINDOW deny
@@ -158,6 +180,26 @@ installed on the emulator. It uses the probe only to start a second
 system-consented projection. Both capture verifier modes refuse physical devices.
 On a fresh install, select **Default microphone** and dismiss Audio settings
 before running the microphone verifier.
+
+## Recording load (emulator or phone)
+
+`node dev/profile-recording.mjs 15` samples the debug app and Android Settings
+for 15 seconds. Set `RECORDLY_DEVICE` for a phone. Open TapSwoop first, then
+bring the main Android Settings list to the foreground. Run once without
+recording, then start a screen recording normally and repeat after the timer
+appears. Use the same sequence of up/down scrolls in both runs, then stop
+the take. For an idle comparison, leave the screen still. Hiding the floating
+timer during a separate sample isolates its cost. Keep camera and mic settings
+the same across takes.
+
+The sampler only reads counters. CPU percentages use one logical core as 100%;
+`softwareCodec` is a system process, not a measure of hardware encoder load.
+PSS is per process group in MiB. Swap page counts and major faults are
+device-wide deltas. Display render rates are snapshots, not measured
+video frame rates. Settings frame counts are deltas since the start of the
+sample (`null` if the window did not draw or counters reset).
+Compare like-for-like runs on the same device at similar thermal status.
+Missing process counters are omitted; rerun if the app or renderer restarted.
 
 ## Real-device microphone sync
 

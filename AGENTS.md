@@ -6,6 +6,10 @@ Read this first. Then `android/README.md` (current state and evidence),
 sections 11–19 record what was built and why. Trust these files over
 assumptions, and update them when behaviour changes.
 
+For a queryable map of the whole project, start with
+`graphify-out/AGENT-START-HERE.md` (or run `graphify query "<question>"`,
+`graphify explain "<symbol>"`, and `graphify update .` after code changes).
+
 ## What this project is
 
 TapSwoop is a hybrid port of [Recordly](https://recordly.app) to Android. The upstream
@@ -93,10 +97,12 @@ than raw `adb` where a script already does. Verifiers default to
 
 | Command | Proves |
 |---|---|
-| `node dev/verify-autozoom.mjs` | Four Clock taps and a swipe produce four fitted zoom regions, one per tap, 200 ms lead, adaptive depth, a wide beat; no swipe region. Refuses non-emulators. |
+| `node dev/verify-autozoom.mjs` | Four Clock taps and a swipe produce four fitted zoom regions, one per tap, 250 ms lead, 1.5× framing, a wide beat; no swipe region. `--rapid` and `--apps` add burst and cross-app checks. Refuses non-emulators. |
 | `node dev/verify-motion-export.mjs` | Exports the open take through Publish → Save to device and checks H.264, 60 fps, and frame-interval jitter < 0.1 ms. |
+| `node dev/verify-audio-export.mjs` | Generates a short test take, splits it and checks exported AAC on both sides of the edit and 240 portrait frames at 60 fps. `--uncut` skips the split; `--motion` adds two tap visits; `--delayed` verifies a microphone starting 315 ms after video. `--mute` forces offline mixing. Emulator-only unless `--phone` is passed; it writes test fixtures to the device. |
+| `node dev/verify-predictive-back.mjs` | From an open project, capture a mid-gesture Home preview, cancel, then commit from the other edge. Emulator-only unless `--phone` is passed. |
 | `node dev/verify-capture.mjs` | Microphone take through notification pause/resume/stop; A/V delta ≤ 250 ms, audio ≥ 115 kbps, editor handoff. |
-| `node dev/verify-telemetry.mjs` | Real Settings taps reach the sidecar as click/mouseup pairs. |
+| `node dev/verify-telemetry.mjs` | Real Settings taps reach the sidecar as click/mouseup pairs; reports live enabled/connected state. |
 | `node dev/verify-editor.mjs` | Library listing, same-format append, wallpaper byte upload. |
 | `node dev/verify-mixed-append.mjs` | Synthetic clips prove mixed-format video/audio, fitted tap locations, and the compatible fast path. |
 | `node dev/verify-token.mjs` | Project media URLs persist without the loopback token and are re-authorized on load. |
@@ -131,10 +137,13 @@ never commit its media.
 
 ## Approved motion contract (do not drift)
 
-- 250 ms lead before the tap; 1300 ms default touch visit duration (matching
-  `portfolio.mp4`'s 1.2–1.4 s navigation clicks); 100 ms wide beat between
-  automatic visits in the same clip; at least 300 ms of hold after the last
-  press.
+- 250 ms lead; 2000 ms default visit (975 ms in/out, 50 ms stationary).
+  Match the full Windows travel, including slow settling, not just peak speed.
+  Keep a 100 ms wide beat between spaced visits. Automatic visits under
+  1500 ms can glide into a neighbor across gaps up to 100 ms with a
+  distance-sensitive 1000–1300 ms pan when space allows. Ease through the tap
+  (~98.6% framed) and carry the settling tail into quick turns. Leave at
+  least 300 ms after the final release.
 - Nearby rapid repeats can share a visit. Distinct targets get their own visit
   if both fit; a tap that cannot fit still keeps its pulse. On Android, the
   empty Zoom lane seeks; the **Add zoom** button creates manual blocks.
@@ -143,9 +152,11 @@ never commit its media.
 - Steady 1.5× (`depth: 2`) touch framing across phone captures so center and
   edge targets keep clear context without jarring 1.25×/1.8× jumps.
 - Compact blocks fit the ramps around a short hold (`fitTransitions: true`);
-  existing zoom edits keep their boundaries.
-- Camera motion blur 0.20, only while moving; blue `echo` tap pulse, 420 ms,
-  `#2563EB`, `showCursor` false, idle hide off.
+  existing zoom edits keep their boundaries. Fresh and reopened takes use
+  classic fixed focus. Identical split fragments share a camera envelope.
+- Camera motion blur 0.20, only while moving; 150 ms outline before isolated
+  contacts, blue `echo` tap pulse, 420 ms, `#2563EB`, `showCursor` false,
+  idle hide off. Cues and pulses use edited timeline time and stop at cuts.
 - Export: FHD (longest edge 1280 on the emulator, 1920 on a phone), Quality
   bitrate, 60 fps CFR.
 
@@ -164,7 +175,8 @@ The reference measurements and the verified outputs are in
 | `recordly-upstream/src/components/launch/sileo/` | Vendored Sileo 0.1.6 (MIT, pinned `b70fd82`); keep its source and notice |
 | `.../CaptureSession.kt` | Capture state machine, consent, stop/fallback, events |
 | `.../ScreenCaptureService.kt` | MediaProjection → MediaCodec → per-segment MP4, mic, pause, join |
-| `.../TouchTelemetry.kt` | Accessibility clicks → `CursorTelemetryPoint` sidecar |
+| `.../TouchTelemetry.kt` | Accessibility service (`:telemetry` process), click/focus recognition → session samples; short-lived node-ID bounds cache for source-less clicks |
+| `.../TelemetryClient.kt` | Private provider bridge from capture/editor to `:telemetry`; live enabled/connected status |
 | `.../RecordlyServer.kt` | Loopback HTTP: renderer assets, Range media, export channel |
 | `.../ProjectStore.kt` | Project CRUD, trash/relink, look migration |
 | `.../TouchPresentation.kt` | Android editor policy: touch cursor, motion blur, pulse, frame look |
@@ -176,13 +188,59 @@ The reference measurements and the verified outputs are in
 
 ## Verified state (2026-11-23)
 
-- Bridge: 9/9 tests pass; strict parity clean; 125/234 inventory methods
-  implemented in Kotlin, 109 on documented fallback.
-- Upstream: 125 focused unit tests pass; `tsc --noEmit` clean.
+- Bridge: 9/9 tests pass; strict parity clean; 127/234 inventory methods
+  implemented in Kotlin, 107 on documented fallback.
+- Upstream: 144 focused unit tests pass; `tsc --noEmit` clean (2026-12-18).
 - Emulator: four-tap capture produced four regions; in-app export 576×1280,
   915 frames, constant 60 fps, peaks 1.50/1.25/1.50/1.50×.
 - OnePlus Nord 5: in-app export 870×1920 H.264 High, 2,166 frames at constant
   60 fps; two measurable segments confirmed 1.8× and return to wide.
+
+### Recording performance (2026-12-18)
+
+- `node dev/profile-recording.mjs 15` passively samples CPU, PSS, thermal
+  state and Settings frame deltas. Compare equivalent scrolls on the same
+  device. The API 37 emulator uses software encoding; see `android/README.md`
+  for the timer isolation and before/after results.
+- Keep the in-take WebView's Halogen wave on synchronized 30 fps opacity
+  keyframes, independent of capture/export. Don't pause all WebView timers:
+  the notification stop path needs the background renderer. Coalesce ordinary
+  content changes only after the current window has cached bounds; retain
+  fast priming after transitions, reconnect and resume.
+- Keep Chrome toolbar/popup lookups off the accessibility main thread and the
+  snapshot worker; target the concrete window, require a confirmed menu list
+  and real toolbar bounds, and never guess tap coordinates.
+
+### Predictive Back and Android exports (2026-12-15)
+
+- `MainActivity` forwards AndroidX Back event progress at most once per
+  display frame. `bridge/android.js` resolves the target before animating;
+  clicks and Escape run only on commit. The Home preview is inert and uses
+  the existing Dashboard contents, with no project open/save on cancel.
+  `setHomeAtRoot` lets Android take over the unobstructed Home gesture.
+- Both Android MP4 pipelines must use local audio muxing. The desktop FFmpeg
+  fallback rejected a real split export with `binary transport unavailable:
+  muxExportedVideoAudioFromPath` after rendering the video. Retain the AAC
+  passthrough path, offline mixing for edits, and full output cadence even
+  when the same screen capture frame is held across several output frames.
+
+### Android Back navigation check (2026-12-14)
+
+- `bridge/android.js` owns the Back stack through
+  `window.__recordlyDismissCutRoomOverlay`: mandatory onboarding steps Back
+  one tour page (page 1 swallows it), open menus/listboxes close, the top
+  `[data-cut-overlay]` or visible modal closes (Settings sheet, library
+  drawer/search/selection/rename, cleanup/account/feedback/pricing dialogs,
+  editor crop/aspect/export/inline tools/inline rename), then the editor's
+  Home button opens Home, and only Home with nothing open returns false so
+  Android exits. Rename Escape handlers stop propagation so cancelling a
+  Home project/folder rename neither saves nor closes the Home sheet.
+- `node dev/verify-cut-room-ui.mjs` now also exercises drawer, search,
+  Settings, selection, cleanup and project-rename Back paths on Home;
+  `node dev/verify-onboarding-ui.mjs` exercises Back paging through the tour.
+- On the Nord 5 the native Back gesture in the editor opened Home, Back in
+  editor and Home Settings closed the sheet and stayed put, Export closed,
+  and Back on Home with nothing open left the app.
 
 ### Cut Room check (2026-11-22)
 
@@ -206,7 +264,10 @@ The reference measurements and the verified outputs are in
   thumbnails on API 37.
 - Pixi's `VideoSource` uploads black in this WebView. `PreviewFrameTexture`
   copies through a 2D canvas on Android; the copy is capped at 960 px while
-  playing and full-resolution when paused.
+  playing and full-resolution when paused. Refresh that canvas on every
+  composed preview update (never gate on `requestVideoFrameCallback`, which
+  arrives far below source rate for this off-screen video). The preview
+  ticker is capped at 60 fps to match export and avoid 90/120 Hz GPU load.
 - A cold WebView can report `HAVE_ENOUGH_DATA` at 0:00 without a presented
   frame. The transport seeks 1 ms into the first frame once, retrying while
   the initial seek settles.
@@ -281,11 +342,9 @@ The reference measurements and the verified outputs are in
 
 ## Open work and known limits
 
-- **Floating recording setup is setup-only; the in-take HUD is secure.**
-  The Sileo overlay is removed before the first captured frame because a
-  `FLAG_SECURE` overlay left a black cutout in the API 37 raw MP4. During the
-  take, the same recorder WebView renders a fixed-size HTML pill (secure
-  system window, Halogen dot-wave timer, draggable with a persisted
+- **The in-take HUD is visible in full-display recordings.** During the
+  take, the recorder WebView renders a fixed-size HTML pill (system overlay
+  window, Halogen dot-wave timer, draggable with a persisted
   position; Sileo's SVG silhouette is not used there — the overlay WebView
   painted it from a stale raster) and a separate small panel window for
   Pause/Stop/Hide, so opening controls never resizes or moves the pill.
@@ -305,6 +364,12 @@ The reference measurements and the verified outputs are in
   the join waits for MediaRecorder's final `moov`. Verified on the API 37
   emulator and Nord 5: 1280×720 H.264 rotation −90, editor bubble 720×1280
   ready, pause/resume joined track upright.
+- **Recording-load evidence is emulator-measured; a Nord 5 take is pending.**
+  The final build `a34c1947` is installed on both devices. The four preserved
+  Nord 5 project, recording and sidecar files still match their SHA-256
+  baseline after installation, with no active projection. Real-phone CPU,
+  jank and Play Store tap verification still need a recording approved on
+  the phone; do not automate its consent dialog.
 - **Recordly misses the status bar and notification shade on the tested Nord
   5 build.** Explicit full-display consent reproduced it in the raw MP4.
   The Play-installed XRecorder captured both on the same phone, verified in
@@ -325,6 +390,14 @@ The reference measurements and the verified outputs are in
   launches across installed launchers fall back to observed icon bounds when
   the launcher consumes its click. Observe-only accessibility is deliberate;
   `setMotionEventSources` would consume input from the recorded app.
+- Tap focus readiness must check the live click subscription. On Android 16
+  a duplicate binding can reset the client without `onUnbind`, including
+  well after startup. The startup retry must respect the system switch and
+  require a callback after recovery, and the retained initialization is
+  rechecked every second for the life of the binding so a mid-take reset is
+  repaired instead of silently losing the take. To reproduce a silent
+  connection, avoid `uiautomator dump` even during consent: it can rebind
+  the service and mask the failure.
 - Imported clips have no Recordly telemetry, so zooms must be added manually.
 - Compatible clip appends copy samples. Mixed formats use Media3 at the base
   clip's display size; unsupported hardware codecs or sizes return an error.

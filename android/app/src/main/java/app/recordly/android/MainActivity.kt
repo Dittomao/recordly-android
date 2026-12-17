@@ -27,6 +27,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
@@ -56,10 +57,26 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var webView: WebView
     private lateinit var root: FrameLayout
+    private lateinit var overlayHost: FrameLayout
+    private lateinit var rendererBack: OnBackPressedCallback
+    private var atHomeRoot = false
+
+    // On an unobstructed Home screen the system must own the entire gesture
+    // (including the preview of the launcher or the previous activity).
+    internal fun updateBackOwner(homeRoot: Boolean = atHomeRoot) {
+        atHomeRoot = homeRoot
+        if (::rendererBack.isInitialized && !isDestroyed) {
+            rendererBack.isEnabled = !homeRoot || SileoOverlay.isShowing() || webView.canGoBack()
+        }
+    }
     private val settingsStore by lazy { SettingsStore(this) }
     private val chromeThemeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == SettingsStore.PREF_THEME) applyWindowChrome()
+        if (key == SettingsStore.PREF_THEME) runOnUiThread { applyWindowChrome() }
     }
+    private var safeInsetTopDp = 0f
+    private var safeInsetRightDp = 0f
+    private var safeInsetBottomDp = 0f
+    private var safeInsetLeftDp = 0f
     private var bridge: NativeBridge? = null
 
     /** This instance's capture hooks, so onDestroy only detaches its own. */
@@ -120,6 +137,24 @@ class MainActivity : ComponentActivity() {
         }
 
     /**
+     * Mail compose handed off by the feedback bridge. The result decides
+     * whether the dialog may claim success: the mail app returns OK only
+     * after its own Send, and CANCELED when the user backs out instead.
+     */
+    private var mailResultCallback: ((Int) -> Unit)? = null
+    private val mailLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = mailResultCallback
+            mailResultCallback = null
+            callback?.invoke(result.resultCode)
+        }
+
+    fun launchMailIntent(intent: Intent, onResult: (Int) -> Unit) {
+        mailResultCallback = onResult
+        mailLauncher.launch(intent)
+    }
+
+    /**
      * The page's own `<input type="file">` (image and video wallpapers).
      *
      * `WebChromeClient.onShowFileChooser` is the only way a WebView can open a
@@ -149,6 +184,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -170,6 +211,16 @@ class MainActivity : ComponentActivity() {
             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         }
 
+        // True edge-to-edge: WebView fills 100% of the physical display so the
+        // web surface, light/dark themes, dimmed sheets, and full-screen Liquid
+        // Glass sweep animations paint cleanly behind the transparent status
+        // bar, camera cutout, and gesture navigation bar. System bar insets are
+        // forwarded as CSS custom properties (`--cut-safe-*`) so controls stay
+        // in the safe area without shrinking the WebView. Only an open soft
+        // keyboard (IME) shrinks the WebView bottom. Sileo's setup overlay sits
+        // inside a separate padded `overlayHost` so its top pill stays below
+        // the status bar.
+        overlayHost = FrameLayout(this)
         root = FrameLayout(this).apply {
             addView(
                 webView,
@@ -178,31 +229,84 @@ class MainActivity : ComponentActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
+            addView(
+                overlayHost,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
         }
-        // The activity is edge-to-edge, so without insets the page header sits
-        // under the status bar (the Home icon overlapped the clock) and the
-        // timeline sits under the gesture bar. Pad the container, not the
-        // WebView, so its layout viewport shrinks to the safe area.
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or
                     WindowInsetsCompat.Type.displayCutout(),
             )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            overlayHost.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val imeBottom = if (insets.isVisible(WindowInsetsCompat.Type.ime())) ime.bottom else 0
+            val lp = webView.layoutParams as FrameLayout.LayoutParams
+            if (lp.bottomMargin != imeBottom) {
+                lp.bottomMargin = imeBottom
+                webView.layoutParams = lp
+            }
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            safeInsetTopDp = bars.top / density
+            safeInsetRightDp = bars.right / density
+            safeInsetBottomDp = if (imeBottom > 0) 0f else bars.bottom / density
+            safeInsetLeftDp = bars.left / density
+            applyWebSafeAreaInsets()
             insets
         }
         ViewCompat.requestApplyInsets(root)
         setContentView(root)
-        window.isStatusBarContrastEnforced = false
-        window.isNavigationBarContrastEnforced = false
         settingsStore.registerListener(chromeThemeListener)
         applyWindowChrome()
 
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        rendererBack = object : OnBackPressedCallback(true) {
+            private var previewing = false
+            private var pendingProgress: Float? = null
+            private val sendProgress = Runnable {
+                val progress = pendingProgress ?: return@Runnable
+                pendingProgress = null
+                webView.evaluateJavascript("window.__recordlyBackPreview?.progress($progress)", null)
+            }
+
+            override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                previewing = !SileoOverlay.isShowing()
+                if (previewing) {
+                    val direction = if (backEvent.swipeEdge == BackEventCompat.EDGE_RIGHT) -1 else 1
+                    webView.evaluateJavascript("window.__recordlyBackPreview?.start($direction)", null)
+                }
+            }
+
+            override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+                if (!previewing) return
+                if (pendingProgress == null) webView.postOnAnimation(sendProgress)
+                pendingProgress = backEvent.progress.coerceIn(0f, 1f)
+            }
+
+            private fun endPreview() {
+                webView.removeCallbacks(sendProgress)
+                pendingProgress = null
+                previewing = false
+            }
+
+            override fun handleOnBackCancelled() {
+                if (!previewing) return
+                endPreview()
+                webView.evaluateJavascript("window.__recordlyBackPreview?.cancel()", null)
+            }
+
             override fun handleOnBackPressed() {
-                if (SileoOverlay.handleBack()) return
-                // Close the current Cut Room overlay before leaving the WebView.
+                if (SileoOverlay.handleBack()) {
+                    handleOnBackCancelled()
+                    return
+                }
+                endPreview()
+                // Hand Back to the renderer: close the top overlay or settings
+                // sheet, or move from the editor to Home. Only Home with nothing
+                // open falls through to the system and leaves the app.
                 webView.evaluateJavascript(
                     "Boolean(window.__recordlyDismissCutRoomOverlay?.())",
                 ) { handled ->
@@ -210,10 +314,11 @@ class MainActivity : ComponentActivity() {
                     if (webView.canGoBack()) webView.goBack() else finish()
                 }
             }
-        })
+        }
+        onBackPressedDispatcher.addCallback(this, rendererBack)
 
         attachCaptureHooks()
-        SileoOverlay.attach(this, root)
+        SileoOverlay.attach(this, overlayHost)
         DocumentPicker.attach(this) { intent ->
             runOnUiThread {
                 try {
@@ -244,6 +349,8 @@ class MainActivity : ComponentActivity() {
         // An uncancelled callback leaves the page's input permanently busy.
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
+        mailResultCallback?.invoke(RESULT_CANCELED)
+        mailResultCallback = null
         CaptureSession.detach(captureHooks)
         SileoOverlay.detach(this)
         DocumentPicker.detach(this)
@@ -261,9 +368,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyWindowChrome()
         // Revoking "Display over other apps" from system settings removes the
         // window on some builds and leaves our state pointing at it on others.
         SileoOverlay.hideIfPermissionMissing(this)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyWindowChrome()
     }
 
     override fun onStop() {
@@ -309,7 +422,8 @@ class MainActivity : ComponentActivity() {
         return result
     }
 
-    /** The native safe-area padding must carry the same color as the web app. */
+    /** Keep system bars transparent and flip their icon/pill contrast with the active theme. */
+    @Suppress("DEPRECATION")
     private fun applyWindowChrome() {
         val light = when (settingsStore.get(SettingsStore.PREF_THEME)) {
             "light" -> true
@@ -320,10 +434,28 @@ class MainActivity : ComponentActivity() {
         val ground = getColor(if (light) R.color.cut_room_light_ground else R.color.cut_room_dark_ground)
         root.setBackgroundColor(ground)
         webView.setBackgroundColor(ground)
-        WindowCompat.getInsetsController(window, root).apply {
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.isStatusBarContrastEnforced = false
+        window.isNavigationBarContrastEnforced = false
+        WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = light
             isAppearanceLightNavigationBars = light
         }
+    }
+
+    private fun applyWebSafeAreaInsets() {
+        if (!::webView.isInitialized) return
+        val js = String.format(
+            java.util.Locale.US,
+            "(function(s){s.setProperty('--cut-safe-top','%.2fpx');s.setProperty('--cut-safe-right','%.2fpx');s.setProperty('--cut-safe-bottom','%.2fpx');s.setProperty('--cut-safe-left','%.2fpx');})(document.documentElement.style);",
+            safeInsetTopDp,
+            safeInsetRightDp,
+            safeInsetBottomDp,
+            safeInsetLeftDp,
+        )
+        postJs(js)
     }
 
     // ------------------------------------------------------------------ //
@@ -383,7 +515,7 @@ class MainActivity : ComponentActivity() {
                         // the same surface is a no-op. Reload explicitly so the
                         // editor hydrates from the adopted recording.
                         surface = SURFACE_EDITOR
-                        webView.post { webView.loadUrl(surfaceUrl(SURFACE_EDITOR)) }
+                        webView.post { webView.loadUrl(surfaceUrl(SURFACE_EDITOR, "editor")) }
                     }
                 },
                 bringAppToFront = { runOnUiThread { returnToForeground() } },
@@ -461,7 +593,10 @@ class MainActivity : ComponentActivity() {
         }
         if (target == surface) return
         surface = target
-        webView.post { webView.loadUrl(surfaceUrl(target)) }
+        // Returning to the editor surface is a recording handoff (the HUD
+        // was showing), never a fresh launch: hydrate the take.
+        val startupView = if (target == SURFACE_EDITOR) "editor" else null
+        webView.post { webView.loadUrl(surfaceUrl(target, startupView)) }
     }
 
     /**
@@ -470,9 +605,27 @@ class MainActivity : ComponentActivity() {
      * `onboardingPreview=0` matters because the renderer is built as a
      * development build (see `recordly-upstream/vite.android.config.mjs`), and that build
      * otherwise opens the onboarding preview tour on every surface.
+     *
+     * [startupView] tells the editor surface whether this load is a fresh
+     * launch (home: the dashboard, projects open explicitly) or a
+     * recording handoff (editor: hydrate the new take). It defaults to
+     * none — the document then falls back to its other signals — so each
+     * load site states its intent instead of inheriting whatever the last
+     * project was.
      */
-    private fun surfaceUrl(target: String): String =
-        "$baseUrl/?windowType=$target&onboardingPreview=0"
+    private fun surfaceUrl(target: String, startupView: String? = null): String {
+        val base = String.format(
+            java.util.Locale.US,
+            "%s/?windowType=%s&onboardingPreview=0&safeTop=%.2f&safeRight=%.2f&safeBottom=%.2f&safeLeft=%.2f",
+            baseUrl,
+            target,
+            safeInsetTopDp,
+            safeInsetRightDp,
+            safeInsetBottomDp,
+            safeInsetLeftDp,
+        )
+        return if (startupView.isNullOrEmpty()) base else "$base&startupView=$startupView"
+    }
 
     // ------------------------------------------------------------------ //
     // Bridge wiring
@@ -520,12 +673,16 @@ class MainActivity : ComponentActivity() {
         webView.addJavascriptInterface(host, HOST_NAME)
         // A take finalized by the native fallback has nobody to open it. Doing
         // that here, before the first load, means the editor hydrates into the
-        // recording exactly as it would after a normal stop.
+        // recording exactly as it would after a normal stop. Without an
+        // orphan this is a fresh launch: land on Home (the dashboard inside
+        // the editor surface) instead of resuming the last project.
+        var adoptedOrphan = false
         CaptureSession.takeRecoverable()?.let { orphan ->
+            adoptedOrphan = true
             Log.i(TAG, "adopting a recording that finished without the renderer: ${orphan.name}")
             host.adoptRecording(orphan)
         }
-        webView.loadUrl(surfaceUrl(SURFACE_EDITOR))
+        webView.loadUrl(surfaceUrl(SURFACE_EDITOR, if (adoptedOrphan) "editor" else "home"))
     }
 
     private fun postJs(script: String) {
@@ -586,6 +743,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun navigationClient(): WebViewClient = object : WebViewClient() {
+        override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+            updateBackOwner(false)
+        }
+
         override fun onPageFinished(view: WebView, url: String) {
             // Track what actually loaded, not only what we asked for: a page
             // that reloaded itself would otherwise leave `surface` stale, and
@@ -594,6 +755,8 @@ class MainActivity : ComponentActivity() {
                 .substringBefore('&')
                 .takeIf { it.isNotEmpty() }
                 ?.let { surface = it }
+            applyWebSafeAreaInsets()
+            applyWindowChrome()
             // Definitive boot diagnostic: if electronAPI is undefined here, the
             // inlined bridge did not execute and the renderer is about to die.
             view.evaluateJavascript(BOOT_PROBE) { result ->

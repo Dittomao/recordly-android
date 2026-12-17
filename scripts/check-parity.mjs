@@ -46,6 +46,13 @@ const ANDROID_ONLY = new Set([
 	"googleSignIn",
 	"authSignOut",
 	"logAnalyticsEvent",
+	// Feedback leaves through the user's own mail app: Android has no
+	// Supabase account service configured, so the renderer hands the
+	// composed message (and attachments) to a mail intent in Kotlin.
+	"sendFeedbackEmail",
+	// Native half of the feedback bug report (device/telemetry/capture
+	// state). Only the Android feedback bundle asks for it.
+	"getBugReportNativeSection",
 ]);
 
 function read(relative) {

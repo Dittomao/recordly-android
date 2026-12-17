@@ -18,7 +18,7 @@ api.setAppSetting("recordly.tapswoop.onboarding.v1.seen", true);
 const now = Date.now();
 const media = location.origin + "/fixtures/filmstrip.mp4";
 const raw = { name: "Clock tutorial.mp4", path: "/recordings/Clock tutorial.mp4", url: media, bytes: 47000, createdAt: now };
-window.__recordlyHost = {}; // enable touch presentation after the browser-only bridge booted
+window.__recordlyHost = { setHomeAtRoot: (root) => { window.__cutRoomTest.homeRoot = root; } };
 const projects = ["Metro walkthrough", "Settings guide"].map((name, i) => ({
 	name, path: "/projects/" + name + ".recordly", createdAt: now - i, updatedAt: now - i,
 	thumbnailPath: location.origin + "/fixtures/recording-thumbnail.jpg",
@@ -29,6 +29,7 @@ api.getCurrentVideoPath = async () => ({ success: true, path: null });
 api.listProjectFiles = async () => ({ success: true, entries: projects });
 api.listRecordings = async () => ({ success: true, value: [raw] });
 api.showRecordingHud = async () => { window.__cutRoomTest.record++; return { success: true }; };
+api.getAccessibilityPermissionStatus = async () => ({ success: true, trusted: true, enabled: true, connected: true, prompted: false });
 api.openVideoFilePicker = async () => {
 	window.__cutRoomTest.picker++;
 	return { success: true, path: media };
@@ -149,6 +150,7 @@ try {
 			page.setDefaultTimeout(12_000);
 			const errors = [];
 			page.on("pageerror", (error) => errors.push(error.message));
+			const back = () => page.evaluate(() => window.__recordlyDismissCutRoomOverlay());
 			await page.route("**/__bridge/bridge.js", (route) => route.fulfill({
 				contentType: "application/javascript",
 				body: `${shim}\n(() => {${testHost}})();\n${androidAdapter}`,
@@ -171,6 +173,7 @@ try {
 			assert.equal(await face.evaluate((node) => getComputedStyle(node).outlineWidth), "2px");
 			assert.equal(await face.evaluate((node) => getComputedStyle(node).transitionDuration.split(", ")[0]), "0.3s");
 			await home.getByText("Metro walkthrough", { exact: true }).waitFor();
+			await page.waitForFunction(() => window.__cutRoomTest.homeRoot === true);
 			await home.locator(".cut-project-row img").first().waitFor();
 			// Home keeps search in the Library navigation sheet so the tab strip,
 			// rows and bottom bar stay identical to the approved layout. Opening
@@ -192,6 +195,7 @@ try {
 			await settingsButton.tap();
 			const settings = page.getByRole("dialog", { name: "Settings", exact: true });
 			await settings.getByRole("radio", { name: "System", exact: true }).waitFor();
+			await page.waitForFunction(() => window.__cutRoomTest.homeRoot === false);
 			assert.equal(await settings.evaluate((node) => getComputedStyle(node.closest(".cut-motion-overlay")).backdropFilter), "none");
 			assert.equal(await settings.locator(".app-settings-body").evaluate((node) => getComputedStyle(node).paddingInlineStart), "16px");
 			await settings.getByRole("tab", { name: "Motion", exact: true }).tap();
@@ -215,19 +219,57 @@ try {
 			await page.waitForTimeout(260); // let the section entry fade finish
 			await page.screenshot({ path: join(out, `home-${width}.png`) });
 			if (width === 390) {
+				// Android Back dismisses Home surfaces in stack order without
+				// leaving the Home screen.
 				await home.getByRole("button", { name: "Library navigation", exact: true }).tap();
 				const drawer = page.getByRole("dialog", { name: "Library navigation", exact: true });
 				await drawer.getByRole("heading", { name: "Library", exact: true }).waitFor();
-				await drawer.getByRole("button", { name: "Settings", exact: true }).tap();
-				await settings.getByRole("tab", { name: "General" }).waitFor();
-				await page.keyboard.press("Escape");
+				assert(await back(), "Android Back must close the Library drawer");
+				await drawer.waitFor({ state: "detached" });
+				await home.getByRole("button", { name: "Library navigation", exact: true }).tap();
+				await drawer.getByRole("button", { name: "Search library", exact: true }).tap();
+				await search.waitFor();
+				assert(await back(), "Android Back must close library search");
+				await search.waitFor({ state: "detached" });
+				assert.equal(await home.locator(".cut-home-search").count(), 0);
+				await settingsButton.tap();
+				await settings.getByRole("radio", { name: "System", exact: true }).waitFor();
+				const peekOpacity = await page.evaluate(() => {
+					window.__recordlyBackPreview.start(1);
+					window.__recordlyBackPreview.progress(.5);
+					return Number(getComputedStyle(document.querySelector("[data-back-source]")).opacity);
+				});
+				assert(Math.abs(peekOpacity - .5) < .05, "Back must progressively reveal Home beneath Settings");
+				await page.evaluate(() => window.__recordlyBackPreview.cancel());
+				await page.locator("[data-back-source]").waitFor({ state: "detached" });
+				assert(await settings.isVisible(), "Cancelled Back must leave Settings open");
+				assert(await back(), "Android Back must close Home Settings");
 				await settings.waitFor({ state: "hidden" });
+
+				await home.getByRole("button", { name: "Library navigation", exact: true }).tap();
+				await drawer.getByRole("heading", { name: "Library", exact: true }).waitFor();
+				await drawer.getByRole("button", { name: "Filters", exact: true }).tap();
+				await drawer.waitFor({ state: "detached" });
+				await home.getByRole("button", { name: "Select projects", exact: true }).tap();
+				const selectAll = home.getByRole("button", { name: "Select all visible", exact: true });
+				await selectAll.waitFor();
+				assert(await back(), "Android Back must cancel library selection");
+				await selectAll.waitFor({ state: "detached" });
+				await home.getByRole("button", { name: "Clean up", exact: true }).tap();
+				const cleanup = page.getByRole("dialog", { name: "Clean up library" });
+				await cleanup.waitFor();
+				assert(await back(), "Android Back must close library cleanup");
+				await cleanup.waitFor({ state: "hidden" });
+
 				const options = home.getByRole("button", { name: "Options for Metro walkthrough" });
 				await options.tap();
 				const menu = page.getByRole("menu", { name: "Options for Metro walkthrough", exact: true });
-				await menu.getByRole("menuitem", { name: "Rename", exact: true }).waitFor();
-				await page.keyboard.press("Escape");
-				await menu.waitFor({ state: "hidden" });
+				await menu.getByRole("menuitem", { name: "Rename", exact: true }).tap();
+				const homeRename = home.locator("[data-project-caption] input");
+				await homeRename.waitFor();
+				await homeRename.fill("Unsaved draft");
+				assert(await back(), "Android Back must cancel Home project rename");
+				await homeRename.waitFor({ state: "detached" });
 				await home.getByRole("button", { name: "Open Metro walkthrough", exact: true }).tap();
 				await home.waitFor({ state: "hidden" });
 				assert.equal(await page.evaluate(() => window.__cutRoomTest.open), 1);
@@ -256,6 +298,12 @@ try {
 			const editor = page.locator(".cut-editor");
 			const screen = editor.locator('[data-timeline-row="row-clip"]');
 			await screen.waitFor();
+			// The Home → Editor handoff settles the editor's surface transform;
+			// measure geometry once that handoff has finished.
+			await page.waitForFunction(() => {
+				const root = document.querySelector(".cut-editor");
+				return Boolean(root) && root.getAnimations().every((animation) => animation.playState !== "running");
+			});
 			const zoom = editor.locator('[data-timeline-row="row-zoom"]');
 			assert.equal(await screen.locator(".cut-track-label").textContent(), "Screen");
 			assert.equal(await zoom.locator(".cut-track-label").textContent(), "Zoom");
@@ -369,7 +417,6 @@ try {
 					initial.x + initial.width * 0.7);
 				await cropCdp.detach();
 				assert((await selection.boundingBox()).width < initial.width - 25, "Crop edge must respond to a finger drag");
-				const back = () => page.evaluate(() => window.__recordlyDismissCutRoomOverlay());
 				await crop.getByRole("button", { name: "Aspect ratio", exact: true }).tap();
 				const ratio = page.getByRole("dialog", { name: "Aspect ratio", exact: true });
 				await ratio.waitFor();
@@ -563,6 +610,8 @@ try {
 			const trimPanel = await checkInlinePanel("Trim");
 			await trimPanel.getByRole("button", { name: "Close", exact: true }).tap();
 			await editor.getByTestId("timeline-scroll").waitFor();
+			assert.equal(await editor.getByRole("button", { name: /Upgrade/ }).count(), 0,
+				"Editor header must not offer an Upgrade option");
 			await editor.getByRole("button", { name: "Export", exact: true }).tap();
 			await page.getByRole("row", { name: "Save to device" }).waitFor();
 			const destinationHeight = await page.getByRole("row", { name: "Save to device" }).evaluate((node) => node.offsetHeight);
@@ -573,8 +622,57 @@ try {
 			assert.notEqual(await menu.evaluate((node) => getComputedStyle(node).backgroundColor), "rgba(0, 0, 0, 0)",
 				"Export menu must have an opaque surface");
 			await withinViewport(page, page.getByRole("button", { name: "Export Video" }), "Export Video");
+			const exportText = await page.evaluate(() => document.body.innerText);
+			assert(!exportText.includes("Upgrade"), "Export settings must not offer an Upgrade option");
+			assert(!exportText.includes("for commercial use"), "Export settings must not upsell commercial use");
 			assert(await page.evaluate(() => window.__recordlyDismissCutRoomOverlay()), "Android Back must close Export");
 			await menu.waitFor({ state: "detached" });
+			if (reduced) {
+				await page.emulateMedia({ reducedMotion: "reduce" });
+				await page.evaluate(() => {
+					window.__recordlyBackPreview.start(1);
+					window.__recordlyBackPreview.progress(.5);
+				});
+				assert(Math.abs((await editor.boundingBox()).x) < 1);
+				assert(Math.abs(await editor.evaluate((node) => Number(getComputedStyle(node).opacity)) - .5) < .05);
+				await page.evaluate(() => window.__recordlyBackPreview.cancel());
+				await page.emulateMedia({ reducedMotion: "no-preference" });
+			}
+			await page.evaluate(() => {
+				window.__recordlyBackPreview.start(-1);
+				window.__recordlyBackPreview.progress(.15);
+				window.__recordlyBackPreview.cancel();
+				window.__recordlyBackPreview.start(1);
+				window.__recordlyBackPreview.progress(.48);
+			});
+			const homePeek = page.locator(".cut-dashboard[data-back-destination]");
+			await homePeek.waitFor();
+			assert(await homePeek.evaluate((node) => node.inert), "Preview must not capture input");
+			assert((await editor.boundingBox()).x > width * .35, "The outgoing editor follows the swipe");
+			assert.equal(await editor.getAttribute("data-home-open"), null, "Home must not open until release");
+			await page.screenshot({ path: join(out, `peek-${width}.png`) });
+			await page.evaluate(() => window.__recordlyBackPreview.cancel());
+			await homePeek.waitFor({ state: "detached" });
+			assert(Math.abs((await editor.boundingBox()).x) < 1);
+			assert.equal(await editor.getAttribute("data-home-open"), null);
+			await page.evaluate(() => {
+				window.__recordlyBackPreview.start(-1);
+				window.__recordlyBackPreview.progress(.6);
+			});
+			assert((await editor.boundingBox()).x < -width * .45);
+			assert(await back());
+			await page.locator(".cut-editor[data-home-open]").waitFor();
+			await homePeek.waitFor({ state: "detached" });
+			await home.getByRole("heading", { name: "Project library" }).waitFor();
+			// The 360/430 runs left search expanded before importing. The
+			// library remembers it, so it must still own Back after returning.
+			if (width !== 390) {
+				await search.waitFor();
+				assert.equal(await page.evaluate(() => window.__cutRoomTest.homeRoot), false);
+				assert(await back());
+				await search.waitFor({ state: "detached" });
+			}
+			await page.waitForFunction(() => window.__cutRoomTest.homeRoot === true);
 			assert.deepEqual(errors, []);
 			await page.close();
 			console.log(`${width} × ${height}: Home, library search, record/import, playback, scrub, split/undo, zoom, clips, look, audio, and export controls passed`);

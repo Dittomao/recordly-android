@@ -22,16 +22,50 @@ The Android build runs the upstream Recordly renderer from
   20 s of inactivity folds it back. Home and the setup share
   `src/components/ui/CutRoomRecordButton.tsx`; Home starts the overlay on the
   press but never expands it. Android hosts the transparent window in
-  `SileoOverlay.kt`; the setup is removed before capture.
+  `SileoOverlay.kt`; the setup gives way to the in-take HUD. Its Halogen
+  dots use synchronized opacity keyframes at the 30 fps reference cadence,
+  the clock updates on second boundaries, and setup status polling stops
+  while the timer is shown.
 - TapSwoop first-run tour: four Android pages, mandatory Tap focus,
   microphone and screen-sharing setup with Explore/Start locked until complete,
   no Skip, live state, theme and reduced-motion support, and replay from Settings
 - Android-only app display name, without changing desktop releases
-- touch auto-zoom scheduling, consistent 1.5× framing, crisp 1300 ms / 250 ms
+- Live Tap focus connection state in Home, the floating recorder, onboarding
+  and Settings (reports `enabled`/`connected`, with one-tap Fix/Turn on)
+- touch auto-zoom scheduling, consistent 1.5× framing, 2000 ms / 250 ms
   lead timing matched to the Windows reference, and fitted spring timing shared
   by playback and export; separate nearby-in-time taps on distinct targets
-  when they fit, and use the empty Android Zoom lane for scrubbing
+  when they fit, ease through contact and blend overlapping pan tails on
+  quick turns between compact visits, draw independent touch echoes
+  across continuous splits and use the empty Android Zoom lane for scrubbing
+- Android sparse-frame export timing, held-texture reuse, live source dimensions
+  for quick exports, microphone delay relative to video, local AAC passthrough
+  across continuous splits and offline audio mixing with measured encoder delay
+- Android-only Vite transform for Pixi 8.14: allocate stencil storage before
+  attaching it so filtered screen layers remain visible on Intel emulators
 - touch settings surface (no taskbar/updates/shortcuts/account on Android)
+- no paid-tier Upgrade entry points anywhere (export menu and its caption
+  gate, dashboard/editor headers, account plan card)
+- support/feedback address is the maintainer's Gmail in the feedback
+  dialog text (all locales), Contact links, and the Android mailto allowlist
+- Android fresh launches land on Home: native passes
+  `startupView=home` (recording handoffs pass `editor`), Kotlin's
+  `getEditorStartupView` defers to the URL, and the initial-source
+  loader opens the dashboard over the hydrated project on Android only
+- every Android feedback attaches a redacted whole-session bug report
+  (`tapswoop-bug-report-*.json` v2: deduped session warn/error/milestone
+  ring since app start, persistent export diagnostics, native
+  device/telemetry/capture section, GPU/heap, editor snapshot via the
+  session-snapshot registry, last React crash) with a short body summary
+  instead of a truncated diagnostics dump
+- feedback dialog restyled as a themed bottom sheet on the existing
+  settings-sheet motion system; on Android, sending hands the composed
+  mail (Gmail-verified `mailto:?to=…&subject=…&body=…` URI form,
+  attachments via `EXTRA_STREAM` + `ClipData` grants) to the user's mail
+  app without claiming delivery — the draft is kept until the user
+  actually sends. All Upgrade entry points removed (export menu and its
+  caption gate, dashboard/editor headers, account plan card); the
+  billing modal/provider stays dormant and unreachable
 - Android WebView preview: decoded frames copied through a 2D canvas before
   Pixi upload (this WebView uploads black from `VideoSource`), first-frame
   refresh at 0:00, a capped playback copy with full-resolution paused frames,

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
@@ -81,6 +82,12 @@ class NativeBridge(
      *  needs an Activity context. The bridge is created per activity in
      *  MainActivity, so this reference dies with the WebView surface. */
     private val hostActivity: Activity? = context as? Activity
+
+    @JavascriptInterface
+    fun setHomeAtRoot(atRoot: Boolean) {
+        val activity = hostActivity as? MainActivity ?: return
+        activity.runOnUiThread { activity.updateBackOwner(atRoot) }
+    }
     private val settings = SettingsStore(context)
     private val projects = ProjectStore(
         context = context,
@@ -409,10 +416,10 @@ class NativeBridge(
                 })
             }
         }
-        // preload returns "home" | "editor". One activity hosts both; the
-        // dashboard lives inside the editor app and opens itself when there is
-        // no current video, so the editor is always the entry point.
-        "getEditorStartupView" -> "editor"
+        // preload returns "home" | "editor". Empty defers to the surface
+        // URL's startupView param: MainActivity passes "home" for a fresh
+        // launch and "editor" for recording handoffs, one load each.
+        "getEditorStartupView" -> ""
 
         // preload unwraps {success, value} to the raw value before the renderer
         // sees it, so the same unwrapping happens here.
@@ -1043,6 +1050,7 @@ class NativeBridge(
             JSONObject().put("success", true)
         }
         "logAnalyticsEvent" -> logAnalyticsEvent(args)
+        "sendFeedbackEmail" -> sendFeedbackEmail(args)
         "openExternalUrl" -> {
             val raw = args.optString(0, "")
             val scheme = runCatching { Uri.parse(raw).scheme?.lowercase() }.getOrNull()
@@ -1067,8 +1075,13 @@ class NativeBridge(
                 clipboard?.setPrimaryClip(
                     android.content.ClipData.newPlainText(appContext.getString(R.string.app_name), args.optString(0, "")),
                 )
-            }.onFailure { Log.w(TAG, "cannot write to the clipboard", it) }
-            null
+            }.fold(
+                onSuccess = { JSONObject().put("success", true) },
+                onFailure = {
+                    Log.w(TAG, "cannot write to the clipboard", it)
+                    JSONObject().put("success", false).put("error", it.message ?: "Clipboard unavailable")
+                },
+            )
         }
 
         // The app window is always full screen: there is no chrome to hide.
@@ -1145,8 +1158,28 @@ class NativeBridge(
         }
 
         "getLastNativeCaptureDiagnostics" -> JSONObject().apply {
-            put("success", false)
+            put("success", true)
+            put("diagnostics", CaptureSession.diagnosticsJson())
         }
+
+        // Export diagnostics persist across launches (bug reports after a
+        // restart must still see the failed export). One line per entry,
+        // capped to the renderer's 60-entry window; entries arrive already
+        // redacted by the renderer's recorder.
+        "appendExportDiagnostic" -> {
+            appendExportDiagnostic(args.optString(0))
+            JSONObject().apply { put("success", true) }
+        }
+
+        "getExportDiagnostics" -> JSONObject().apply {
+            put("success", true)
+            put("logs", JSONArray(readExportDiagnostics()))
+        }
+
+        // Everything the feedback bug report needs from the native side:
+        // device/app facts, live tap-telemetry state, capture lifecycle,
+        // permissions, storage, runtime. Counts and states only.
+        "getBugReportNativeSection" -> bugReportNativeSection()
 
         // The delay is in SECONDS (`countdownController.start(seconds)`), and
         // the recorder button draws the ticks, so they have to be emitted.
@@ -1169,21 +1202,29 @@ class NativeBridge(
             put("status", "granted")
         }
 
-        "getAccessibilityPermissionStatus" -> JSONObject().apply {
-            put("success", true)
-            // Truthful, unlike upstream's off-darwin `true`: auto-zoom is
-            // driven by this service, and its state is what the banner reports.
-            put("trusted", TelemetryAccessibilityService.isEnabled())
-            put("prompted", false)
+        "getAccessibilityPermissionStatus" -> {
+            // Bound and enabled is a prerequisite. Only the capture session
+            // knows whether an app actually reported any usable taps.
+            val status = TelemetryClient.status(appContext)
+            JSONObject().apply {
+                put("success", true)
+                put("trusted", status.enabled && status.connected)
+                put("enabled", status.enabled)
+                put("connected", status.connected)
+                put("prompted", false)
+            }
         }
 
         "requestAccessibilityPermission" -> {
             // Android cannot grant this programmatically; the user toggles the
             // service on its own settings page, so send them there.
             openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            val status = TelemetryClient.status(appContext)
             JSONObject().apply {
                 put("success", true)
-                put("trusted", TelemetryAccessibilityService.isEnabled())
+                put("trusted", status.enabled && status.connected)
+                put("enabled", status.enabled)
+                put("connected", status.connected)
                 put("prompted", false)
             }
         }
@@ -1251,12 +1292,12 @@ class NativeBridge(
         // drives both the sidecar times and the video segment offsets.
 
         "pauseCursorCapture" -> {
-            TouchTelemetry.pauseClock()
+            TelemetryClient.pauseClock(context = appContext)
             JSONObject().put("success", true)
         }
 
         "resumeCursorCapture" -> {
-            TouchTelemetry.resumeClock()
+            TelemetryClient.resumeClock(appContext)
             JSONObject().put("success", true)
         }
 
@@ -1551,6 +1592,275 @@ class NativeBridge(
     }.onFailure {
         Log.w(TAG, "cannot open ${intent.action}", it)
     }.isSuccess
+
+    private fun exportDiagnosticsFile(): File =
+        File(appContext.filesDir, "export-diagnostics.log")
+
+    private fun appendExportDiagnostic(entry: String) {
+        val line = entry.replace(Regex("[\\r\\n]+"), " ").trim().take(2000)
+        if (line.isEmpty()) return
+        runCatching {
+            val file = exportDiagnosticsFile()
+            file.appendText("$line\n")
+            if (file.length() > 256 * 1024) {
+                val kept = file.readLines().filter { it.isNotBlank() }.takeLast(60)
+                file.writeText(kept.joinToString("\n", postfix = "\n"))
+            }
+        }.onFailure { Log.w(TAG, "cannot append export diagnostic", it) }
+    }
+
+    private fun readExportDiagnostics(): List<String> = runCatching {
+        exportDiagnosticsFile().readLines().filter { it.isNotBlank() }.takeLast(60)
+    }.getOrDefault(emptyList())
+
+    /**
+     * Native half of the feedback bug report. Every subsection is optional
+     * at collection time; the renderer sanitizes whatever arrives here.
+     */
+    private fun bugReportNativeSection(): JSONObject = runCatching {
+        JSONObject().apply {
+            put("success", true)
+            put("section", JSONObject().apply {
+                put("app", JSONObject().apply {
+                    val info = runCatching {
+                        appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+                    }.getOrNull()
+                    put("versionName", info?.versionName ?: "")
+                    put("versionCode", info?.longVersionCode ?: 0L)
+                    put("packageName", appContext.packageName)
+                })
+                put("device", JSONObject().apply {
+                    put("manufacturer", Build.MANUFACTURER)
+                    put("model", Build.MODEL)
+                    put("device", Build.DEVICE)
+                    put("androidRelease", Build.VERSION.RELEASE)
+                    put("sdkInt", Build.VERSION.SDK_INT)
+                    put(
+                        "webViewVersion",
+                        runCatching {
+                            android.webkit.WebView.getCurrentWebViewPackage()?.versionName
+                        }.getOrNull() ?: "",
+                    )
+                    put("languageTag", java.util.Locale.getDefault().toLanguageTag())
+                    put("supportedAbis", JSONArray(Build.SUPPORTED_ABIS.take(3)))
+                })
+                put("telemetry", JSONObject().apply {
+                    val status = TelemetryClient.status(appContext)
+                    put("enabled", status.enabled)
+                    put("connected", status.connected)
+                    put("activeSession", status.activeSession)
+                    put("disconnects", status.disconnects)
+                    val counts = runCatching {
+                        File(appContext.cacheDir, "last-tap-counts.txt").readText()
+                    }.getOrNull()
+                    if (!counts.isNullOrBlank()) {
+                        put("lastTakeTapCounts", counts.lineSequence().firstOrNull()?.take(2000) ?: "")
+                    }
+                })
+                put("capture", CaptureSession.diagnosticsJson())
+                put("permissions", JSONObject().apply {
+                    put("microphone", permissionState(Manifest.permission.RECORD_AUDIO))
+                    put("camera", permissionState(Manifest.permission.CAMERA))
+                    put("notifications", permissionState(Manifest.permission.POST_NOTIFICATIONS))
+                    put(
+                        "overlay",
+                        runCatching {
+                            android.provider.Settings.canDrawOverlays(appContext)
+                        }.getOrDefault(false),
+                    )
+                })
+                put("storage", JSONObject().apply {
+                    val stat = android.os.StatFs(appContext.filesDir.path)
+                    put("filesFreeBytes", stat.availableBytes)
+                    put("filesTotalBytes", stat.totalBytes)
+                })
+                put("runtime", JSONObject().apply {
+                    put("processUptimeMs", android.os.SystemClock.uptimeMillis())
+                    val runtime = Runtime.getRuntime()
+                    put("maxMemoryMb", runtime.maxMemory() / 1024 / 1024)
+                    put(
+                        "usedMemoryMb",
+                        (runtime.totalMemory() - runtime.freeMemory()) / 1024 / 1024,
+                    )
+                    put("processors", runtime.availableProcessors())
+                })
+            })
+        }
+    }.getOrElse {
+        JSONObject().apply {
+            put("success", false)
+            put("error", it.message ?: "native section unavailable")
+        }
+    }
+
+    /**
+     * `sendFeedbackEmail` (Android-only): Android has no configured account
+     * service for upstream's feedback function, so the composed feedback
+     * goes to the user's own mail app, addressed to the support inbox.
+     * Attachments arrive base64 from the renderer, are written under
+     * cache/feedback (the scoped FileProvider cache path), and ride along
+     * as EXTRA_STREAM grants. The future completes as soon as the chooser
+     * launches: mail apps do not reliably report send vs. discard back
+     * (Gmail returns CANCELED even after sending), so completion only
+     * means "handed off" and the renderer keeps its draft until the user
+     * actually sends in their mail app. Nothing is emailed from here.
+     */
+    private fun sendFeedbackEmail(args: JSONArray): CompletableFuture<Any?> {
+        val future = CompletableFuture<Any?>()
+        val payload = args.optJSONObject(0)
+        if (payload == null) {
+            future.complete(failure("Missing feedback"))
+            return future
+        }
+        // SENDTO + mailto keeps the picker to mail apps. Attachments ride
+        // EXTRA_STREAM with ClipData grants (below); without ClipData the
+        // read grant does not survive the chooser hop and Gmail reports
+        // "failed to attach". A generic ACTION_SEND instead turns this
+        // into a share sheet with messengers included.
+        val subject = payload.optString("subject").trim().take(200)
+        val body = payload.optString("body").take(100_000)
+        // Gmail builds SENDTO compose from the mailto URI query and ignores
+        // EXTRA_SUBJECT/EXTRA_TEXT there; encode both into the URI (extras
+        // stay for mail apps that read them instead).
+        // Gmail's SENDTO parser wants recipients in the URI query: an
+        // address in the path ("mailto:addr?subject=...") drops the chip,
+        // and Builder.path() would prepend a stray "/". The "?to=" form
+        // verified against Gmail compose on device.
+        val mailtoUri = Uri.Builder()
+            .scheme("mailto")
+            .appendQueryParameter("to", "neerubhavidittomao@gmail.com")
+            .appendQueryParameter("subject", subject)
+            .appendQueryParameter("body", body)
+            .build()
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = mailtoUri
+            putExtra(Intent.EXTRA_EMAIL, arrayOf("neerubhavidittomao@gmail.com"))
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, body)
+        }
+        val files = payload.optJSONArray("files")
+        if (files != null && files.length() > 0) {
+            val dir = File(appContext.cacheDir, "feedback").apply { mkdirs() }
+            // (entry name, staged file, content uri) per accepted file.
+            val staged = ArrayList<Triple<String, File, Uri>>()
+            for (index in 0 until files.length()) {
+                val entry = files.optJSONObject(index) ?: continue
+                val rawName = entry.optString("name")
+                    .substringAfterLast('/').substringAfterLast('\\')
+                val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .ifBlank { "attachment" }.take(120)
+                val bytes = runCatching {
+                    android.util.Base64.decode(
+                        entry.optString("dataBase64"),
+                        android.util.Base64.DEFAULT,
+                    )
+                }.getOrNull() ?: continue
+                if (bytes.isEmpty()) continue
+                val target = File(dir, "${index}_$safeName")
+                runCatching { target.writeBytes(bytes) }
+                    .onFailure { Log.w(TAG, "cannot write feedback attachment ${target.name}", it) }
+                val uri = runCatching {
+                    androidx.core.content.FileProvider.getUriForFile(
+                        appContext,
+                        "${appContext.packageName}.files",
+                        target,
+                    )
+                }.getOrNull() ?: continue
+                // Refuse URIs we cannot read back ourselves; handing Gmail a
+                // dead grant is exactly its "failed to attach" failure.
+                val readable = runCatching {
+                    appContext.contentResolver.openInputStream(uri)?.use { it.read() >= 0 }
+                }.getOrNull() == true
+                if (!readable) {
+                    Log.w(TAG, "feedback attachment not readable back: ${target.name}")
+                    continue
+                }
+                staged.add(Triple(safeName, target, uri))
+            }
+            if (staged.isNotEmpty()) {
+                // Gmail's SENDTO compose only reliably reads a SINGLE
+                // EXTRA_STREAM Uri (verified on device: Serializable and
+                // Parcelable list forms both attach nothing). With the
+                // bug report plus user files that means one zip carrying
+                // every file under its original safe name.
+                val attachUri = if (staged.size == 1) {
+                    staged[0].third
+                } else {
+                    runCatching {
+                        dir.listFiles()
+                            ?.filter { it.name.startsWith("tapswoop-attachments-") }
+                            ?.forEach { it.delete() }
+                        val stamp = java.text.SimpleDateFormat(
+                            "yyyyMMdd-HHmmss",
+                            java.util.Locale.US,
+                        ).format(java.util.Date())
+                        val zipFile = File(dir, "tapswoop-attachments-$stamp.zip")
+                        val seen = HashSet<String>()
+                        java.util.zip.ZipOutputStream(
+                            java.io.FileOutputStream(zipFile),
+                        ).use { zip ->
+                            staged.forEach { (name, file, _) ->
+                                var entryName = name
+                                if (!seen.add(entryName)) {
+                                    entryName = "file_${file.name}"
+                                    seen.add(entryName)
+                                }
+                                zip.putNextEntry(java.util.zip.ZipEntry(entryName))
+                                file.inputStream().use { it.copyTo(zip) }
+                                zip.closeEntry()
+                            }
+                        }
+                        val uri = androidx.core.content.FileProvider.getUriForFile(
+                            appContext,
+                            "${appContext.packageName}.files",
+                            zipFile,
+                        )
+                        val readable = appContext.contentResolver
+                            .openInputStream(uri)?.use { it.read() >= 0 } == true
+                        if (readable) uri else null
+                    }.getOrNull() ?: staged[0].third.also {
+                        Log.w(TAG, "feedback zip failed; attaching first file only")
+                    }
+                }
+                intent.putExtra(Intent.EXTRA_STREAM, attachUri)
+                // ClipData is how read grants survive the chooser hop to the
+                // mail app the user picks.
+                intent.clipData = android.content.ClipData.newUri(
+                    appContext.contentResolver,
+                    "Feedback attachments",
+                    attachUri,
+                )
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        val chooser = Intent.createChooser(intent, "Send feedback")
+        val activity = hostActivity as? MainActivity
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            future.complete(
+                if (openSettings(chooser)) {
+                    JSONObject().put("success", true)
+                } else {
+                    failure("No email app available")
+                },
+            )
+            return future
+        }
+        activity.runOnUiThread {
+            runCatching {
+                // Mail apps do not reliably report send vs. discard back
+                // (Gmail returns CANCELED even after a successful send, as
+                // verified on device), so the result is ignored: completing
+                // here only means the compose was handed off. The renderer
+                // keeps the draft and never claims delivery from this.
+                activity.launchMailIntent(chooser) { }
+                future.complete(JSONObject().put("success", true))
+            }.onFailure {
+                Log.w(TAG, "cannot launch mail intent", it)
+                future.complete(failure("No email app available"))
+            }
+        }
+        return future
+    }
 
     /**
      * `trash-recording-sources`: delete library recordings and their sidecars,
@@ -2532,7 +2842,7 @@ class NativeBridge(
             // No sidecar yet. Only an in-progress take may borrow the live
             // session: falling back for an older/imported video handed it the
             // most recent take's taps and generated zooms at the wrong times.
-            val live = if (CaptureSession.isRecording()) TouchTelemetry.samples() else JSONArray()
+            val live = if (CaptureSession.isRecording()) TelemetryClient.samples(appContext) else JSONArray()
             return JSONObject().apply {
                 put("success", true)
                 put("samples", live)
@@ -2790,10 +3100,9 @@ class NativeBridge(
         /** Keys `set-application-preferences` accepts. */
         val APPLICATION_KEYS = setOf("showInDock", "hideWhileRecording", "launchAtLogin")
 
-        /** The two addresses upstream lets through `open-external-url`. */
+        /** The support address TapSwoop feedback lets through `open-external-url`. */
         val SUPPORT_MAILTO = setOf(
-            "mailto:support@recordly.dev",
-            "mailto:youngchen3442@gmail.com",
+            "mailto:neerubhavidittomao@gmail.com",
         )
         const val EVENT_RECORDING_STATE = "onRecordingStateChanged"
         // Subscribed as `electronAPI.onRecordingSessionChanged`, not the IPC

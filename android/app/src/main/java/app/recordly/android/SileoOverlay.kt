@@ -33,6 +33,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -108,6 +109,10 @@ object SileoOverlay {
 
     @Volatile
     private var host: Host? = null
+        set(value) {
+            field = value
+            (activityRef?.get() as? MainActivity)?.updateBackOwner()
+        }
 
     @Volatile
     private var starting = false
@@ -791,6 +796,12 @@ object SileoOverlay {
         )
     }
 
+    fun openAccessibilitySettings(context: Context) {
+        val intent = android.content.Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }
+    }
+
     fun openPermissionSettings(context: Context) {
         val intent = android.content.Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -1034,6 +1045,25 @@ object SileoOverlay {
         }
 
         @JavascriptInterface
+        fun tapFocusStatus(): String {
+            val status = TelemetryClient.status(entry.root.context.applicationContext)
+            return JSONObject().apply {
+                put("success", true)
+                put("trusted", status.enabled && status.connected)
+                put("enabled", status.enabled)
+                put("connected", status.connected)
+                put("prompted", false)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun openTapFocusSettings() {
+            main.post {
+                openAccessibilitySettings(entry.root.context.applicationContext)
+            }
+        }
+
+        @JavascriptInterface
         fun microphone(): Boolean =
             SettingsStore(entry.root.context).preferredMicrophoneEnabled(defaultValue = true)
 
@@ -1206,7 +1236,7 @@ object SileoOverlay {
                             entry.webView.evaluate(
                                 "window.dispatchEvent(new Event('tapswoop-recorder-start-failed'))",
                             )
-                            if (!canceled) {
+                            if (!canceled && result?.optBoolean("userNotified") != true) {
                                 Toast.makeText(
                                     context,
                                     result?.optString("error").orEmpty()

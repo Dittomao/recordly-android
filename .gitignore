@@ -58,3 +58,7 @@ dev/recordly-screen.png
 # One-off session export and root-level test recording.
 /2026-*-this-session-*.txt
 /recording-verification-*.mp4
+
+# Local design-kit binaries and generated Graphify context outputs.
+M3/
+graphify-out/

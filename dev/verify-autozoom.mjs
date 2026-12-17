@@ -3,10 +3,13 @@
  *
  *   node dev/verify-autozoom.mjs          # assert tap/swipe policy
  *   node dev/verify-autozoom.mjs --report # record and print regions only
+ *   node dev/verify-autozoom.mjs --rapid  # two extra overlapping presses
+ *   node dev/verify-autozoom.mjs --apps   # also test tabs, Home and Chrome
+ *   node dev/verify-autozoom.mjs --apps --rebind  # reconnect on a static Chrome toolbar
  *
  * Records a take while tapping four Clock timer keys and swiping the display,
- * then reads the project's generated zoom regions. A tap must produce its own
- * zoom in/out; a swipe must produce none.
+ * then reads the project's generated zoom regions. Compact visits can pan,
+ * a burst can share framing, and the swipe must produce no interaction.
  */
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -16,6 +19,10 @@ import { appProcessId, shell, execOut, forward } from "./adb.mjs";
 const packageName = "app.tapswoop.android.debug";
 const serviceName = `${packageName}/app.recordly.android.TelemetryAccessibilityService`;
 const reportOnly = process.argv.includes("--report");
+const rapid = process.argv.includes("--rapid");
+const apps = process.argv.includes("--apps");
+const rebind = process.argv.includes("--rebind");
+assert.ok(!rebind || apps, "--rebind needs --apps");
 assert.match(process.env.RECORDLY_DEVICE || "emulator-5554", /^emulator-/, "Use a test emulator");
 const { chromium } = createRequire(import.meta.url)("../recordly-upstream/node_modules/playwright");
 const outputDir = new URL("./verification/", import.meta.url);
@@ -101,7 +108,7 @@ async function showClock() {
 
 async function enableTelemetry() {
 	const existing = (await shell(["settings", "get", "secure", "enabled_accessibility_services"])).stdout.trim();
-	const set = new Set(existing.split(":").filter(Boolean));
+	const set = new Set(existing.split(":").filter((entry) => entry && entry !== "null"));
 	set.add(serviceName);
 	await shell(["settings", "put", "secure", "enabled_accessibility_services", [...set].join(":")]);
 	await shell(["settings", "put", "secure", "accessibility_enabled", "1"]);
@@ -150,14 +157,39 @@ async function stopRecording(page, usedSileo = false) {
 }
 
 await enableTelemetry();
+// Every UiAutomator dump tears down and rebinds Tap focus on API 37. In
+// particular one in Chrome loses the toolbar bounds just before the menu
+// replaces it. Resolve all test targets before starting the recording.
+let chrome, menu;
+if (apps) {
+	await shell(["input", "keyevent", "KEYCODE_HOME"]);
+	await delay(1_800);
+	const home = await androidNodes();
+	chrome = home.find(n => n["content-desc"] === "Chrome" && n.clickable === "true");
+	assert.ok(chrome, "Pin Chrome on the test emulator Home screen");
+	await tapNode(chrome);
+	await delay(3_000);
+	const toolbar = await androidNodes();
+	menu = toolbar.find(n => n["resource-id"] === "com.android.chrome:id/menu_button");
+	assert.ok(menu, "Finish Chrome first-run setup on the test emulator");
+}
 // Choose the Timer tab before starting capture. Otherwise the saved Clock tab
 // changes the fixture or introduces a fifth click into tap telemetry.
 await showClock();
 await delay(2_000);
-const clockNodes = await androidNodes();
-if (!clockNodes.some((node) => node.text === "1")) {
-	await tapText("Timers");
+let keypad = await androidNodes();
+if (await dismissAnr(keypad)) keypad = await androidNodes();
+if (!keypad.some((node) => node.text === "1")) {
+	await tapText("Timers", keypad);
 	await delay(1_000);
+	keypad = await androidNodes();
+}
+if (rapid) {
+	// Clock retains the last six digits. Clear them before testing repeats.
+	const backspace = keypad.find(node => node["content-desc"] === "Backspace");
+	if (backspace) {
+		for (let i = 0; i < 6; i++) await tapNode(backspace);
+	}
 }
 await shell(["am", "start", "-n", `${packageName}/app.recordly.android.MainActivity`]);
 await delay(2_000);
@@ -256,12 +288,10 @@ try {
 		} else if (find("Next")) {
 			acted = await tap(find("Next"));
 			sourceSheetOpened = false;
-		} else if (find("Share screen")) {
-			acted = await tap(find("Share screen"));
-		} else if (find("Share")) {
-			acted = await tap(find("Share"));
-		} else if (find("Start now")) {
-			acted = await tap(find("Start now"));
+		} else if (find("Share screen") || find("Share") || find("Start now")) {
+			// Don't let another dump interrupt the live check during startup.
+			await tapNode(find("Share screen") ?? find("Share") ?? find("Start now"));
+			break;
 		} else if (entireScreen) {
 			acted = await tap(entireScreen);
 			sourceSheetOpened = false;
@@ -285,10 +315,15 @@ try {
 	const screenHeight = screen ? Number(screen[2]) : 2400;
 	// The Timer layout is fixed. Reuse one bounds snapshot: dumping the UI
 	// between each tap adds seconds and never exercises the compact transitions.
-	let keypad = await androidNodes();
-	if (await dismissAnr(keypad)) keypad = await androidNodes();
 	const tap1 = await tapText("1", keypad);
-	await delay(1_200);
+	const taps = [tap1];
+	if (rapid) {
+		await delay(60);
+		taps.push(await tapText("1", keypad));
+		await delay(60);
+		taps.push(await tapText("2", keypad));
+	}
+	await delay(rapid ? 550 : 1_280);
 	const tap2 = await tapText("5", keypad);
 	await delay(500);
 
@@ -306,10 +341,44 @@ try {
 	await delay(1_500);
 
 	const tap3 = await tapText("9", keypad);
-	await delay(1_200);
+	// The first pair should pan; give both remaining taps room for a full
+	// approach and release, including a wide beat before and after.
+	await delay(2_300);
 	const tap4 = await tapText("0", keypad);
-	await delay(1_200);
-	const taps = [tap1, tap2, tap3, tap4];
+	await delay(2_200);
+	taps.push(tap2, tap3, tap4);
+	if (apps) {
+		for (const label of ["Alarms", "Timers", "Stopwatch"]) {
+			// The initial snapshot marks the selected Timers tab non-clickable.
+			// Its bounds are still valid once Alarms is selected.
+			const tab = keypad.find(n => n["content-desc"] === label && n["resource-id"]?.includes(":id/tab_menu_"));
+			assert.ok(tab, `Missing Clock tab ${label}`);
+			taps.push(await tapNode(tab));
+			await delay(1_700);
+		}
+		await shell(["input", "keyevent", "KEYCODE_HOME"]);
+		await delay(1_800);
+		taps.push(await tapNode(chrome));
+		// A cold Chrome on the software-encoded emulator can take several
+		// seconds to become interactive. Press the menu only once it has.
+		await delay(9_000);
+		if (rebind) {
+			// Deliberately interrupt the service while the toolbar is still
+			// visible. Once the popup opens the anchor may be inaccessible.
+			const before = await captureLog();
+			await androidNodes();
+			await delay(1_400);
+			const delta = (await captureLog()).slice(before.length);
+			assert.match(delta, /service disconnected: unbound[\s\S]*service connected/);
+			assert.equal((await page.evaluate(() => window.electronAPI.getAccessibilityPermissionStatus())).trusted, true);
+		}
+		taps.push(await tapNode(menu));
+		// Keep the popup open long enough for the accessibility bridge to
+		// expose its menu list under emulator load; Back dismisses it below.
+		await delay(3_000);
+		await shell(["input", "keyevent", "KEYCODE_BACK"]);
+		await delay(1_500);
+	}
 
 	const sourcePath = await stopRecording(page, usedSileo);
 	completed = true;
@@ -401,21 +470,32 @@ try {
 		})),
 		checks,
 	};
-	await writeFile(new URL("autozoom-report.json", outputDir), JSON.stringify(summary, null, 2));
+	const report = apps ? "autozoom-apps" : rapid ? "autozoom-rapid" : "autozoom";
+	await writeFile(new URL(`${report}-report.json`, outputDir), JSON.stringify(summary, null, 2));
 	console.log(JSON.stringify(summary, null, 2));
 
 	if (!reportOnly) {
 		const clicks = (telemetry.samples || []).filter(
 			(sample) => sample.interactionType === "click",
 		);
-		assert.equal(clicks.length, taps.length, "expected one click per keypad tap and none for the swipe");
+		assert.equal(clicks.length, taps.length, "expected one click per tap and none for the swipe");
+		assert.equal(telemetry.samples.filter(s => s.interactionType === "mouseup").length, clicks.length);
+		assert.equal(project.editor.zoomClassicMode, true);
+		assert.equal(project.editor.connectZooms, true);
+		if (rapid) {
+			assert(clicks[2].timeMs - clicks[1].timeMs < 420, "fixture missed the overlapping pulses");
+		}
 		assert.equal(
 			regions.length,
-			clicks.length,
-			`expected one zoom region per tap; ${clicks.length} taps, ${regions.length} regions`,
+			clicks.length - (rapid ? 2 : 0),
+			`only the initial burst should share a visit; ${clicks.length} taps, ${regions.length} regions`,
 		);
-		assert.ok(regions.slice(0, -1).some(({ startMs, endMs }) => endMs - startMs < 1300),
+		assert.ok(regions.slice(0, -1).some(({ startMs, endMs }) => endMs - startMs < 1500),
 			"the fixture did not exercise a compact zoom before another tap");
+		if (!rapid && !apps) {
+			assert.equal(regions[1].startMs - regions[0].endMs, 100);
+			for (const region of regions.slice(1)) assert.equal(region.endMs - region.startMs, 2000);
+		}
 		for (const [index, click] of clicks.entries()) {
 			if (screen) {
 				const expected = taps[index];
@@ -429,10 +509,10 @@ try {
 			// Touch has no cursor: the zoom must start with the tap, not the
 			// desktop one-second pre-roll.
 			const leadMs = click.timeMs - region.startMs;
-			assert.equal(leadMs, 250, `tap at ${click.timeMs}ms does not have the Android 250 ms lead`);
+			if (rapid && (index === 1 || index === 2)) assert.equal(region, regions[0]);
+			else if (rapid && index === 3) assert.ok(leadMs > 0 && leadMs <= 250);
+			else assert.equal(leadMs, 250, `tap at ${click.timeMs}ms does not have the Android 250 ms lead`);
 			assert.equal(region.fitTransitions, true, "saved auto-zoom must retain fitted transitions");
-			// Depth is chosen so the rendered focus can reach the tap rather
-			// than clamping an edge tap back toward the centre.
 			// Consistent 1.5x framing on touch targets avoids abrupt 1.25x / 1.8x jumps.
 			const expectedDepth = 2;
 			assert.equal(
@@ -441,19 +521,16 @@ try {
 				`tap at (${click.cx}, ${click.cy}) chose depth ${region.depth}, expected ${expectedDepth}`,
 			);
 			const focusError = errorAt(click, region.depth);
-			// A target in the last few percent of the screen cannot be centred
-			// without a ~9x zoom (or uncovering the stage), so the touch policy
-			// caps at 1.8x and accepts up to a quarter-frame offset. The ripple
-			// still marks the tapped view; the camera is pinned to that edge.
+			// At 1.5x an edge tab can remain up to one third off center.
 			assert.ok(
-				focusError <= 0.25,
+				focusError <= (apps ? 1 / 3 : 0.25),
 				`tap at (${click.cx}, ${click.cy}) renders ${focusError.toFixed(3)} away from centre at depth ${region.depth}`,
 			);
 		}
 		for (const [index, region] of regions.entries()) {
 			if (index > 0) assert.ok(region.startMs - regions[index - 1].endMs >= 100);
 			assert.ok(
-				region.endMs - region.startMs >= 800,
+				region.endMs - region.startMs >= (rapid && index === 0 ? 600 : 800),
 				`zoom region ${region.startMs}-${region.endMs} is too short to see in and out`,
 			);
 		}

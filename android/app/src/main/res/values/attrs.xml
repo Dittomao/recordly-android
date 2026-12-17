@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <declare-styleable name="HalogenTimerView">
+        <!-- Elapsed time shown in the pill, in milliseconds. -->
+        <attr name="halogenElapsedMs" format="integer" />
+        <!-- Start counting (and animate the wave) as soon as the view attaches. -->
+        <attr name="halogenRunning" format="boolean" />
+    </declare-styleable>
+</resources>

@@ -33,6 +33,7 @@ import android.view.Surface
 import android.view.WindowManager
 import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -123,6 +124,8 @@ class ScreenCaptureService : Service() {
      */
     private var cameraTrackFailures = 0
     private var microphoneUnavailableNotified = false
+    private var tapFocusStarted = false
+    private var tapFocusDisconnectsAtStart = 0
     private var recoveryAttempts = 0
 
     /** Where the joined timeline starts: the first frame's presentation time. */
@@ -269,12 +272,6 @@ class ScreenCaptureService : Service() {
         encodeWidth = resolvedWidth
         encodeHeight = resolvedHeight
 
-        // Fresh scratch per take. A previous take's unjoined segments are
-        // preserved (not wiped) so a process death mid-take stays
-        // recoverable for diagnosis instead of being erased at next start.
-        segmentDirOverride = File(filesDir, "capture-${System.nanoTime()}")
-        segmentDir.mkdirs()
-
         val display = try {
             obtained.createVirtualDisplay(
                 "recordly-capture",
@@ -302,8 +299,26 @@ class ScreenCaptureService : Service() {
         // Telemetry and capture share this boundary; the origin is corrected to
         // the first encoded frame's timestamp once the encoder reports it.
         recoveryAttempts = 0
-        TouchTelemetry.startSession()
-        TouchTelemetry.setScreenSize(width, height)
+        val tapStart = TelemetryClient.startSession(this)
+        tapFocusStarted = tapStart?.connected == true
+        // Don't silently record a whole take without taps when the user has
+        // enabled Tap focus but the system's connection is no longer usable.
+        if (!tapFocusStarted && TelemetryAccessibilityService.isEnabled(this)) {
+            TelemetryClient.stopSession(this)
+            teardown()
+            CaptureSession.onCaptureFailed(
+                "Tap focus lost its connection. Tap Fix in the recorder before trying again.",
+            )
+            stopSelf()
+            return
+        }
+        tapFocusDisconnectsAtStart = tapStart?.disconnects ?: 0
+        TelemetryClient.setScreenSize(width, height, this)
+
+        // Only allocate scratch once the take can start. Keep unjoined
+        // segments from a previous interrupted capture available for recovery.
+        segmentDirOverride = File(filesDir, "capture-${System.nanoTime()}")
+        segmentDir.mkdirs()
 
         // The setup preview must not burn into the screen track, and it must be
         // gone before the first camera-track segment configures its recorder.
@@ -321,7 +336,7 @@ class ScreenCaptureService : Service() {
 
         val first = startSegment(pauseOffsetMs = 0L)
         if (first == null) {
-            TouchTelemetry.stopSession()
+            TelemetryClient.stopSession(this)
             teardown()
             CaptureSession.onCaptureFailed("Could not start the video encoder")
             stopSelf()
@@ -387,7 +402,7 @@ class ScreenCaptureService : Service() {
         // offset, so the two timelines stay in lockstep.
         val boundary = SystemClock.uptimeMillis()
         val endMonoUs = System.nanoTime() / 1000L
-        TouchTelemetry.pauseClock(boundary)
+        TelemetryClient.pauseClock(boundary, this)
         SileoOverlay.dispatchRecordingEvent("tapswoop-recording-paused")
         // The camera track stops with the segment below (endCurrentSegment),
         // in lockstep with the screen encoder and the telemetry clock.
@@ -411,11 +426,11 @@ class ScreenCaptureService : Service() {
         if (!recording) return "No screen recording is active"
         if (stopping) return "Recording is stopping"
         if (!paused) return null
-        val offset = TouchTelemetry.resumeClock(SystemClock.uptimeMillis())
+        val offset = TelemetryClient.resumeClock(this)
         val segment = startSegment(offset)
         if (segment == null) {
             // Stay paused rather than claim a resume that produces no video.
-            TouchTelemetry.pauseClock()
+            TelemetryClient.pauseClock(context = this)
             return "Could not restart the video encoder"
         }
         paused = false
@@ -451,9 +466,15 @@ class ScreenCaptureService : Service() {
         paused = false
         SileoOverlay.hideRecordingHud()
         val endMonoUs = System.nanoTime() / 1000L
-        TouchTelemetry.stopSession()
+        val tapSession = TelemetryClient.stopSession(this)
         runCatching { virtualDisplay?.surface = null }
         endCurrentSegment(endMonoUs)
+        // Take ownership before dropping the projection and joining the MP4.
+        // A failed provider read must not masquerade as a take with no taps.
+        val taps = if (tapSession == null || tapSession.sampleCount == 0) JSONArray() else {
+            val first = TelemetryClient.samples(this)
+            if (first.length() == tapSession.sampleCount) first else TelemetryClient.samples(this)
+        }
         teardown()
 
         val target = outputFile()
@@ -505,12 +526,21 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        writeSidecar(target)
+        val savedTaps = writeSidecar(target, taps)
+        val tapNotice = when {
+            !savedTaps || (tapSession != null && tapSession.sampleCount != taps.length()) ->
+                "Couldn't save all taps. You can add zooms in the editor."
+            tapSession?.connected != true || !tapFocusStarted ||
+                tapSession.disconnects != tapFocusDisconnectsAtStart ->
+                "Tap focus was disconnected. Some taps may be missing."
+            taps.length() == 0 -> "No taps detected. You can add zooms in the editor."
+            else -> null
+        }
         if (webcamWritten) writeCameraSidecar(target, webcamTarget, cameraOffsetMs)
         CameraBubble.stop()
         Log.i(TAG, "recording written: ${target.path} (${target.length()} bytes)")
         CaptureSession.onCaptureStopped(target)
-        notifySaved(target)
+        notifySaved(target, tapNotice)
         stopSelf()
     }
 
@@ -831,8 +861,7 @@ class ScreenCaptureService : Service() {
      * the renderer because the samples only exist natively, and because the
      * editor asks for them before anything else has had a chance to save.
      */
-    private fun writeSidecar(video: File) {
-        val samples = TouchTelemetry.samples()
+    private fun writeSidecar(video: File, samples: JSONArray): Boolean {
         val body = JSONObject().apply {
             put("version", 1)
             put("samples", samples)
@@ -840,8 +869,10 @@ class ScreenCaptureService : Service() {
         try {
             File(video.path + ".cursor.json").writeText(body.toString())
             Log.i(TAG, "cursor sidecar: ${samples.length()} samples")
+            return true
         } catch (error: Throwable) {
             Log.w(TAG, "could not write cursor sidecar", error)
+            return false
         }
     }
 
@@ -1416,7 +1447,7 @@ class ScreenCaptureService : Service() {
                 recordCameraTrackOutcome(failed.index, handle, stopped)
             }
         }
-        val replacement = startSegment(TouchTelemetry.currentPausedTotalMs())
+        val replacement = startSegment(TelemetryClient.currentPausedTotalMs(this))
         if (replacement == null) {
             CaptureSession.onCaptureInterrupted("Could not recover the screen capture encoder.")
         }
@@ -1431,7 +1462,7 @@ class ScreenCaptureService : Service() {
     private fun alignTimeline(segment: Segment, firstMonoUs: Long, nowMonoUs: Long, nowUptimeMs: Long) {
         if (!originAligned.compareAndSet(false, true)) return
         val capturedAtUptime = nowUptimeMs - (nowMonoUs - firstMonoUs) / 1000L
-        TouchTelemetry.alignOriginTo(capturedAtUptime - segment.pauseOffsetMs)
+        TelemetryClient.alignOriginTo(capturedAtUptime - segment.pauseOffsetMs, this)
         Log.i(TAG, "timeline aligned to first frame at uptime $capturedAtUptime")
     }
 
@@ -1565,12 +1596,19 @@ class ScreenCaptureService : Service() {
      * anything happened. Tapping it opens Recordly, which by then has already
      * been reloaded into the editor with this recording loaded.
      */
-    private fun notifySaved(file: File) {
+    private fun notifySaved(file: File, tapNotice: String?) {
+        if (tapNotice != null) {
+            Handler(Looper.getMainLooper()).post {
+                runCatching {
+                    android.widget.Toast.makeText(applicationContext, tapNotice, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val builder = Notification.Builder(this, SAVED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_recording)
             .setContentTitle("Recording saved")
-            .setContentText(file.name)
+            .setContentText(tapNotice ?: file.name)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent())
         runCatching { manager.notify(SAVED_NOTIFICATION_ID, builder.build()) }

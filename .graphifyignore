@@ -1,0 +1,66 @@
+﻿# Graphify corpus controls for TapSwoop.
+# Keep project code, renderer source, tests inside src, docs and configs.
+# Drop machine-local toolchains, generated bundles, evidence media and binaries.
+
+# Local Android caches/toolchains and build outputs
+android/.android-home/
+android/.gradle-home/
+android/.sdk-home/
+android/.sdk-jars/
+android/.emulator-data/
+android/.build-signing/
+android/.kotlin/
+android/.gradle/
+android/app/build/
+android/build/
+# Generated renderer bundle copied into APK assets by scripts/build-renderer.mjs
+android/app/src/main/assets/renderer/
+
+# Verification artifacts, captured media and logs
+dev/verification/
+dev/*.log
+dev/recordly-screen.png
+
+# Large binary design kit and generated exports
+M3/
+
+# Media/image/binary assets (graph indexes text/code)
+*.mp4
+*.webm
+*.mov
+*.m4a
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
+*.svg
+*.ttf
+*.otf
+*.woff
+*.woff2
+*.zip
+*.apk
+*.jar
+*.aar
+*.class
+*.dex
+*.wasm
+*.npy
+*.fig
+*.pdf
+
+# Nested upstream checkout: index the renderer source, Electron/bridge
+# reference, docs, scripts and configs. Skip generated assets, its cloud
+# backend, standalone test fixtures and CI metadata (all external to TapSwoop).
+recordly-upstream/node_modules/
+recordly-upstream/dist/
+recordly-upstream/build/
+recordly-upstream/public/
+recordly-upstream/branding/
+recordly-upstream/icons/
+recordly-upstream/.github/
+recordly-upstream/services/
+recordly-upstream/tests/
+recordly-upstream/src/assets/

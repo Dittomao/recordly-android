@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CompletableFuture
@@ -88,6 +89,104 @@ object CaptureSession {
      */
     @Volatile
     private var openEditorOnStop = false
+
+    // --- bug-report diagnostics (lifecycle + counts only, never paths) --- //
+
+    private val diagLock = Any()
+    private val diagEvents = java.util.ArrayDeque<String>()
+
+    @Volatile
+    private var lastError: String? = null
+
+    @Volatile
+    private var lastTakeSizeBytes = 0L
+
+    @Volatile
+    private var lastTakeDurationMs = 0L
+
+    @Volatile
+    private var lastTakeEndedAtMs = 0L
+
+    @Volatile
+    private var lastTakeMicrophone = false
+
+    @Volatile
+    private var diagLoaded = false
+
+    private fun diagFile(): File? =
+        AppHost.applicationContext()?.let { File(it.cacheDir, "capture-diagnostics.json") }
+
+    /** Rewrites the small diagnostics snapshot so it survives process death. */
+    private fun persistDiag() {
+        val file = diagFile() ?: return
+        runCatching {
+            val body = JSONObject().apply {
+                put("error", lastError ?: "")
+                put("events", JSONArray(diagEvents.toList()))
+                put("lastTake", JSONObject().apply {
+                    put("fileSizeBytes", lastTakeSizeBytes)
+                    put("durationMs", lastTakeDurationMs)
+                    put("endedAtEpochMs", lastTakeEndedAtMs)
+                    put("microphone", lastTakeMicrophone)
+                })
+            }
+            file.writeText(body.toString())
+        }
+    }
+
+    private fun loadDiagOnce() {
+        if (diagLoaded) return
+        diagLoaded = true
+        val file = diagFile() ?: return
+        runCatching {
+            if (!file.isFile) return
+            val body = JSONObject(file.readText())
+            synchronized(diagLock) {
+                if (diagEvents.isNotEmpty()) return@synchronized
+                val events = body.optJSONArray("events") ?: JSONArray()
+                for (index in 0 until events.length()) {
+                    diagEvents.addLast(events.optString(index).take(300))
+                }
+                val error = body.optString("error")
+                if (error.isNotEmpty()) lastError = error
+                val take = body.optJSONObject("lastTake") ?: JSONObject()
+                lastTakeSizeBytes = take.optLong("fileSizeBytes")
+                lastTakeDurationMs = take.optLong("durationMs")
+                lastTakeEndedAtMs = take.optLong("endedAtEpochMs")
+                lastTakeMicrophone = take.optBoolean("microphone")
+            }
+        }
+    }
+
+    private fun noteDiag(event: String) {
+        val stamp = java.text.SimpleDateFormat(
+            "HH:mm:ss.SSS",
+            java.util.Locale.US,
+        ).format(java.util.Date())
+        synchronized(diagLock) {
+            diagEvents.addLast("$stamp $event")
+            while (diagEvents.size > 60) diagEvents.removeFirst()
+        }
+        persistDiag()
+    }
+
+    /** Structured capture diagnostics for bug reports and failure messages. */
+    fun diagnosticsJson(): JSONObject {
+        loadDiagOnce()
+        return synchronized(diagLock) {
+            JSONObject().apply {
+                put("phase", phase.name)
+                lastError?.let { put("error", it) }
+                put("events", JSONArray(diagEvents.toList()))
+                put("lastTake", JSONObject().apply {
+                    put("fileSizeBytes", lastTakeSizeBytes)
+                    put("durationMs", lastTakeDurationMs)
+                    put("endedAtEpochMs", lastTakeEndedAtMs)
+                    put("microphone", lastTakeMicrophone)
+                })
+            }
+        }
+    }
 
     /** Installed by [NativeBridge]; the only route to the renderer. */
     @Volatile
@@ -227,6 +326,7 @@ object CaptureSession {
             lastOutput = null
             recoverable = null
             Log.i(TAG, "start requested (microphone=$wantsMicrophone)")
+            noteDiag("start requested microphone=$wantsMicrophone")
 
             val app = context.applicationContext
             val wanted = mutableListOf<String>()
@@ -314,6 +414,7 @@ object CaptureSession {
                 // shows the audio state itself, and a denied mic must not block
                 // a screen recording the user asked for.
                 Log.i(TAG, "microphone denied; recording video only")
+                noteDiag("microphone permission denied; video only")
                 notifyUser("Microphone permission was denied. Recording the screen without audio.")
             }
             onDone()
@@ -344,9 +445,11 @@ object CaptureSession {
         if (resultCode != Activity.RESULT_OK || data == null) {
             // `canceled` distinguishes a dismissed dialog from a real failure:
             // the renderer stops cleanly for the former and surfaces the latter.
+            noteDiag("consent denied or canceled")
             finishStart(failure("Screen capture permission was denied").put("canceled", true))
             return
         }
+        noteDiag("consent granted microphone=$wantsMicrophone")
         val context = AppHost.applicationContext()
         if (context == null) {
             finishStart(failure("The app is not running"))
@@ -361,6 +464,7 @@ object CaptureSession {
             )
         } catch (error: Throwable) {
             Log.e(TAG, "cannot start the capture service", error)
+            noteDiag("capture service start failed: ${error.message}")
             finishStart(failure(error.message ?: "Could not start screen capture"))
         }
     }
@@ -380,6 +484,8 @@ object CaptureSession {
             Log.w(TAG, "duplicate capture-started callback ignored")
             return
         }
+        lastTakeMicrophone = microphoneActive
+        noteDiag("recording started microphone=$microphoneActive")
         finishStart(JSONObject().apply {
             put("success", true)
             put("microphoneActive", microphoneActive)
@@ -402,8 +508,11 @@ object CaptureSession {
             // A late start failure must not clobber the pending stop of a
             // take that is already finalizing successfully.
             Log.w(TAG, "capture failure ignored during finalization: $message")
+            noteDiag("late capture failure ignored during finalizing: $message")
             return
         }
+        lastError = message
+        noteDiag("capture failed: $message")
         finishStart(failure(message))
         finishStop(failure(message))
         emit(EVENT_RECORDING_STATE, JSONObject().put("recording", false))
@@ -415,6 +524,8 @@ object CaptureSession {
             pendingStart.also { pendingStart = null }
         } ?: return
         if (!result.optBoolean("success", false) && !result.optBoolean("canceled", false)) {
+            lastError = result.optString("error", "Could not start the recording")
+            persistDiag()
             notifyUser(result.optString("error", "Could not start the recording"))
         }
         future.complete(result)
@@ -432,12 +543,14 @@ object CaptureSession {
         val started = ScreenCaptureService.pauseCapture()
         if (!started) {
             Log.w(TAG, "pause was refused by the capture service (phase=$phase)")
+            noteDiag("pause refused phase=$phase")
             return failure("Could not pause the screen recording")
         }
         synchronized(lock) {
             if (phase == Phase.RECORDING) phase = Phase.PAUSED
         }
         Log.i(TAG, "paused")
+        noteDiag("paused")
         return JSONObject().put("success", true)
     }
 
@@ -449,12 +562,14 @@ object CaptureSession {
         val error = ScreenCaptureService.resumeCapture()
         if (error != null) {
             Log.w(TAG, "resume failed: $error (phase=$phase)")
+            noteDiag("resume failed: $error")
             return failure(error)
         }
         synchronized(lock) {
             if (phase == Phase.PAUSED) phase = Phase.RECORDING
         }
         Log.i(TAG, "resumed")
+        noteDiag("resumed")
         return JSONObject().put("success", true)
     }
 
@@ -462,9 +577,9 @@ object CaptureSession {
      * The renderer's pause/resume boundary in wall-clock milliseconds. Converted
      * here because the telemetry clock is session-relative uptime.
      */
-    fun markCursorPaused() = TouchTelemetry.pauseClock()
+    fun markCursorPaused() = AppHost.applicationContext()?.let { TelemetryClient.pauseClock(context = it) }
 
-    fun markCursorResumed() = TouchTelemetry.resumeClock()
+    fun markCursorResumed() = AppHost.applicationContext()?.let { TelemetryClient.resumeClock(it) }
 
     // ------------------------------------------------------------------ //
     // Stop
@@ -479,6 +594,7 @@ object CaptureSession {
         stopAsync().get(STOP_TIMEOUT_S, TimeUnit.SECONDS)
     } catch (error: Exception) {
         Log.e(TAG, "finalize timed out", error)
+        noteDiag("finalize timed out")
         failure("Timed out while finishing the recording")
     }
 
@@ -506,7 +622,18 @@ object CaptureSession {
     /** Called by the service once the file is on disk. */
     fun onCaptureStopped(file: File?) {
         phase = Phase.IDLE
-        if (file != null) lastOutput = file
+        if (file != null) {
+            lastOutput = file
+            lastTakeSizeBytes = file.length()
+            lastTakeDurationMs = CaptureMath.durationMs(file)
+            lastTakeEndedAtMs = System.currentTimeMillis()
+            noteDiag(
+                "recording stopped sizeBytes=$lastTakeSizeBytes durationMs=$lastTakeDurationMs",
+            )
+        } else {
+            lastError = "The recording produced no video"
+            noteDiag("recording stopped with no video")
+        }
         val result = if (file != null) ok(file) else failure("The recording produced no video")
         // A take nobody was waiting for — or an overlay take whose activity
         // detached before it could open the editor — stays offerable on launch.
@@ -602,6 +729,8 @@ object CaptureSession {
      * because the take has already ended and its latency budget is gone.
      */
     fun onCaptureInterrupted(message: String) {
+        lastError = message
+        noteDiag("interrupted: $message")
         if (!isRecording()) return
         if (openEditorOnStop) {
             notifyUser(message)
@@ -770,7 +899,8 @@ object CaptureSession {
     }
 
     /** True when the accessibility service that feeds taps is enabled. */
-    fun isTapServiceEnabled(): Boolean = TelemetryAccessibilityService.isEnabled()
+    fun isTapServiceEnabled(): Boolean =
+        AppHost.applicationContext()?.let { TelemetryClient.isActive(it) } ?: false
 
     /** Used by the bridge to report the projection state honestly. */
     fun mediaProjectionManager(): MediaProjectionManager? =

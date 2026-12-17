@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Example layout for HalogenTimerView. Inflated by HalogenTimerExampleActivity,
+  which is the fastest way to see the component; copy the structure into your
+  own screens. The first pill is declared entirely in XML and then driven
+  from Kotlin (start/pause/reset buttons below it).
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#CCC3F2"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="48dp"
+        android:text="Self-running (start / pause / reset)"
+        android:textColor="#19171F"
+        android:textSize="14sp" />
+
+    <!-- XML-declared pill. Width wraps the text; height drives every other
+         measurement in the component. -->
+    <app.recordly.android.HalogenTimerView
+        android:id="@+id/halogen_self_running"
+        android:layout_width="wrap_content"
+        android:layout_height="56dp"
+        android:layout_marginTop="12dp"
+        app:halogenElapsedMs="0"
+        app:halogenRunning="false" />
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/halogen_start"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Start" />
+
+        <Button
+            android:id="@+id/halogen_pause"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="Pause" />
+
+        <Button
+            android:id="@+id/halogen_reset"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="Reset" />
+    </LinearLayout>
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="48dp"
+        android:text="Driven by a recording clock (elapsedMs set externally)"
+        android:textColor="#19171F"
+        android:textSize="14sp" />
+
+    <!-- No id needed in real code for this one: the activity creates it
+         programmatically to e.g. reuse one timer across several surfaces. -->
+    <FrameLayout
+        android:id="@+id/halogen_recording_host"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp" />
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/recording_toggle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Start recording" />
+
+        <Button
+            android:id="@+id/recording_pause"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:enabled="false"
+            android:text="Pause" />
+    </LinearLayout>
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="48dp"
+        android:text="Other sizes (44dp / 72dp, preset times)"
+        android:textColor="#19171F"
+        android:textSize="14sp" />
+
+    <FrameLayout
+        android:id="@+id/halogen_sizes_host"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp" />
+
+</LinearLayout>

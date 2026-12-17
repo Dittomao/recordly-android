@@ -270,6 +270,15 @@
 			return { success: true, files: [] };
 		},
 		openExternalUrl: ok,
+		/* Android-only: hands feedback to the user's mail app; there is no
+		 * account service to reach from a browser/dev renderer. */
+		sendFeedbackEmail: function () {
+			return { success: false, error: "unavailable" };
+		},
+		/* Android-only native section for feedback bug reports. */
+		getBugReportNativeSection: function () {
+			return { success: false };
+		},
 
 		/* window chrome — none on Android */
 		getWindowChrome: function () {
@@ -389,7 +398,8 @@
 			return { success: true, projects: [], entries: [] };
 		},
 		listRecordings: function () {
-			return { success: true, recordings: [] };
+			// Renderer reads `value` (the listRecordings result shape).
+			return { success: true, value: [] };
 		},
 		loadProjectFile: function () {
 			return { success: false, error: "No project" };
@@ -560,7 +570,8 @@
 	"getCapturePickerContext", "getCountdownDelay", "getCurrentRecordingSession",
 	"getCurrentUpdateToastPayload", "getCurrentVideoPath", "getCursorTelemetry",
 	"getDesktopWallpaper", "getEditorMode", "getEditorStartupView",
-	"getExperimentalUpdatesEnabled", "getExportDiagnostics", "getExportHardwareInfo",
+	"getBugReportNativeSection", "getExperimentalUpdatesEnabled", "getExportDiagnostics",
+	"getExportHardwareInfo",
 	"getExportRuntimeInfo", "getHudOverlayCaptureProtection",
 	"getHudOverlayMousePassthroughSupported", "getLastNativeCaptureDiagnostics",
 	"getLinuxWindowSystem", "getLocalMediaUrl", "getMediaPermissionStatus",
@@ -598,7 +609,8 @@
 	"requestMediaPermission", "reserveRecordingSession", "resizeCaptureWindow",
 	"resumeCursorCapture", "resumeNativeScreenRecording", "revealInFolder",
 	"reviewProjectDeletion", "saveExportedVideo", "saveProjectFile",
-	"saveProjectFileNamed", "saveShortcuts", "selectSource", "setAppLocale",
+	"saveProjectFileNamed", "saveShortcuts", "selectSource", "sendFeedbackEmail",
+	"setAppLocale",
 	"setAppSetting", "setApplicationPreferences",
 	"setAutomaticUpdateDownloadsEnabled", "setCountdownDelay",
 	"setCurrentRecordingSession", "setCurrentVideoPath", "setCursorScale",
