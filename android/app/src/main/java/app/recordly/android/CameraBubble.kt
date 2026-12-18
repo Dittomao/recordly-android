@@ -34,6 +34,7 @@ import android.widget.FrameLayout
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -55,8 +56,8 @@ object CameraOrientation {
 
     /**
      * Clockwise display turn for the recorder's orientation hint:
-     * front `(sensor + display + 180) % 360`, back `(sensor - display) % 360`.
-     * A 270° front sensor on a portrait display (0°) therefore writes 90.
+     * front adds the display turn, back subtracts it. The sensor already
+     * supplies the orientation of the unmirrored recorder frames.
      */
     fun uprightRotationDegrees(
         sensorOrientation: Int,
@@ -65,7 +66,7 @@ object CameraOrientation {
     ): Int {
         val sensor = normalizeDegrees(sensorOrientation)
         val display = normalizeDegrees(displayRotationDegrees)
-        return normalizeDegrees(if (isFrontCamera) sensor + display + 180 else sensor - display)
+        return normalizeDegrees(if (isFrontCamera) sensor + display else sensor - display)
     }
 
     /**
@@ -84,6 +85,85 @@ object CameraOrientation {
         normalizeDegrees(referenceHint) == normalizeDegrees(otherHint) &&
             (referenceWidth <= 0 || otherWidth <= 0 || referenceWidth == otherWidth) &&
             (referenceHeight <= 0 || otherHeight <= 0 || referenceHeight == otherHeight)
+}
+
+/**
+ * Mode B ("keep the front-camera preview visible while recording") policy.
+ *
+ * Two mutually exclusive camera behaviours share the one camera device:
+ * - default (`showCameraPreviewWhileRecording == false`): the preview window
+ *   is hidden before the first frame and a separate `<take>-webcam.mp4`
+ *   track is recorded (the editor composites it);
+ * - Mode B (`true`): the shaped preview window stays alive in preview-only
+ *   mode and is burned into the screen capture by MediaProjection, and no
+ *   separate track exists. Keeping the preview surface in the session (and
+ *   never starting a recorder) is what avoids both a double bubble in the
+ *   editor and the Camera2 surface-teardown hazard of the track path.
+ *
+ * Pure so the capture service, the overlay and JVM tests share one reading
+ * of the preference. Free of Android types.
+ */
+object CameraPreviewWhileRecordingPolicy {
+
+    /** The preview stays on screen during the take: opted in *and* camera wanted. */
+    fun effectiveShowPreviewWhileRecording(
+        showCameraPreviewWhileRecording: Boolean,
+        cameraEnabled: Boolean,
+    ): Boolean = showCameraPreviewWhileRecording && cameraEnabled
+
+    /**
+     * Mode B additionally needs to *draw* the preview window for the whole
+     * take, which is an overlay window: without `Settings.canDrawOverlays`
+     * there is no bubble to burn in, and silently running Mode B would
+     * produce a take with no camera content at all. The capture service
+     * only enters Mode B when the overlay permission is present and falls
+     * back cleanly to the separate-track mode otherwise (the track needs
+     * no window).
+     */
+    fun effectiveShowPreviewWhileRecording(
+        showCameraPreviewWhileRecording: Boolean,
+        cameraEnabled: Boolean,
+        canDrawOverlays: Boolean,
+    ): Boolean = showCameraPreviewWhileRecording && cameraEnabled && canDrawOverlays
+
+    /** Hide the preview before capture (only the separate-track mode does). */
+    fun shouldHidePreviewForRecording(
+        showCameraPreviewWhileRecording: Boolean,
+        cameraEnabled: Boolean,
+    ): Boolean = cameraEnabled && !showCameraPreviewWhileRecording
+
+    /** Record the separate `-webcam.mp4` track (never in effective Mode B). */
+    fun shouldRecordSeparateTrack(
+        showCameraPreviewWhileRecording: Boolean,
+        cameraEnabled: Boolean,
+    ): Boolean = shouldRecordSeparateTrack(
+        showCameraPreviewWhileRecording = showCameraPreviewWhileRecording,
+        cameraEnabled = cameraEnabled,
+        canDrawOverlays = true,
+    )
+
+    fun shouldRecordSeparateTrack(
+        showCameraPreviewWhileRecording: Boolean,
+        cameraEnabled: Boolean,
+        canDrawOverlays: Boolean,
+    ): Boolean = cameraEnabled && !effectiveShowPreviewWhileRecording(
+        showCameraPreviewWhileRecording = showCameraPreviewWhileRecording,
+        cameraEnabled = cameraEnabled,
+        canDrawOverlays = canDrawOverlays,
+    )
+
+    /**
+     * Whether an overlay hide (the Sileo setup going away at capture start,
+     * detach, dismissal) may stop the bubble. Mid-take it never may: in
+     * Mode B the bubble *is* take content, and in track mode the capture
+     * service owns the device until finalize. Idle (not recording) it
+     * always may — including when a stale Mode B flag survived a take —
+     * so dismissing the setup between takes can never leak a live camera.
+     */
+    fun shouldStopBubbleOnOverlayHide(
+        isRecording: Boolean,
+        previewWhileRecording: Boolean,
+    ): Boolean = !isRecording
 }
 
 /** Safe-area insets (px) an overlay window must stay inside. */
@@ -394,6 +474,12 @@ internal fun unregisterOverlayDisplayCallbacks(
  * before the first frame so the preview cannot burn into the screen track,
  * while the same camera device keeps feeding the segment recorder.
  *
+ * Mode B (`showCameraPreviewWhileRecording`) keeps this preview window on
+ * screen during the take in preview-only mode: [previewWhileRecording]
+ * blocks [hideForRecording] and [beginTrackSegment], so there is no separate
+ * track, no editor bubble over the burned-in one, and no preview-surface
+ * teardown under a fresh recorder session.
+ *
  * This object is the single owner of the front camera device. Preview
  * ([start]) and track segments ([beginTrackSegment]) share one device and
  * one repeating session whose targets are rebuilt whenever the surface set
@@ -421,6 +507,15 @@ object CameraBubble {
     private val lock = Any()
     private var thread: HandlerThread? = null
     private var cameraHandler: Handler? = null
+
+    /**
+     * Set when [stopInternal] has handed the camera thread its teardown:
+     * the posted `closeCamera()` + `quitSafely()` must not run against a
+     * thread a later start has already revived. [ensureCameraThread]
+     * clears it when it creates a fresh thread.
+     */
+    @Volatile
+    private var cameraShutdown = false
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var windowManager: WindowManager? = null
@@ -509,6 +604,25 @@ object CameraBubble {
     var shape: Shape = Shape.CIRCLE
         private set
 
+    /**
+     * Mode B for the current take: the preview window stays alive and
+     * preview-only during capture (burned into the screen track), so no
+     * separate MediaRecorder segment may start. Set by the capture service
+     * at take start/resume from the take's preference snapshot; cleared by
+     * [stop]. While set, [hideForRecording] and [beginTrackSegment] are
+     * no-ops/failures rather than teardown — the live bubble must never be
+     * closed or glitched mid-take by overlay start/stop plumbing.
+     */
+    @Volatile
+    var previewWhileRecording: Boolean = false
+        private set
+
+    fun setPreviewWhileRecordingMode(enabled: Boolean) {
+        previewWhileRecording = enabled
+    }
+
+    fun isPreviewWhileRecording(): Boolean = previewWhileRecording
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun start(context: Context) {
@@ -531,6 +645,16 @@ object CameraBubble {
     fun beginTrackSegment(context: Context, file: File): TrackHandle {
         val handle = TrackHandle(file)
         val app = context.applicationContext
+        if (previewWhileRecording) {
+            // Mode B: the live preview is burned into the screen track.
+            // Starting a recorder here would put a second bubble (the
+            // editor's) over the burned-in one and reintroduce the preview
+            // surface teardown this mode exists to avoid.
+            handle.failed = true
+            handle.failureReason = "Camera preview is kept visible while recording"
+            handle.stopped.countDown()
+            return handle
+        }
         if (ContextCompat.checkSelfPermission(app, android.Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -616,6 +740,7 @@ object CameraBubble {
     }
 
     private fun hideForRecordingInternal() {
+        if (previewWhileRecording) return
         synchronized(lock) {
             if (!attached) return
             attached = false
@@ -636,10 +761,11 @@ object CameraBubble {
 
     private fun ensureCameraThread(app: Context) {
         synchronized(lock) {
-            if (thread != null) return
+            if (thread != null && !cameraShutdown) return
             val created = HandlerThread("recordly-camera-bubble").apply { start() }
             thread = created
             cameraHandler = Handler(created.looper)
+            cameraShutdown = false
             appContext = app
             shape = Shape.fromName(SettingsStore(app).preferredCameraShape())
         }
@@ -830,6 +956,15 @@ object CameraBubble {
         }
         appliedTexture = null
         applyPreviewTransform()
+        // A quarter-turn also swaps which stream size presents upright
+        // (choosePreviewSizeForShape keys off the display rotation), so the
+        // old buffer dimensions would leave the Mode B preview — burned
+        // straight into the take — stretched or side-turned. Recompute the
+        // preview stream on the camera thread (it reconfigures the
+        // session) whenever the display actually changed size.
+        if (bounds.width != oldWidth || bounds.height != oldHeight) {
+            cameraHandler?.post { resizePreviewStream(app) }
+        }
     }
 
     private fun registerBubbleDisplayCallbacks(app: Context) {
@@ -868,30 +1003,68 @@ object CameraBubble {
             widthPx, heightPx, bubbleMarginPx,
         )
 
+    /**
+     * Tears the bubble down with thread affinity: this runs on the main
+     * thread (posted by [stop]) and owns the window/views, while the
+     * Camera2 device, session and recorder are owned by the camera
+     * thread — `closeCamera()` + `looper.quitSafely()` are posted there,
+     * guarded by [cameraShutdown] so a stale teardown cannot close a
+     * camera a restart has already reopened.
+     */
     private fun stopInternal() {
+        previewWhileRecording = false
         unregisterBubbleDisplayCallbacks()
+        val handler: Handler?
+        val cameraThread: HandlerThread?
         synchronized(lock) {
             if (!attached && device == null && thread == null && !trackActive) return
             attached = false
+            cameraShutdown = true
+            handler = cameraHandler
+            cameraThread = thread
+            cameraHandler = null
+            thread = null
         }
-        closeCamera()
-        trackHandle?.stopped?.countDown()
+        // Views live on the main thread: remove the window here.
         val host = container
         val wm = windowManager
         if (host != null && wm != null) {
             runCatching { wm.removeView(host) }
         }
-        thread?.quitSafely()
         synchronized(lock) {
             container = null
             textureView = null
             layoutParams = null
             windowManager = null
             appContext = null
-            cameraHandler = null
-            thread = null
         }
         appliedTexture = null
+        // Camera resources live on the camera thread: close them there.
+        // Awaited (bounded) because start/stop are both main-thread posts:
+        // without the latch a restart could reopen the camera between this
+        // teardown and the camera thread running it, and the stale
+        // closeCamera would then shut the new session. The shutdown flag
+        // is the belt to the latch's braces if the wait ever times out.
+        if (handler != null && cameraThread != null) {
+            val cameraClosed = CountDownLatch(1)
+            handler.post {
+                try {
+                    if (cameraShutdown) {
+                        closeCamera()
+                    }
+                } finally {
+                    cameraThread.quitSafely()
+                    cameraClosed.countDown()
+                }
+            }
+            if (!cameraClosed.await(3L, TimeUnit.SECONDS)) {
+                Log.w(TAG, "camera thread did not finish teardown in time")
+            }
+        } else {
+            // No camera thread was ever started (nothing to close on it);
+            // a device without a thread cannot exist, so this is inert.
+            cameraThread?.quitSafely()
+        }
     }
 
     private fun installDrag(app: Context, host: FrameLayout) {
@@ -1043,9 +1216,9 @@ object CameraBubble {
      *
      * The recorded track receives raw landscape frames with no display
      * transform, unlike the preview SurfaceTexture:
-     * - front: (SENSOR_ORIENTATION + display + 180) % 360;
+     * - front: (SENSOR_ORIENTATION + display) % 360;
      * - back:  (SENSOR_ORIENTATION - display + 360) % 360.
-     * A 270-degree front sensor on a portrait display (0) therefore writes 90.
+     * A 270-degree front sensor on a portrait display (0) therefore writes 270.
      */
     private fun uprightRotationDegrees(app: Context?): Int =
         uprightRotationDegrees(displayRotationDegrees(app))
@@ -1053,7 +1226,6 @@ object CameraBubble {
     private fun uprightRotationDegrees(displayRotation: Int): Int {
         val sensorOrientation =
             characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-        // 270 + 0 + 180 = 90 for the Nord 5's front camera in portrait.
         return CameraOrientation.uprightRotationDegrees(
             sensorOrientation,
             displayRotation,
@@ -1301,10 +1473,22 @@ object CameraBubble {
         session = null
         if (targets.isEmpty()) return
         try {
+            val recordingTrack = recorderSurface != null
             val requestBuilder = dev.createCaptureRequest(
-                CameraDevice.TEMPLATE_PREVIEW,
+                if (recordingTrack) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW,
             ).apply {
                 targets.forEach { addTarget(it) }
+                if (recordingTrack && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // The MP4 hint handles the sensor turn. Keep the recorder's
+                    // buffer in sensor coordinates even if the HAL offers auto
+                    // rotate-and-crop for the portrait activity.
+                    val modes = characteristics?.get(
+                        CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES,
+                    )
+                    if (modes?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE) == true) {
+                        set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+                    }
+                }
                 val afModes = characteristics?.get(
                     CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
                 )
@@ -1361,10 +1545,8 @@ object CameraBubble {
             // on the handle so a pause/resume join can rewrite it.
             val orientation = uprightRotationDegrees(app)
             handle.orientationHint = orientation
-            // Raw sensor-landscape size plus the hint above fully describe
-            // this segment. If the device rotated across a pause/resume the
-            // next segment's hint differs, and the service join drops it
-            // rather than muxing it under this segment's hint (sideways).
+            // The join uses the encoded size and hint to align this segment
+            // with the other camera segments across display changes.
             handle.videoWidth = size.width
             handle.videoHeight = size.height
             val created: MediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

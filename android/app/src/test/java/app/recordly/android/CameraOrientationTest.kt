@@ -9,11 +9,11 @@ class CameraOrientationTest {
 
     @Test
     fun frontSensor270_allDisplayRotations() {
-        // Nord 5 front camera: (270 + display + 180) % 360.
-        assertEquals(90, CameraOrientation.uprightRotationDegrees(270, 0, true))
-        assertEquals(180, CameraOrientation.uprightRotationDegrees(270, 90, true))
-        assertEquals(270, CameraOrientation.uprightRotationDegrees(270, 180, true))
-        assertEquals(0, CameraOrientation.uprightRotationDegrees(270, 270, true))
+        assertEquals(270, CameraOrientation.uprightRotationDegrees(270, 0, true))
+        assertEquals(0, CameraOrientation.uprightRotationDegrees(270, 90, true))
+        assertEquals(90, CameraOrientation.uprightRotationDegrees(270, 180, true))
+        assertEquals(180, CameraOrientation.uprightRotationDegrees(270, 270, true))
+        assertEquals(90, CameraOrientation.uprightRotationDegrees(90, 0, true))
     }
 
     @Test

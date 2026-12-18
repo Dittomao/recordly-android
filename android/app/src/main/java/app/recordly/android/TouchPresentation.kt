@@ -70,10 +70,19 @@ object TouchPresentation {
     private const val MOTION_PREFS_FLAG = "_androidTouchMotionV1"
 
     /**
-     * Coerces an `editor` object (a project's `editor` node or a preferences
-     * blob). Unknown keys are untouched so upstream fields round-trip.
+     * Android touch policy for an `editor` object (a project's `editor` node
+     * or a preferences blob): cursor sprite off, classic touch framing, the
+     * shared-spring motion values, and the blue echo pulse. Unknown keys are
+     * untouched so upstream fields round-trip.
+     *
+     * This deliberately does NOT touch export settings: a `.recordly`
+     * document is the user's (or a desktop-authored project's) record, and
+     * rewriting its `exportQuality`/frame rate/encoding mode on every
+     * load/save silently destroyed choices made elsewhere. Export defaults
+     * live in [applyPreferencesDefaultsToEditor], which only the editor-
+     * preferences path applies.
      */
-    fun applyToEditor(editor: JSONObject, legacyMotion: Boolean = false) {
+    fun applyTouchPolicyToEditor(editor: JSONObject, legacyMotion: Boolean = false) {
         editor.put("showCursor", false)
         editor.put("loopCursor", false)
         editor.put("connectZooms", true)
@@ -93,16 +102,6 @@ object TouchPresentation {
             if (!blur.isFinite() || (legacyMotion && blur == 0.0)) TOUCH_ZOOM_BLUR else blur,
         )
         editor.put("cursorMotionBlur", 0.0)
-
-        // Match Recordly's own high-quality export path: FHD is the 1080p-class
-        // preset for the project aspect, quality bitrate (0.3 bits/pixel/frame),
-        // 60 fps. This is the same recipe as the Windows reference export.
-        // The emulator's WebCodecs encoder only supports 720p-class H.264, so it
-        // defaults to HD (576x1280 portrait) instead of failing at FHD.
-        editor.put("advancedExportSettings", true)
-        editor.put("exportQuality", if (isEmulator()) "hd" else "medium")
-        editor.put("exportEncodingMode", "quality")
-        editor.put("mp4FrameRate", 60)
         editor.put("cursorClickEffect", TOUCH_EFFECT)
         editor.put("cursorClickEffectColor", TOUCH_COLOR)
         editor.put("cursorClickEffectScale", 1.2)
@@ -118,10 +117,69 @@ object TouchPresentation {
         editor.put("cursorIdleHide", idleHide)
     }
 
-    /** Normalises a `.recordly` document in place; a document without `editor` is a no-op. */
-    fun applyToProject(document: JSONObject, legacyMotion: Boolean = false) {
-        document.optJSONObject("editor")?.let { applyToEditor(it, legacyMotion) }
+    /**
+     * Export-setting defaults for the editor *preferences* blob only (never
+     * a project document; see [applyTouchPolicyToEditor]). A fresh install
+     * starts at the matched high-quality recipe — FHD (the 1080p-class
+     * preset for the project aspect) with quality bitrate at 60 fps on a
+     * real phone, HD on the emulator whose WebCodecs encoder only supports
+     * 720p-class H.264 (576x1280 portrait) instead of failing at FHD.
+     * Stored values are validated, not forced: an explicit choice (e.g.
+     * 720p `hd`, 30 fps, Balanced encoding — or even `medium` on an
+     * emulator) survives untouched, and only a blank/missing/unknown value
+     * falls back to the platform default. If an explicit `medium` cannot
+     * encode on this device, the renderer's own runtime `mp4Support` probe
+     * clamps it at export time; the stored preference is not rewritten.
+     */
+    fun applyPreferencesDefaultsToEditor(editor: JSONObject) {
+        editor.put("advancedExportSettings", true)
+        editor.put(
+            "exportQuality",
+            validatedExportQuality(editor.optString("exportQuality", ""), isEmulator()),
+        )
+        editor.put(
+            "exportEncodingMode",
+            validatedExportEncodingMode(editor.optString("exportEncodingMode", "")),
+        )
+        editor.put("mp4FrameRate", validatedMp4FrameRate(editor.opt("mp4FrameRate")))
     }
+
+    /**
+     * Normalises a `.recordly` document in place; a document without `editor` is a no-op.
+     * Touch policy only — project export settings are preserved exactly as
+     * authored (see [applyTouchPolicyToEditor]).
+     */
+    fun applyToProject(document: JSONObject, legacyMotion: Boolean = false) {
+        document.optJSONObject("editor")?.let { applyTouchPolicyToEditor(it, legacyMotion) }
+    }
+
+    /**
+     * The stored export quality when it is a value the renderer offers
+     * (`hd` = 720p-class, `medium` = FHD-class). An explicit valid choice is
+     * always preserved — including `medium` on an emulator, where the
+     * renderer's runtime encoder probe (not this stored preference) is
+     * responsible for clamping what cannot encode. Only a blank, missing or
+     * unknown value falls back to the platform default for this device
+     * (`hd` on an emulator, `medium` on a phone). Pure for JVM tests.
+     */
+    fun validatedExportQuality(raw: String?, emulator: Boolean): String {
+        val preserved = raw?.trim()?.lowercase()?.takeIf { it == "hd" || it == "medium" }
+        return preserved ?: if (emulator) "hd" else "medium"
+    }
+
+    /** Stored MP4 frame rate when offered by the renderer, else the 60 fps default. Pure for JVM tests. */
+    fun validatedMp4FrameRate(raw: Any?): Int {
+        val parsed = when (raw) {
+            is Number -> raw.toDouble().takeIf { it.isFinite() }?.let { kotlin.math.round(it).toInt() }
+            is String -> raw.trim().toIntOrNull() ?: raw.trim().toDoubleOrNull()?.let { kotlin.math.round(it).toInt() }
+            else -> null
+        }
+        return if (parsed == 24 || parsed == 30 || parsed == 60) parsed!! else 60
+    }
+
+    /** Stored export encoding mode when offered by the renderer, else Balanced's sibling default `quality`. Pure for JVM tests. */
+    fun validatedExportEncodingMode(raw: String?): String =
+        raw?.trim()?.lowercase()?.takeIf { it == "fast" || it == "balanced" || it == "quality" } ?: "quality"
 
     /**
      * The AOSP emulator's software H.264 encoder advertises only 720p-class
@@ -129,10 +187,10 @@ object TouchPresentation {
      * FHD default is kept there.
      */
     private fun isEmulator(): Boolean {
-        val fingerprint = Build.FINGERPRINT.lowercase()
-        val model = Build.MODEL.lowercase()
-        val hardware = Build.HARDWARE.lowercase()
-        val product = Build.PRODUCT.lowercase()
+        val fingerprint = (Build.FINGERPRINT ?: "").lowercase()
+        val model = (Build.MODEL ?: "").lowercase()
+        val hardware = (Build.HARDWARE ?: "").lowercase()
+        val product = (Build.PRODUCT ?: "").lowercase()
         return fingerprint.startsWith("generic") ||
             fingerprint.contains("emulator") ||
             model.contains("sdk_gphone") ||
@@ -175,7 +233,8 @@ object TouchPresentation {
      */
     fun coerceSetting(key: String, value: Any?, loading: Boolean = false): Any? {
         if (!isEditorPreferencesKey(key) || value !is JSONObject) return value
-        applyToEditor(value, legacyMotion = loading && !value.optBoolean(MOTION_PREFS_FLAG))
+        applyTouchPolicyToEditor(value, legacyMotion = loading && !value.optBoolean(MOTION_PREFS_FLAG))
+        applyPreferencesDefaultsToEditor(value)
         // Renderer preference snapshots only write known keys; keep the
         // migration marker here rather than making it part of their contract.
         value.put(MOTION_PREFS_FLAG, true)
@@ -188,7 +247,13 @@ object TouchPresentation {
      * the renderer's desktop defaults.
      */
     fun seed(): JSONObject = JSONObject().also {
-        applyToEditor(it)
+        applyTouchPolicyToEditor(it)
+        applyPreferencesDefaultsToEditor(it)
         applyLook(it)
+        // Stamp the motion-migration marker up front so the seeded blob is
+        // indistinguishable from one [coerceSetting] has already migrated:
+        // the legacy blur upgrade must not fire again on a fresh install's
+        // second load.
+        it.put(MOTION_PREFS_FLAG, true)
     }
 }

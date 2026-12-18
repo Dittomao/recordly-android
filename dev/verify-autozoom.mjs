@@ -226,6 +226,23 @@ try {
 		.flatMap((context) => context.pages())
 		.find((candidate) => candidate.url().includes("recorder.html"));
 	let usedSileo = Boolean(recorderPage);
+	if (usedSileo) {
+		// A recorder left over from launch is already counting down its 10 s
+		// compact auto-dismiss and can vanish mid-setup; reopen it fresh via
+		// showRecordingHud below instead of racing the countdown.
+		const ready = await recorderPage
+			.waitForFunction(
+				() => document.querySelector(".recorder-stage")?.getAttribute("data-phase") === "setup",
+				null,
+				{ timeout: 5_000 },
+			)
+			.then(() => true)
+			.catch(() => false);
+		if (!ready) {
+			recorderPage = null;
+			usedSileo = false;
+		}
+	}
 	if (!usedSileo && !page.url().includes("windowType=hud-overlay")) {
 		for (let attempt = 0; attempt < 3 && !usedSileo && !page.url().includes("windowType=hud-overlay"); attempt++) {
 			await page
@@ -251,8 +268,30 @@ try {
 	}
 	await shell(["logcat", "-c"]);
 	if (usedSileo) {
-		await recorderPage.waitForFunction(() => document.querySelector(".recorder-stage")?.getAttribute("data-phase") === "setup");
-		await recorderPage.locator("[data-sileo-header]").click({ timeout: 20_000 });
+		await recorderPage.waitForFunction(
+			() => document.querySelector(".recorder-stage")?.getAttribute("data-phase") === "setup",
+			null,
+			{ timeout: 20_000 },
+		);
+		// Expand through the page's own event (the native pill tap dispatches
+		// it): a locator click waits for the pill to hold still, which on a
+		// cold WebView outlasts the 10 s compact auto-dismiss and the
+		// recorder page closes mid-click. Expanding resets the idle timer.
+		await recorderPage.evaluate(() => window.dispatchEvent(new Event("tapswoop-recorder-open")));
+		const expanded = await recorderPage
+			.waitForFunction(
+				() =>
+					document.querySelector("[data-sileo-toast]")?.getAttribute("data-expanded") === "true" &&
+					document.querySelector("[data-sileo-header-stack]")?.getAttribute("aria-expanded") === "true" &&
+					document.querySelector("[data-sileo-content]")?.getAttribute("data-visible") === "true",
+				null,
+				{ timeout: 8_000 },
+			)
+			.then(() => true)
+			.catch(() => false);
+		if (!expanded) {
+			await recorderPage.locator("[data-sileo-header]").click({ timeout: 10_000 });
+		}
 		await delay(400);
 		await recorderPage.getByRole("button", { name: "New recording" }).click({ timeout: 20_000 });
 	} else {

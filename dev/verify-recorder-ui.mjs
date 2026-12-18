@@ -4,7 +4,9 @@
  * The renderer half of the floating setup: the actual Sileo component, the
  * shared Record control, compact arrival, tap-to-expand, the 20 s idle fold,
  * outside-tap fold, Back dismissal, reduced motion and small-phone
- * containment. The Android window (spring entrance, watch-outside-touch,
+ * containment, and the short inset-constrained native WebView sizes
+ * (336x420, 374x280) where the options list scrolls but the actions stay
+ * visible. The Android window (spring entrance, watch-outside-touch,
  * capture handoff) is covered by the emulator check.
  */
 import assert from "node:assert/strict";
@@ -21,12 +23,21 @@ const port = Number(process.env.RECORDER_TEST_PORT || 4489);
 const origin = `http://127.0.0.1:${port}`;
 const server = spawn(process.execPath, ["dev/serve.mjs", "--port", String(port), "--root", "android/app/src/main/assets/renderer"], { cwd: root });
 
+/**
+ * Short sizes below are actual browser viewports, not a simulated native
+ * height: the native WebView is MATCH_PARENT constrained by the 12dp
+ * top/bottom margins, so resizing the page to 336x420 / 374x280 reproduces
+ * the surface the renderer really lays out in.
+ */
 const nativeShim = `
-window.__rec = { resizes: [], start: null, closed: false, ready: false, focusChecks: 0 };
+window.__rec = { resizes: [], start: null, closed: false, ready: false, focusChecks: 0, microphoneEnabled: true, cameraEnabled: false, cameraPreviewEnabled: false, tapFocusStatus: null };
 window.TapswoopRecorder = {
   tapFocusStatus() {
     window.__rec.focusChecks++;
-    return JSON.stringify({ trusted: true, enabled: true, connected: true });
+    return JSON.stringify(window.__rec.tapFocusStatus || { trusted: true, enabled: true, connected: true });
+  },
+  openTapFocusSettings() {
+    window.__rec.tapFocusSettingsOpened = true;
   },
   ready() {
     window.__rec.ready = true;
@@ -40,6 +51,12 @@ window.TapswoopRecorder = {
   close() {
     window.__rec.closed = true;
   },
+  microphone() {
+    return window.__rec.microphoneEnabled !== false;
+  },
+  setMicrophone(enabled) {
+    window.__rec.microphoneEnabled = enabled;
+  },
   camera() {
     return window.__rec.cameraEnabled === true;
   },
@@ -51,6 +68,12 @@ window.TapswoopRecorder = {
   },
   setCameraShape(shape) {
     window.__rec.cameraShape = shape;
+  },
+  showCameraPreviewWhileRecording() {
+    return window.__rec.cameraPreviewEnabled === true;
+  },
+  setShowCameraPreviewWhileRecording(enabled) {
+    window.__rec.cameraPreviewEnabled = enabled;
   },
   hudPause() {
     window.__rec.hud = window.__rec.hud || {};
@@ -122,6 +145,162 @@ async function expand(page) {
 	);
 }
 
+/**
+ * Mirror SileoOverlay.emitRecorderSync: the caller first updates the mock
+ * native readers (microphone()/camera()/showCameraPreviewWhileRecording()
+ * backing stores on window.__rec), then this dispatches the same
+ * tapswoop-recorder-sync CustomEvent the native host sends, with the
+ * effective detail it computes (preview only counts while the camera is
+ * on). The renderer rereads all three getters on sync.
+ */
+async function emitRecorderSync(page) {
+	await page.evaluate(() => {
+		const rec = window.__rec;
+		window.dispatchEvent(new CustomEvent("tapswoop-recorder-sync", {
+			detail: {
+				cameraEnabled: rec.cameraEnabled === true,
+				showCameraPreviewWhileRecording: rec.cameraEnabled === true && rec.cameraPreviewEnabled === true,
+				microphoneEnabled: rec.microphoneEnabled !== false,
+			},
+		}));
+	});
+}
+
+/** Scroll the options list to its bottom; it must actually overflow first. */
+async function scrollRecorderOptionsToBottom(page, tag) {
+	const metrics = await page.locator(".recorder-options").evaluate((node) => {
+		node.scrollTop = node.scrollHeight;
+		return { scrollTop: node.scrollTop, scrollHeight: node.scrollHeight, clientHeight: node.clientHeight };
+	});
+	assert(metrics.scrollHeight > metrics.clientHeight,
+		`${tag}: recorder options do not overflow the short viewport ${JSON.stringify(metrics)}`);
+	await page.waitForFunction(() => {
+		const node = document.querySelector(".recorder-options");
+		return Boolean(node && node.scrollTop > 0);
+	});
+	return metrics;
+}
+
+/** Wait for the Sileo spring and the reported native height to settle. */
+async function waitForRecorderSettled(page, tag) {
+	let previous = null;
+	for (let attempt = 0; attempt < 25; attempt++) {
+		const snapshot = await page.evaluate(() => ({
+			last: window.__rec.resizes.at(-1) ?? null,
+			bodyHeight: document.querySelector("[data-sileo-body]")?.getBoundingClientRect().height ?? 0,
+			visible: document.querySelector("[data-sileo-content]")?.getAttribute("data-visible") ?? null,
+		}));
+		const key = `${snapshot.last?.expanded}:${snapshot.last?.height}:${Math.round(snapshot.bodyHeight)}`;
+		if (snapshot.visible === "true" && snapshot.last?.expanded === true && snapshot.bodyHeight > 120 && key === previous) {
+			return snapshot;
+		}
+		previous = key;
+		await wait(250);
+	}
+	throw new Error(`${tag}: recorder sheet never settled (visible/resize/body height)`);
+}
+
+/**
+ * Strict bottom-button fit for the tallest setup state. A Playwright
+ * bounding box alone cannot prove this: getBoundingClientRect reports the
+ * layout rect even when an overflow-hidden ancestor (Sileo content/body)
+ * or the short native WebView viewport clips it. Require visibility,
+ * hit-testing at the centre and inset corners, containment by every
+ * clipping/marked ancestor, and containment by the actual viewport
+ * (the width/height CSS px passed in: tall phone sizes, or the short
+ * 336x420 / 374x280 WebView sizes).
+ */
+async function assertBottomButtonsFit(page, tag, width, height) {
+	await waitForRecorderSettled(page, tag);
+	const lastResize = await page.evaluate(() => window.__rec.resizes.at(-1) ?? null);
+	const toastBox = await page.locator("[data-sileo-toast]").boundingBox();
+	const details = await page.evaluate(() => {
+		const wanted = ["New recording", "Cancel"];
+		const buttons = [...document.querySelectorAll("button")].filter((button) => {
+			const label = button.getAttribute("aria-label") || (button.textContent || "").trim();
+			return wanted.some((name) => label.includes(name));
+		});
+		const describeRect = (rect) => ({
+			x: rect.x, y: rect.y, width: rect.width, height: rect.height, right: rect.right, bottom: rect.bottom,
+		});
+		return buttons.map((button) => {
+			const label = button.getAttribute("aria-label") || (button.textContent || "").trim();
+			const name = wanted.find((candidate) => label.includes(candidate)) ?? label;
+			const rect = button.getBoundingClientRect();
+			const style = getComputedStyle(button);
+			// The record control is a 50px-radius pill: its bounding-box
+			// corners are outside the painted pill and legitimately miss
+			// hit-testing. Probe 14px inside instead, which is on the pill
+			// (and inside the Cancel button's 12px radius) on every side.
+			const inset = 14;
+			const points = [
+				[rect.left + rect.width / 2, rect.top + rect.height / 2],
+				[rect.left + inset, rect.top + inset],
+				[rect.right - inset, rect.top + inset],
+				[rect.left + inset, rect.bottom - inset],
+				[rect.right - inset, rect.bottom - inset],
+			];
+			const hits = points.map(([x, y]) => {
+				const hit = document.elementFromPoint(x, y);
+				return Boolean(hit && (hit === button || button.contains(hit) || hit.closest?.("button") === button));
+			});
+			const clippingAncestors = [];
+			let ancestor = button.parentElement;
+			while (ancestor) {
+				const ancestorRect = ancestor.getBoundingClientRect();
+				const ancestorStyle = getComputedStyle(ancestor);
+				const clippedOverflow = /hidden|clip|scroll|auto/.test(`${ancestorStyle.overflowX} ${ancestorStyle.overflowY}`);
+				const marked = ancestor.matches(
+					"[data-sileo-content],[data-sileo-description],[data-sileo-body],[data-sileo-toast],[data-sileo-viewport],.recorder-stage,.recorder-controls,.recorder-options,.recorder-actions",
+				);
+				if ((clippedOverflow || marked) && ancestorRect.width > 0 &&
+					(rect.left < ancestorRect.left - 1 || rect.right > ancestorRect.right + 1 ||
+						rect.top < ancestorRect.top - 1 || rect.bottom > ancestorRect.bottom + 1)) {
+					clippingAncestors.push({
+						selector: ancestor.tagName.toLowerCase() +
+							(typeof ancestor.className === "string" && ancestor.className.trim()
+								? `.${ancestor.className.trim().replaceAll(/\s+/g, ".")}`
+								: ""),
+						rect: describeRect(ancestorRect),
+						overflowX: ancestorStyle.overflowX,
+						overflowY: ancestorStyle.overflowY,
+					});
+				}
+				ancestor = ancestor.parentElement;
+			}
+			return {
+				name,
+				rect: describeRect(rect),
+				display: style.display,
+				visibility: style.visibility,
+				opacity: style.opacity,
+				disabled: button.disabled,
+				hits,
+				clippingAncestors,
+			};
+		});
+	});
+	assert.deepEqual(
+		details.map((entry) => entry.name).sort(),
+		["Cancel", "New recording"],
+		`${tag}: expected exactly the New recording and Cancel buttons, got ${JSON.stringify(details.map((e) => e.name))}`,
+	);
+	for (const entry of details) {
+		const { name, rect } = entry;
+		assert.equal(await page.getByRole("button", { name }).isVisible(), true, `${tag}: ${name} is not visible in the tall setup state`);
+		assert.ok(rect.width > 0 && rect.height >= 43.5, `${tag}: ${name} has no usable clickable box ${JSON.stringify(rect)}`);
+		assert.equal(entry.disabled, false, `${tag}: ${name} is disabled`);
+		assert.notEqual(entry.display, "none", `${tag}: ${name} display:none`);
+		assert.notEqual(entry.visibility, "hidden", `${tag}: ${name} visibility:hidden`);
+		assert.ok(rect.x >= 0 && rect.y >= 0 && rect.right <= width + 1 && rect.bottom <= height + 1,
+			`${tag}: ${name} escapes the ${width}x${height} viewport ${JSON.stringify(rect)}`);
+		assert.ok(toastBox && lastResize?.expanded === true && rect.bottom <= toastBox.y + lastResize.height + 1,
+			`${tag}: ${name} bottom ${rect.bottom}px exceeds the reported native window height ${JSON.stringify(lastResize)} from toast y=${toastBox?.y}`);
+		assert.deepEqual(entry.clippingAncestors, [], `${tag}: ${name} is clipped by an ancestor ${JSON.stringify(entry.clippingAncestors)}`);
+		assert.ok(entry.hits.every(Boolean), `${tag}: ${name} is not hit-testable at centre/corners ${JSON.stringify(entry.hits)} rect=${JSON.stringify(rect)}`);
+	}
+}
+
 const readDots = (page) => page.locator(".recording-hud circle").evaluateAll(
 	(nodes) => nodes.map((node) => getComputedStyle(node).opacity),
 );
@@ -135,7 +314,7 @@ try {
 	await mkdir(out, { recursive: true });
 	const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || "chrome" });
 	try {
-		for (const [width, height] of [[360, 720], [390, 790], [430, 850]]) {
+		for (const [width, height] of [[360, 720], [390, 790], [412, 915], [430, 850]]) {
 			const { page, toast, errors } = await open(browser, width, height);
 			const tag = `${width}x${height}`;
 			try {
@@ -202,10 +381,50 @@ try {
 				await page.waitForFunction(() => document.querySelector('[aria-label="Front camera"]')?.getAttribute("aria-checked") === "true");
 				assert.equal(await page.evaluate(() => window.__rec.cameraEnabled), true, `${tag}: setCamera not reported`);
 				assert.equal(await page.locator(".recorder-shapes").count(), 0, `${tag}: setup grew a shape picker`);
-				await cameraToggle.tap();
-				await page.waitForFunction(() => document.querySelector('[aria-label="Front camera"]')?.getAttribute("aria-checked") === "false");
-				assert.equal(await page.evaluate(() => window.__rec.cameraEnabled), false, `${tag}: camera toggle-off not reported`);
+
+				// Tallest setup state, deliberately with Front camera still ON
+				// (toggling it straight back off hid the bottom-button clipping
+				// this guards): enable "Camera visible while recording" so its
+				// extra row/note render, then force a Tap-focus warning so the
+				// late warning row is included in the measured sheet height.
+				const previewToggle = page.getByRole("switch", { name: /Keep camera visible while recording/ });
+				await previewToggle.waitFor();
+				assert.equal(await previewToggle.getAttribute("aria-checked"), "false", `${tag}: camera-visible must default off (Mode A)`);
+				await previewToggle.tap();
+				await page.waitForFunction(
+					() => document.querySelector('[aria-label^="Keep camera visible while recording"]')?.getAttribute("aria-checked") === "true",
+				);
+				assert.equal(await page.evaluate(() => window.__rec.cameraPreviewEnabled), true, `${tag}: setShowCameraPreviewWhileRecording not reported`);
+				assert.equal(await page.evaluate(() => window.TapswoopRecorder.showCameraPreviewWhileRecording()), true, `${tag}: showCameraPreviewWhileRecording mock disagrees`);
+				await page.evaluate(() => {
+					window.__rec.tapFocusStatus = { trusted: false, enabled: false, connected: false };
+				});
+				await page.waitForFunction(
+					() => document.querySelector(".recorder-tap-warning")?.textContent?.includes("Tap focus is off"),
+					null,
+					{ timeout: 8000 },
+				);
+				assert.equal(await cameraToggle.getAttribute("aria-checked"), "true", `${tag}: Front camera must stay on for the tall-state check`);
+				await assertBottomButtonsFit(page, tag, width, height);
+				await page.screenshot({ path: join(out, `recorder-${width}-tall.png`), animations: "disabled" });
 				await page.screenshot({ path: join(out, `recorder-${width}.png`), animations: "disabled" });
+
+				// Same tall state (camera on, live preview on, Tap-focus
+				// warning showing) in the short WebViews the native host
+				// really presents: 336 wide at a 360dp display, up to 374 in
+				// landscape, between the 12dp top/bottom margins. The
+				// options list scrolls; New recording/Cancel stay visible
+				// and hit-testable before and after scrolling it.
+				for (const [shortWidth, shortHeight] of [[336, 420], [374, 280]]) {
+					const shortTag = `${tag} in ${shortWidth}x${shortHeight} viewport`;
+					await page.setViewportSize({ width: shortWidth, height: shortHeight });
+					await assertBottomButtonsFit(page, shortTag, shortWidth, shortHeight);
+					await scrollRecorderOptionsToBottom(page, shortTag);
+					await assertBottomButtonsFit(page, `${shortTag} after scrolling options`, shortWidth, shortHeight);
+				}
+				await page.screenshot({ path: join(out, `recorder-${width}-short.png`), animations: "disabled" });
+				await page.setViewportSize({ width, height });
+				await waitForRecorderSettled(page, tag);
 
 				// The whole visible pill is the fold control, including its
 				// 8px padding; tap its edge rather than the centre.
@@ -239,6 +458,9 @@ try {
 					() => document.querySelector('[aria-label="Microphone"]')?.getAttribute("aria-checked") === "false",
 				);
 				assert.match(await page.locator(".recorder-option").first().innerText(), /Mic\s+off/);
+				// The options appear before the lower action row has finished expanding.
+				// Check its actual touch targets again on this re-open.
+				await assertBottomButtonsFit(page, tag, width, height);
 				const record = page.getByRole("button", { name: "New recording" });
 				await record.tap();
 				await page.waitForFunction(() => window.__rec.start !== null, null, { timeout: 4000 });
@@ -269,6 +491,86 @@ try {
 			} finally {
 				await page.close();
 			}
+		}
+
+		// Native changes while the surface is open arrive as
+		// tapswoop-recorder-sync: update the mock readers, emit the event,
+		// and the toggles must follow without being tapped (microphone
+		// changed in Settings, camera permission granted/denied).
+		const syncSurface = await open(browser, 390, 790);
+		try {
+			const page = syncSurface.page;
+			await arrive(page);
+			await expand(page);
+			await page.waitForFunction(
+				() => document.querySelector("[data-sileo-content]")?.getAttribute("data-visible") === "true",
+			);
+			assert.equal(await page.getByRole("switch", { name: "Microphone" }).getAttribute("aria-checked"), "true");
+			assert.equal(await page.getByRole("switch", { name: "Front camera" }).getAttribute("aria-checked"), "false");
+			assert.equal(await page.getByRole("switch", { name: /Keep camera visible while recording/ }).count(), 0);
+
+			await page.evaluate(() => { window.__rec.microphoneEnabled = false; });
+			await emitRecorderSync(page);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label="Microphone"]')?.getAttribute("aria-checked") === "false",
+			);
+			assert.match(await page.locator(".recorder-option").first().innerText(), /Mic\s+off/);
+			await page.evaluate(() => { window.__rec.microphoneEnabled = true; });
+			await emitRecorderSync(page);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label="Microphone"]')?.getAttribute("aria-checked") === "true",
+			);
+
+			// Camera granted natively (pref + permission): the camera row
+			// and its live-preview row appear, both on.
+			await page.evaluate(() => {
+				window.__rec.cameraEnabled = true;
+				window.__rec.cameraPreviewEnabled = true;
+			});
+			await emitRecorderSync(page);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label="Front camera"]')?.getAttribute("aria-checked") === "true",
+			);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label^="Keep camera visible while recording"]')?.getAttribute("aria-checked") === "true",
+			);
+			assert.deepEqual(
+				await page.evaluate(() => ({
+					microphone: window.TapswoopRecorder.microphone(),
+					camera: window.TapswoopRecorder.camera(),
+					preview: window.TapswoopRecorder.showCameraPreviewWhileRecording(),
+				})),
+				{ microphone: true, camera: true, preview: true },
+			);
+
+			// Camera denied/revoked natively: the toggle flips off at once
+			// and the live-preview row goes with it, not left claiming a
+			// track that will not run.
+			await page.evaluate(() => { window.__rec.cameraEnabled = false; });
+			await emitRecorderSync(page);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label="Front camera"]')?.getAttribute("aria-checked") === "false",
+			);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label^="Keep camera visible while recording"]') === null,
+			);
+			assert.equal(await page.getByRole("switch", { name: /Keep camera visible while recording/ }).count(), 0);
+
+			// A microphone switched off natively is what Start reports.
+			await page.evaluate(() => { window.__rec.microphoneEnabled = false; });
+			await emitRecorderSync(page);
+			await page.waitForFunction(
+				() => document.querySelector('[aria-label="Microphone"]')?.getAttribute("aria-checked") === "false",
+			);
+			await page.getByRole("button", { name: "New recording" }).tap();
+			await page.waitForFunction(() => window.__rec.start !== null, null, { timeout: 4000 });
+			assert.deepEqual(
+				await page.evaluate(() => ({ microphone: window.__rec.start.microphone })),
+				{ microphone: false },
+			);
+			assert(syncSurface.errors.length === 0, `Sync test console errors ${syncSurface.errors.join(" | ")}`);
+		} finally {
+			await syncSurface.page.close();
 		}
 
 		// Reduced motion keeps the state change and drops the travel.
@@ -395,7 +697,7 @@ try {
 			await hud.page.close();
 		}
 
-		console.log("Recorder UI: compact arrival, 10 s unexpanded auto-dismiss, tap-to-expand, 20 s idle fold, controls, Back, reduced motion and phone containment pass.");
+		console.log("Recorder UI: compact arrival, 10 s unexpanded auto-dismiss, tap-to-expand, 20 s idle fold, controls, short-viewport scrolling options with always-visible actions, mic/camera sync, Back, reduced motion and phone containment pass.");
 	} finally {
 		await browser.close();
 	}

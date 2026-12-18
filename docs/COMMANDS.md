@@ -61,7 +61,7 @@ at 360, 390 and 430 px, using fixture media. It covers Home, library switching
 and search, recording/import calls, project opening, playback, ruler and empty
 Zoom-lane scrubbing, split/undo, compatible clip merge, temporary markers,
 timeline magnification and navigation, manual focus drag, zoom and audio
-deletion, inline editing panels, and the Android MP4 summary. Tool panels
+deletion, inline editing panels, and the Android MP4 controls. Tool panels
 replace only the timeline and its actions. The tests verify an undimmed, playable preview, live padding and wallpaper edits,
 and the stacked Wake sliders, with Padding and Corner radius visible on opening
 Look. All Android Look tabs must
@@ -74,10 +74,11 @@ for nested crop, aspect ratio, rename, and export. Desktop Electron uses
 the upstream layout.
 
 Add `--save-recovery` to the Cut Room verifier to render an MP4 in Chrome at
-360 px and simulate a full disk during publication. The check dismisses the
+360 px. It taps Keep exporting and Stop export, starts again with the same
+button, then simulates a full disk during publication. The check dismisses the
 error via Back, reopens Export, retries the same temp file, and verifies that
 Back during saving cannot cancel publication. It also checks the renderer
-requests foreground protection only during the two active operations.
+requests foreground protection only during rendering and saving.
 
 `node dev/verify-onboarding-ui.mjs` runs the packaged renderer against the
 first-run tour at 360, 390 and 430 px. It checks every page, the required
@@ -123,6 +124,7 @@ helper process carrying the package in its command line, such as
 | `node dev/verify-editor.mjs` | library listing, same-format append, wallpaper byte upload |
 | `node dev/verify-mixed-append.mjs` | mixed resolution, distinct encoder profile, different audio formats, silence, join timing, tap coordinate fit, and lossless compatible append |
 | `node dev/verify-token.mjs` | project URLs persist without the loopback token and are re-authorized on load |
+| `node dev/verify-rotation.mjs` | Emulator only. Verify dominant portrait capture, fitted taps and zooms across orientation changes. Use `--landscape` for dominant landscape with edge-content checks or `--two-rotations` for two cycles. Checks a maximum video frame gap of 500 ms, H.264 timing, AAC and A/V duration, then restores rotation settings. |
 
 `dev/verification/` receives the artifacts; it is not tracked. The latest
 results are summarized in `android/README.md` and `PORTING-PLAN.md` §18–19.
@@ -146,7 +148,7 @@ pop, then hands off to the real Sileo pill at identical geometry. It arrives
 **compact**. Tapping the 40 px pill opens the body with a critically damped
 600 ms Sileo spring (`bounce: 0`, no overshoot); 20 s without pointer or
 keyboard activity folds it back to the pill.
-The native window is only as large as the compact pill (380×128 px at 360 dp),
+The inset-padded host routes touches only inside the visible pill or card,
 so taps beside it reach the app. Home's press starts the overlay while its own
 reveal is still running, but that press does not expand the pill. Grant the
 permission on a test device with:
@@ -155,9 +157,11 @@ permission on a test device with:
 node dev/adb.mjs shell appops set app.tapswoop.android.debug SYSTEM_ALERT_WINDOW allow
 ```
 
-The setup has Mic and Screen and the app's red New recording control. Tap the
+The setup has Mic, Camera, Screen and Tap focus above New recording and Cancel.
+With Camera on, the live preview option includes the bubble in full-display
+recordings and disables the separate webcam track. Tap the
 whole 40 px pill to open the body; tap it again to fold it. A tap outside folds
-it and still reaches the app underneath (`FLAG_WATCH_OUTSIDE_TOUCH`). System
+it and still reaches the app underneath. System
 **Back** or **Cancel** dismisses it. It is created only by Home's **New
 recording**; leaving TapSwoop dismisses it, so relaunching never shows a stale
 setup. During capture, tap the floating timer for Pause/Resume, Stop or Hide.
@@ -167,7 +171,10 @@ choose single-app capture for a counter-free take. A secure overlay left a
 black patch in the raw MP4 on API 37 and the Nord 5.
 
 `node dev/verify-recorder-ui.mjs` checks the packaged recorder page in Chromium
-at 360, 390 and 430 px: compact arrival without auto-expansion, tap-to-expand
+at 360, 390, 412 and 430 px. With camera and live preview on and a Tap focus
+warning, it also resizes to 336 × 420 and 374 × 280 and checks both action
+buttons before and after scrolling. It tests native switch updates, compact
+arrival without auto-expansion, tap-to-expand
 with the real Sileo spring, the 20 s idle fold and its interaction reset,
 outside-tap event, Mic toggle, Record reveal, Cancel/Back, reduced motion,
 phone containment, timer rollover, wave pause/resume and setup poll shutdown.

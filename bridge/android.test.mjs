@@ -143,12 +143,17 @@ class FakeElement {
     getClientRects() { return [{}]; }
     hasAttribute(name) { return name in this.attrs; }
     getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    removeAttribute(name) { delete this.attrs[name]; }
     closest() { return null; }
     matches(selector) { return this.matchSelectors.has(selector); }
     querySelectorAll(selector) { return this.queryMap[selector] || []; }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
     click() { this.clicked += 1; }
     dispatchEvent(event) { this.events.push(event); event.target = this; return true; }
+    animate() {
+        return { pause() {}, play() {}, cancel() {}, finished: Promise.resolve() };
+    }
 }
 
 const EXPORT_CANCEL_SELECTOR =
@@ -171,6 +176,7 @@ function backHarness({ exportNode = null, confirm = null, cancel = null } = {}) 
     const exportCalls = [];
     const window = {
         navigator: {},
+        matchMedia: () => ({ matches: false }),
         getComputedStyle: () => ({ display: 'block', visibility: 'visible', pointerEvents: 'auto' }),
         __recordlyHost: {
             getSync: () => JSON.stringify([]),
@@ -231,6 +237,39 @@ test('Back with the export cancel confirmation open dismisses only it', () => {
     assert.equal(window.__recordlyDismissCutRoomOverlay(), true);
     assert.equal(confirm.events.length, 1);
     assert.equal(confirm.events[0].key, 'Escape');
+    assert.equal(cancel.clicked, 0);
+});
+
+test('predictive Back preview is blocked mid-export, commit still asks to confirm', () => {
+    const exportNode = new FakeElement('export');
+    const cancel = new FakeElement('cancel');
+    const { window } = backHarness({ exportNode, cancel });
+    window.__recordlyBackPreview.start(1);
+    window.__recordlyBackPreview.progress(0.6);
+    assert.equal(exportNode.attrs['data-back-source'], undefined,
+        'no slide-away preview while an export is running');
+    assert.equal(cancel.clicked, 0, 'a cancelled preview must not click Cancel');
+    window.__recordlyBackPreview.cancel();
+    assert.equal(window.__recordlyDismissCutRoomOverlay(), true);
+    assert.equal(cancel.clicked, 1, 'the commit still requests the confirmation');
+});
+
+test('Back with the export confirmation targets its outer modal and clicks Keep exporting', () => {
+    const exportNode = new FakeElement('export');
+    const cancel = new FakeElement('cancel');
+    const confirm = new FakeElement('confirm');
+    const keep = new FakeElement('keep-exporting');
+    const outer = new FakeElement('confirm-backdrop');
+    confirm.queryMap = { '[data-cut-close]': [keep] };
+    confirm.closest = (selector) => (selector.includes('modal-backdrop') ? outer : null);
+    const { window } = backHarness({ exportNode, cancel, confirm });
+    window.__recordlyBackPreview.start(1);
+    assert.equal(outer.attrs['data-back-source'], '', 'preview targets the outer modal wrapper');
+    assert.equal(confirm.attrs['data-back-source'], undefined);
+    window.__recordlyBackPreview.cancel();
+    assert.equal(window.__recordlyDismissCutRoomOverlay(), true);
+    assert.equal(keep.clicked, 1, 'the explicit Keep action wins over Escape');
+    assert.equal(confirm.events.length, 0);
     assert.equal(cancel.clicked, 0);
 });
 

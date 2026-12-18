@@ -583,10 +583,21 @@ class NativeBridge(
                 put("found", found)
                 put(
                     "value",
-                    (if (found) migrateTouchLook(
-                        key,
-                        TouchPresentation.coerceSetting(key, settings.get(key), loading = true),
-                    ) else null)
+                    (when {
+                        found -> migrateTouchLook(
+                            key,
+                            TouchPresentation.coerceSetting(key, settings.get(key), loading = true),
+                        )
+                        // Aligned with getAppSetting: a fresh install has no
+                        // stored editor preferences yet, but reporting null
+                        // here would make this caller fall back to the
+                        // renderer's desktop defaults (cursor sprite on)
+                        // where getAppSetting seeds touch presentation.
+                        // `found` stays false — nothing was stored.
+                        TouchPresentation.isEditorPreferencesKey(key) ->
+                            TouchPresentation.seed()
+                        else -> null
+                    })
                         ?: JSONObject.NULL,
                 )
             }
@@ -938,6 +949,11 @@ class NativeBridge(
             JSONObject().apply {
                 put("success", true)
                 put("microphoneEnabled", stored?.optBoolean("microphoneEnabled", false) ?: false)
+                put(
+                    "showCameraPreviewWhileRecording",
+                    stored?.optBoolean(SettingsStore.KEY_SHOW_CAMERA_PREVIEW_WHILE_RECORDING, false)
+                        ?: false,
+                )
                 put("systemAudioEnabled", stored?.optBoolean("systemAudioEnabled", false) ?: false)
                 put("webcamEnabled", stored?.optBoolean("webcamEnabled", false) ?: false)
                 for (deviceKey in DEVICE_KEYS) {
@@ -1660,6 +1676,11 @@ class NativeBridge(
      * no manifest of its own. Cursor telemetry is read back by path; the
      * front-camera track, when the take recorded one, is discovered by its
      * sibling filename (`<stem>-webcam.mp4` + `.json` hints).
+     *
+     * A Mode B take (`showCameraPreviewWhileRecording`) wrote no sibling —
+     * the preview is burned into the screen track — so discovery finds
+     * nothing and the session carries an explicit null `webcamPath`: the
+     * editor's webcam overlay stays off instead of arming a missing file.
      */
     private fun sessionFor(video: File, hideOverlayCursor: Boolean): JSONObject =
         JSONObject().apply {

@@ -365,8 +365,8 @@ stop handoff still need dedicated device checks.
   scrubbing, timeline magnification through trims and the native motion
   contract. Use existing clip merge and region deletion commands.
 - PlaybackView owns manual focus hit testing. Child controls handle their own
-  pointers. MP4 settings follow TouchPresentation via touchMp4Settings.
-  Keep the Android progress card and Settings → Recording → Take the tour.
+  pointers. TouchPresentation supplies MP4 defaults only for preferences.
+  Keep the selectable MP4 settings, progress and save recovery UI and Settings → Recording → Take the tour.
 - The export session owns foreground protection through `setExportInProgress`.
   The card's active flag is for Back navigation. Keep Save Again available
   after dismissal and test with `node dev/verify-cut-room-ui.mjs --save-recovery`.
@@ -387,8 +387,10 @@ stop handoff still need dedicated device checks.
   the Android consent dropdown yields a counter-free take on any device, and
   the foreground notification remains the fallback for the take.
   Front-camera capture records a separate `<take>-webcam.mp4` track plus a
-  `-webcam.json` placement/sync sidecar (see `android/README.md`); the setup
-  bubble is preview-only. The preview arrives display-oriented from the HAL,
+  `-webcam.json` placement/sync sidecar by default (see `android/README.md`).
+  Keeping the camera visible while recording uses the overlay instead and
+  skips the separate track. The setup WebView follows its inset-padded host,
+  with scrollable options and a fixed action row. The preview arrives display-oriented from the HAL,
   so the client only applies square-pixel cover-crop and the selfie mirror.
   The raw landscape track carries the MP4 orientation hint (90 on the Nord
   5's 270 sensor in portrait), which the pause/resume join re-applies. The

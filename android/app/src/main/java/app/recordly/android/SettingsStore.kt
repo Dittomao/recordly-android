@@ -72,6 +72,15 @@ class SettingsStore(context: Context) {
         const val PREF_RECORDING = "recordly.recording.preferences"
         const val KEY_MICROPHONE_ENABLED = "microphoneEnabled"
         const val KEY_CAMERA_ENABLED = "cameraEnabled"
+
+        /**
+         * "Keep the front-camera preview bubble visible (burned in) while
+         * recording instead of hiding it and recording a separate webcam
+         * track". Defaults to `false`: the historical behaviour (hide the
+         * preview, write `<take>-webcam.mp4` / `<take>-webcam.json`) is kept
+         * untouched for every existing install.
+         */
+        const val KEY_SHOW_CAMERA_PREVIEW_WHILE_RECORDING = "showCameraPreviewWhileRecording"
         const val KEY_CAMERA_SHAPE = "cameraShape"
         const val KEY_CAMERA_CENTER_X = "cameraCenterX"
         const val KEY_CAMERA_CENTER_Y = "cameraCenterY"
@@ -99,6 +108,20 @@ class SettingsStore(context: Context) {
     fun preferredCameraEnabled(): Boolean {
         val stored = get(PREF_RECORDING) as? JSONObject ?: return false
         return stored.optBoolean(KEY_CAMERA_ENABLED, false)
+    }
+
+    /**
+     * Burn the live camera preview into the take instead of recording a
+     * separate webcam track. Opt-in and off by default; see
+     * [KEY_SHOW_CAMERA_PREVIEW_WHILE_RECORDING].
+     */
+    fun preferredShowCameraPreviewWhileRecording(): Boolean {
+        val stored = get(PREF_RECORDING) as? JSONObject ?: return false
+        return stored.optBoolean(KEY_SHOW_CAMERA_PREVIEW_WHILE_RECORDING, false)
+    }
+
+    fun setShowCameraPreviewWhileRecording(enabled: Boolean) {
+        mergeRecordingPreference(KEY_SHOW_CAMERA_PREVIEW_WHILE_RECORDING, enabled)
     }
 
     fun preferredCameraShape(): String {

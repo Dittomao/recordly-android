@@ -17,6 +17,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -27,6 +28,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.StatFs
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
@@ -66,6 +68,101 @@ object SegmentCompatibility {
     ): Boolean =
         expectedWidth <= 0 || expectedHeight <= 0 ||
             (width == expectedWidth && height == expectedHeight)
+}
+
+/**
+ * Hold-fill timestamps for a video gap in the joined timeline.
+ *
+ * The first encoded frames of a fresh encoder can land far apart (the
+ * encoder stalls accepting input until its output is drained, so
+ * SurfaceFlinger overwrites queued early frames) — at take start that
+ * left a >0.5 s hole right after the first frame. The encoder's own
+ * static-frame repeat (`KEY_REPEAT_PREVIOUS_FRAME_AFTER`) represents a
+ * frozen screen as samples every [repeatUs]; the join extends the same
+ * hold across such a hole instead of leaving a discontinuous timeline
+ * that seeking players render as black. Rotation boundaries are *not*
+ * filled here: their continuity comes from the capture-side switch, and
+ * replaying an older picture over newer frames would jump back in time.
+ *
+ * Byte-copying samples is only safe with a standalone-decodable picture:
+ * a copied P-frame would apply its delta twice and corrupt every frame
+ * until the next keyframe. A fill is therefore emitted only when the
+ * previous sample itself is a keyframe: its copy decodes identically (no
+ * stale picture is replayed over newer frames — the fill picture *is* the
+ * immediately preceding frame), and following P-frames still decode
+ * against that same picture. Segment-boundary continuity itself comes
+ * from the capture-side switch (prepare/bind overlap, drain at bind);
+ * this fill only covers a fresh encoder whose first frames landed far
+ * apart despite that. Free of Android types for JVM tests; the caller
+ * supplies the sample bytes/flags to copy.
+ */
+object VideoHoldFill {
+
+    fun fillTimestampsUs(
+        lastVideoPtsUs: Long,
+        nextVideoPtsUs: Long,
+        repeatUs: Long,
+        lastWasKeyframe: Boolean,
+    ): List<Long> {
+        if (lastVideoPtsUs < 0L || repeatUs <= 0L) return emptyList()
+        if (nextVideoPtsUs - lastVideoPtsUs <= repeatUs) return emptyList()
+        if (!lastWasKeyframe) return emptyList()
+        val fills = ArrayList<Long>()
+        var fillUs = lastVideoPtsUs + repeatUs
+        while (fillUs < nextVideoPtsUs) {
+            fills.add(fillUs)
+            fillUs += repeatUs
+        }
+        return fills
+    }
+}
+
+/**
+ * Joined-timeline arithmetic for a segment boundary.
+ *
+ * The joined timeline rebases every segment by subtracting its accumulated
+ * paused span ([joinedUs]), so a boundary gap is the difference of two
+ * rebased instants: the previous segment's last frame and the next segment's
+ * first frame. Paused spans cancel out of the gap entirely — they are removed
+ * from the timeline, not bridged — while the live-switch dead time between
+ * detaching the old encoder surface and binding the new one shows up in
+ * full. Free of Android types for JVM tests; the join logs against
+ * [BOUNDARY_GAP_BUDGET_US] so a slow switch is diagnosable from logcat
+ * alone.
+ */
+object SegmentSwitchTiming {
+
+    /**
+     * Budget for one boundary gap on the joined timeline (µs): the rotation
+     * verifier's continuity bound. A switch that holds the previous frame
+     * for at most one static-repeat interval (250 ms) plus a surface rebind
+     * must land under this; the sequential switch (drain, then prepare, then
+     * bind) did not on the emulator.
+     */
+    const val BOUNDARY_GAP_BUDGET_US = 500_000L
+
+    /** [monoUs] on the joined timeline: paused spans removed; -1 stays unknown. */
+    fun joinedUs(monoUs: Long, pauseOffsetMs: Long): Long {
+        if (monoUs < 0L) return -1L
+        return monoUs - pauseOffsetMs * 1000L
+    }
+
+    /**
+     * Gap between the previous segment's last frame and the next segment's
+     * first frame on the joined timeline, or -1 when either instant is
+     * unknown (a segment that produced no frame has no boundary to measure).
+     */
+    fun boundaryGapUs(
+        prevLastFrameMonoUs: Long,
+        prevPauseOffsetMs: Long,
+        nextFirstFrameMonoUs: Long,
+        nextPauseOffsetMs: Long,
+    ): Long {
+        val prevJoinedUs = joinedUs(prevLastFrameMonoUs, prevPauseOffsetMs)
+        val nextJoinedUs = joinedUs(nextFirstFrameMonoUs, nextPauseOffsetMs)
+        if (prevJoinedUs < 0L || nextJoinedUs < 0L) return -1L
+        return nextJoinedUs - prevJoinedUs
+    }
 }
 
 /**
@@ -281,16 +378,21 @@ object CaptureFailureNotice {
  *     cannot skip a span. Each cycle is one "segment" — its own codec, surface
  *     and muxer — and the segments are joined on stop.
  *
- * Capture geometry is locked for the whole take (rule 4): the virtual
- * display is created once at the encoded size and never resized, and every
- * segment encodes at those dimensions, because a MediaMuxer track's
- * dimensions cannot change mid-file. A mid-take rotation therefore cannot
- * stretch or corrupt the track — SurfaceFlinger fits the rotated logical
- * display into the fixed frame (letterboxed), and tap telemetry is fitted
- * into the same locked frame ([CaptureGeometry] in TouchTelemetry.kt).
- * Resizing the display or encoder at rotation would produce segments whose
- * samples contradict the joined track, so resume and recovery always reuse
- * the locked size.
+ * Capture geometry is per segment (rule 4): the virtual display is created
+ * once (only one per projection, rule 2) but *resized* at an orientation
+ * boundary and rebound to a fresh encoder segment at the new size, because
+ * a MediaMuxer track's dimensions cannot change mid-file. Each segment is
+ * tagged with its encoded/raw size and active duration. At stop the joined
+ * canvas is the dominant orientation by active duration
+ * ([CaptureGeometry.dominantCanvas]): segments already at that size join by
+ * sample copy, minority-orientation segments are transcoded onto the
+ * canvas ([RecordingTranscoder.transcodeToCanvas]), and cursor samples are
+ * remapped from their segment-local frames onto the canvas. A mostly
+ * portrait take therefore stays the old locked-portrait file (including
+ * the letterboxed rotation verifier scenario), while a portrait start
+ * followed by long landscape gameplay joins to full-bleed landscape with
+ * no top/bottom bars. Resuming into a rotated display starts its segment
+ * at the new size the same way.
  *
  * A segment is also the unit of timestamp bookkeeping. Every frame's
  * presentation time comes from the producer in the monotonic clock, and the
@@ -308,6 +410,27 @@ class ScreenCaptureService : Service() {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
 
+    /**
+     * Mid-take rotation watch. Registered only while a take is live and
+     * unregistered in [teardown]; callbacks land on the main handler and are
+     * handed to the finalizer thread, which serializes the segment boundary
+     * under [captureLock] with pause/resume/stop.
+     */
+    private var displayListenerRegistered = false
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+
+        override fun onDisplayRemoved(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            runCatching {
+                finalizer.execute { handleDisplaySizeChanged() }
+            }.onFailure { Log.w(TAG, "rotation handling dropped: finalizer shut down", it) }
+        }
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             // Called when we stop it ourselves and when the user revokes capture
@@ -323,6 +446,11 @@ class ScreenCaptureService : Service() {
 
     private val segments = ArrayList<Segment>()
 
+    // Guarded by captureLock. A rotation can finish draining before we
+    // inspect its audio and camera results. Process each segment once in
+    // recording order, even if a pause is followed directly by Stop.
+    private var nextSegmentOutcome = 0
+
     @Volatile
     private var recording = false
 
@@ -332,18 +460,40 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var stopping = false
 
-    // Raw display size and encoded size at take start. Locked for the whole
-    // take (see the class doc): resume/recovery never recompute them, so
-    // every segment — and the joined muxer track — shares these dimensions
-    // even if the device rotated while paused.
+    // Raw display size and encoded size at take start. These stay the
+    // take-start values (logs, camera sidecar fallback); the *current*
+    // segment's sizes below move at orientation boundaries (see the class
+    // doc, rule 4).
     private var width = 0
     private var height = 0
     private var encodeWidth = 0
     private var encodeHeight = 0
     private var densityDpi = 0
 
+    // Current segment geometry + the size the single VirtualDisplay is
+    // currently sized at. Mutated only under captureLock (start, resume,
+    // rotation transition, recovery).
+    private var currentRawWidth = 0
+    private var currentRawHeight = 0
+    private var currentEncodeWidth = 0
+    private var currentEncodeHeight = 0
+    private var virtualEncodeWidth = 0
+    private var virtualEncodeHeight = 0
+
     private var microphoneEnabled = false
     private var cameraEnabled = false
+
+    /**
+     * Mode B snapshot for this take (see CameraPreviewWhileRecordingPolicy):
+     * the live preview bubble stays burned into the screen track and no
+     * separate `-webcam.mp4`/`-webcam.json` is written. Snapshotted at take
+     * start so toggling the preference mid-take cannot flip a take between
+     * track modes; resume re-applies the same snapshot.
+     */
+    private var showCameraPreviewWhileRecording = false
+
+    /** Whether segments record the separate camera track this take. */
+    private var cameraTrackEnabled = false
 
     /**
      * Consecutive camera-track failures, reset by a segment that produced a
@@ -370,6 +520,17 @@ class ScreenCaptureService : Service() {
      */
     private var cameraFailureDuringTake = false
     private var microphoneInterruptedDuringTake = false
+
+    /**
+     * First full-disk failure from a stop-time transcode (canvas fit or
+     * codec normalization), if any. A segment excluded for any other
+     * transcode failure is a partial loss the join absorbs; a full disk
+     * is different — swallowing it would save a take silently missing a
+     * segment, so [stopInternalLocked] surfaces [CaptureStoragePreflight.NO_SPACE_MESSAGE]
+     * from this instead. Reset at take start and before each fit.
+     */
+    @Volatile
+    private var transcodeFitError: Throwable? = null
 
     /** Last segment-start failure, for ENOSPC classification at the call site. */
     @Volatile
@@ -502,17 +663,53 @@ class ScreenCaptureService : Service() {
             PackageManager.PERMISSION_GRANTED
         // The front camera records to a separate sibling track (the editor
         // composites it), so only the camera grant gates it — overlay drawing
-        // is needed solely for the setup preview bubble.
-        cameraEnabled = SettingsStore(this).preferredCameraEnabled() &&
+        // is needed solely for the setup preview bubble. Mode B
+        // (`showCameraPreviewWhileRecording`) instead keeps that preview
+        // bubble alive, burned into the screen track, with no separate
+        // track at all; the take snapshots both decisions here.
+        val store = SettingsStore(this)
+        cameraEnabled = store.preferredCameraEnabled() &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+        // Mode B burns the preview *window* into the take, so it also needs
+        // the overlay permission on top of the camera grant. Without it
+        // there is no bubble to burn in: silently running Mode B would
+        // produce a take with no camera content and no warning. Fall back
+        // cleanly to the separate-track mode (which needs no window) and
+        // say so in the log; the editor still gets its camera track.
+        val canDrawOverlays = Settings.canDrawOverlays(this)
+        if (
+            store.preferredShowCameraPreviewWhileRecording() && cameraEnabled && !canDrawOverlays
+        ) {
+            Log.w(
+                TAG,
+                "front-camera preview requested during recording but overlay " +
+                    "permission is missing; falling back to the separate camera track",
+            )
+        }
+        showCameraPreviewWhileRecording =
+            CameraPreviewWhileRecordingPolicy.effectiveShowPreviewWhileRecording(
+                showCameraPreviewWhileRecording = store.preferredShowCameraPreviewWhileRecording(),
+                cameraEnabled = cameraEnabled,
+                canDrawOverlays = canDrawOverlays,
+            )
+        cameraTrackEnabled = CameraPreviewWhileRecordingPolicy.shouldRecordSeparateTrack(
+            showCameraPreviewWhileRecording = store.preferredShowCameraPreviewWhileRecording(),
+            cameraEnabled = cameraEnabled,
+            canDrawOverlays = canDrawOverlays,
+        )
+        // CameraBubble enters Mode B only once the take is actually starting
+        // (below, before the first segment): an early start failure must not
+        // leave the setup preview stuck in preview-while-recording mode.
         cameraTrackFailures = 0
         cameraFailureDuringTake = false
         microphoneInterruptedDuringTake = false
+        transcodeFitError = null
         segmentStartError = null
         microphoneUnavailableNotified = false
         timelineBasePtsUs = -1L
         originAligned.set(false)
+        nextSegmentOutcome = 0
         // Android requires the projection to be tied to a live foreground
         // service. If the notification cannot start, continuing would leave a
         // recording with no reachable stop control (and no projection on 14+).
@@ -557,10 +754,13 @@ class ScreenCaptureService : Service() {
         val (resolvedWidth, resolvedHeight) = resolveSupportedEncodeSize(width, height)
         encodeWidth = resolvedWidth
         encodeHeight = resolvedHeight
-        // Locked from here on: the virtual display is created once at this
-        // size (API 34+ allows only one per projection) and never resized.
-        // A mid-take rotation is handled by fitting, never by resizing the
-        // display or encoder — see the class doc, rule 4.
+        currentRawWidth = width
+        currentRawHeight = height
+        currentEncodeWidth = encodeWidth
+        currentEncodeHeight = encodeHeight
+        // The virtual display is created once at this size (API 34+ allows
+        // only one per projection) and resized — never recreated — at
+        // orientation segment boundaries; see the class doc, rule 4.
 
         val display = try {
             obtained.createVirtualDisplay(
@@ -585,6 +785,9 @@ class ScreenCaptureService : Service() {
             return
         }
         virtualDisplay = display
+        virtualEncodeWidth = encodeWidth
+        virtualEncodeHeight = encodeHeight
+        registerDisplayListener()
 
         // Telemetry and capture share this boundary; the origin is corrected to
         // the first encoded frame's timestamp once the encoder reports it.
@@ -603,10 +806,11 @@ class ScreenCaptureService : Service() {
             return
         }
         tapFocusDisconnectsAtStart = tapStart?.disconnects ?: 0
-        // Lock telemetry to the take-started raw dims (their aspect is the
-        // encoded frame's aspect, alignment rounding aside). The telemetry
-        // process tracks the *current* rotated size separately and fits tap
-        // bounds into this locked frame — see CaptureGeometry.
+        // Lock telemetry to this segment's raw dims (their aspect is the
+        // encoded frame's aspect, alignment rounding aside). Orientation
+        // segment boundaries re-lock it to the new segment's dims, so taps
+        // normalize 1:1 in the frame they were made over — see
+        // CaptureGeometry and the class doc, rule 4.
         TelemetryClient.setScreenSize(width, height, this)
 
         // Only allocate scratch once the take can start. Keep unjoined
@@ -626,10 +830,26 @@ class ScreenCaptureService : Service() {
         // camera thread ahead of the recorder setup, so the queue orders them.
         // This only detaches the preview: the camera thread and component stay
         // alive, and beginTrackSegment reopens the device.
-        if (cameraEnabled) CameraBubble.hideForRecording()
+        //
+        // Mode B skips the hide entirely: the preview stays alive
+        // preview-only (no recorder segment starts — see startSegment) and
+        // burns into the screen track. Ensure the window exists even when
+        // the take was started without the setup surface showing it.
+        CameraBubble.setPreviewWhileRecordingMode(showCameraPreviewWhileRecording)
+        if (
+            CameraPreviewWhileRecordingPolicy.shouldHidePreviewForRecording(
+                showCameraPreviewWhileRecording = showCameraPreviewWhileRecording,
+                cameraEnabled = cameraEnabled,
+            )
+        ) {
+            CameraBubble.hideForRecording()
+        } else if (showCameraPreviewWhileRecording) {
+            CameraBubble.start(this)
+        }
 
         val first = startSegment(pauseOffsetMs = 0L)
         if (first == null) {
+            CameraBubble.setPreviewWhileRecordingMode(false)
             TelemetryClient.stopSession(this)
             // The take never started; don't leave the just-created scratch
             // directory (and any partial first segment) behind as debris.
@@ -709,6 +929,142 @@ class ScreenCaptureService : Service() {
         return dm
     }
 
+    private fun registerDisplayListener() {
+        if (displayListenerRegistered) return
+        val manager = getSystemService(DisplayManager::class.java) ?: return
+        runCatching {
+            manager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+            displayListenerRegistered = true
+        }.onFailure { Log.w(TAG, "display listener registration failed", it) }
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        displayListenerRegistered = false
+        runCatching {
+            getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener)
+        }.onFailure { Log.w(TAG, "display listener unregister failed", it) }
+    }
+
+    /**
+     * A display size change during a take (the finalizer thread; serialized
+     * under [captureLock] with pause/resume/stop). When the encoded size for
+     * the new display differs from the current segment's, ends the segment,
+     * resizes the *same* VirtualDisplay and starts a fresh segment at the
+     * new size — never a second VirtualDisplay (API 34+ single-projection
+     * rule). The telemetry clock is *not* paused: the brief transition gap
+     * stays on the joined timeline (the previous segment's last frame
+     * holds), and telemetry re-locks to the new segment's raw size so taps
+     * in it map 1:1 into its full frame. While paused this is a no-op —
+     * resume computes the then-current size and starts there.
+     */
+    private fun handleDisplaySizeChanged() = synchronized(captureLock) {
+        if (!recording || paused || stopping) return@synchronized
+        val metrics = displayMetrics()
+        val rawWidth = metrics.widthPixels and 1.inv()
+        val rawHeight = metrics.heightPixels and 1.inv()
+        if (rawWidth <= 0 || rawHeight <= 0) return@synchronized
+        val (newEncodeWidth, newEncodeHeight) = resolveSupportedEncodeSize(rawWidth, rawHeight)
+        if (newEncodeWidth == currentEncodeWidth && newEncodeHeight == currentEncodeHeight) {
+            return@synchronized
+        }
+        val fromWidth = currentEncodeWidth
+        val fromHeight = currentEncodeHeight
+        Log.i(
+            TAG,
+            "display rotated mid-take; starting a new segment at " +
+                "${newEncodeWidth}x$newEncodeHeight (was ${fromWidth}x$fromHeight)",
+        )
+        val pauseOffsetMs = TelemetryClient.currentPausedTotalMs(this)
+        val oldSegment = synchronized(segments) { segments.lastOrNull() }
+        // Prepare the next encoder while the current segment is still
+        // capturing: creating/configuring/starting a codec is the slow part
+        // of a switch, and none of it needs to occupy the boundary gap. The
+        // display surface is only swapped once the new encoder can take
+        // frames immediately, and the old segment's drains complete
+        // alongside the new segment instead of delaying it.
+        var prepared = prepareSegment(
+            pauseOffsetMs = pauseOffsetMs,
+            encodeWidth = newEncodeWidth,
+            encodeHeight = newEncodeHeight,
+            rawWidth = rawWidth,
+            rawHeight = rawHeight,
+        )
+        if (prepared == null) {
+            // A device with a single encoder instance may refuse the second
+            // one while the first is live. Fall back to the sequential
+            // switch: end the current segment first, then prepare and bind
+            // its replacement (the pre-overlap order).
+            Log.w(TAG, "overlapped segment prepare failed; falling back to a sequential switch")
+            val fallbackBoundaryMonoUs = System.nanoTime() / 1000L
+            runCatching { virtualDisplay?.surface = null }
+            TelemetryClient.setScreenSize(rawWidth, rawHeight, this)
+            if (oldSegment != null) endCurrentSegment(fallbackBoundaryMonoUs)
+            if (stopping) return@synchronized
+            prepared = prepareSegment(
+                pauseOffsetMs = pauseOffsetMs,
+                encodeWidth = newEncodeWidth,
+                encodeHeight = newEncodeHeight,
+                rawWidth = rawWidth,
+                rawHeight = rawHeight,
+            )
+            if (prepared == null) {
+                Log.e(TAG, "could not start the rotated capture segment")
+                CaptureSession.onCaptureInterrupted(
+                    encoderFailureMessage("Could not continue the recording after rotation."),
+                )
+                return@synchronized
+            }
+            try {
+                bindSegmentSurface(prepared)
+            } catch (error: Throwable) {
+                Log.e(TAG, "could not bind the rotated capture segment", error)
+                segmentStartError = error
+                releasePreparedSegment(prepared)
+                CaptureSession.onCaptureInterrupted(
+                    encoderFailureMessage("Could not continue the recording after rotation."),
+                )
+                return@synchronized
+            }
+            startSegmentAudio(prepared, oldSegment?.cameraTrack)
+            return@synchronized
+        }
+        if (stopping) {
+            // A stop landed while the replacement was being prepared
+            // (handleStopAction sets the flag without this lock): leave the
+            // take ending on the current segment instead of binding a new
+            // one over it.
+            releasePreparedSegment(prepared)
+            return@synchronized
+        }
+        // Re-lock telemetry to the new frame before the detach: taps made
+        // while the boundary completes already belong to the rotated
+        // display, and the remap assigns them to the following segment.
+        TelemetryClient.setScreenSize(rawWidth, rawHeight, this)
+        val boundaryMonoUs = System.nanoTime() / 1000L
+        // Same detach-first order as pause: SurfaceFlinger disconnects from
+        // the old encoder before its surface is released in the drain.
+        runCatching { virtualDisplay?.surface = null }
+        if (oldSegment != null) requestSegmentEnd(oldSegment, boundaryMonoUs)
+        try {
+            bindSegmentSurface(prepared)
+        } catch (error: Throwable) {
+            Log.e(TAG, "could not bind the rotated capture segment", error)
+            segmentStartError = error
+            releasePreparedSegment(prepared)
+            CaptureSession.onCaptureInterrupted(
+                encoderFailureMessage("Could not continue the recording after rotation."),
+            )
+            return@synchronized
+        }
+        // The new segment is capturing now; the old segment's drains (video
+        // EOS flush, microphone/camera finish) complete alongside it instead
+        // of occupying the boundary. The new microphone starts at once (the
+        // old recorder was stopped by requestSegmentEnd); its camera waits
+        // only for the old camera latch (see startSegmentAudio).
+        startSegmentAudio(prepared, oldSegment?.cameraTrack)
+    }
+
     // ------------------------------------------------------------------ //
     // Pause / resume
     // ------------------------------------------------------------------ //
@@ -754,28 +1110,55 @@ class ScreenCaptureService : Service() {
         if (CaptureStoragePreflight.isCriticallyLow(availableBytes(filesDir))) {
             return CaptureStoragePreflight.NO_SPACE_MESSAGE
         }
-        // A rotation while paused must not change the locked encode size:
-        // the new segment's samples have to fit the first segment's muxer
-        // track. SurfaceFlinger letterboxes the rotated display into the
-        // fixed frame and telemetry fits taps the same way, so only log it.
-        runCatching { displayMetrics() }.getOrNull()?.let { current ->
-            if (
-                CaptureGeometry.dimensionsSwapped(
-                    width, height, current.widthPixels, current.heightPixels,
-                )
-            ) {
-                Log.i(
-                    TAG,
-                    "display rotated while paused; keeping locked capture " +
-                        "geometry ${encodeWidth}x$encodeHeight",
-                )
-            }
+        // A rotation while paused starts the resumed segment at the new
+        // size (the VirtualDisplay is resized, never recreated, and the
+        // join fits the minority orientation onto the dominant canvas).
+        // Telemetry re-locks to the resumed segment's raw size so its taps
+        // map 1:1 into that frame; see the class doc, rule 4.
+        val metrics = runCatching { displayMetrics() }.getOrNull()
+        val rawWidth = (metrics?.widthPixels ?: currentRawWidth) and 1.inv()
+        val rawHeight = (metrics?.heightPixels ?: currentRawHeight) and 1.inv()
+        val (newEncodeWidth, newEncodeHeight) = if (rawWidth > 0 && rawHeight > 0) {
+            resolveSupportedEncodeSize(rawWidth, rawHeight)
+        } else {
+            currentEncodeWidth to currentEncodeHeight
         }
+        if (
+            newEncodeWidth != currentEncodeWidth || newEncodeHeight != currentEncodeHeight
+        ) {
+            Log.i(
+                TAG,
+                "display changed while paused; resuming at " +
+                    "${newEncodeWidth}x$newEncodeHeight (was " +
+                    "${currentEncodeWidth}x$currentEncodeHeight)",
+            )
+        }
+        // Mode B's preview-only bubble simply stays up across the pause;
+        // re-asserting the snapshot (already set at take start) is a no-op
+        // for the window and never starts a camera track.
+        CameraBubble.setPreviewWhileRecordingMode(showCameraPreviewWhileRecording)
         val offset = TelemetryClient.resumeClock(this)
-        val segment = startSegment(offset)
+        // Snapshot the locked telemetry size before re-locking to the
+        // resumed segment's: if the segment cannot start, the take stays
+        // paused on the previous segment's geometry, and telemetry must
+        // roll back to it rather than normalize taps against a frame that
+        // never recorded.
+        val previousRawWidth = currentRawWidth
+        val previousRawHeight = currentRawHeight
+        TelemetryClient.setScreenSize(rawWidth, rawHeight, this)
+        val segment = startSegment(
+            pauseOffsetMs = offset,
+            encodeWidth = newEncodeWidth,
+            encodeHeight = newEncodeHeight,
+            rawWidth = rawWidth,
+            rawHeight = rawHeight,
+        )
         if (segment == null) {
             // Stay paused rather than claim a resume that produces no video.
             TelemetryClient.pauseClock(context = this)
+            if (previousRawWidth > 0 && previousRawHeight > 0) {
+                TelemetryClient.setScreenSize(previousRawWidth, previousRawHeight, this)
+            }
             return encoderFailureMessage("Could not restart the video encoder")
         }
         paused = false
@@ -814,6 +1197,13 @@ class ScreenCaptureService : Service() {
         val tapSession = TelemetryClient.stopSession(this)
         runCatching { virtualDisplay?.surface = null }
         endCurrentSegment(endMonoUs)
+        // The camera is done the moment the last segment ends: stop the
+        // bubble NOW, before the (potentially long) canvas fit / transcode
+        // and joins, instead of holding the camera device open through
+        // finalize. In Mode B this also takes the burned-in preview off
+        // screen at the true end of the take. stop() is idempotent; the
+        // later calls on the success/failure paths are harmless no-ops.
+        CameraBubble.stop()
         // Take ownership before dropping the projection and joining the MP4.
         // A failed provider read must not masquerade as a take with no taps.
         val taps = if (tapSession == null || tapSession.sampleCount == 0) JSONArray() else {
@@ -831,7 +1221,36 @@ class ScreenCaptureService : Service() {
         // two tracks stay slot-for-slot; a camera part whose screen segment was
         // dropped would shift every frame after it.
         val usableSegments = usableScreenSegments()
-        val cameraOffsetMs = cameraTrackOffsetMs(usableSegments)
+        // Preserve the joined timeline's origin from the ORIGINAL first
+        // usable segment, before the canvas fit can exclude it (a minority
+        // Segment 0 whose transcode fails): joins and cursor samples are
+        // all rebased against this base, so dropping Segment 0 must leave
+        // a timestamp gap at the head of the take, not shift every later
+        // frame and tap earlier by Segment 0's span.
+        val originBasePtsUs = usableSegments.firstOrNull()
+            ?.takeIf { it.firstVideoMonoUs >= 0L }
+            ?.let { it.firstVideoMonoUs - it.pauseOffsetMs * 1000L }
+            ?: -1L
+        // The joined canvas is the dominant orientation by active duration;
+        // minority segments are fitted onto it once here so both joins (and
+        // the cursor remap) share one kept list. Mode B has no camera track
+        // to align (cameraTrackEnabled is false) and writes no webcam files.
+        transcodeFitError = null
+        val dominantCanvas = dominantCanvasFor(usableSegments)
+        val joinSegmentsList = if (dominantCanvas != null) {
+            fitSegmentsToCanvas(usableSegments, dominantCanvas)
+        } else {
+            usableSegments
+        }
+        val fitError = transcodeFitError
+        if (dominantCanvas != null && joinSegmentsList.isNotEmpty()) {
+            Log.i(
+                TAG,
+                "joining ${joinSegmentsList.size} segment(s) onto dominant canvas " +
+                    "${dominantCanvas.first}x${dominantCanvas.second}",
+            )
+        }
+        val cameraOffsetMs = cameraTrackOffsetMs(joinSegmentsList, originBasePtsUs)
         // Snapshot the partial-failure verdicts before either join clears
         // the segment list. The per-segment flags cover segments whose
         // handles were already consumed (pause/recovery outcomes); the
@@ -850,9 +1269,9 @@ class ScreenCaptureService : Service() {
             }
         var webcamWritten = false
         var cameraJoinError: Throwable? = null
-        if (cameraEnabled) {
+        if (cameraTrackEnabled) {
             webcamWritten = try {
-                joinCameraSegments(webcamTarget, usableSegments)
+                joinCameraSegments(webcamTarget, joinSegmentsList)
             } catch (error: Throwable) {
                 Log.e(TAG, "could not join camera segments", error)
                 cameraJoinError = error
@@ -865,7 +1284,7 @@ class ScreenCaptureService : Service() {
                 Log.w(
                     TAG,
                     "camera enabled but no webcam track for ${target.name} " +
-                        "(segments=${usableSegments.size}, " +
+                        "(segments=${joinSegmentsList.size}, " +
                         "cameraTrackFailures=$cameraTrackFailures)",
                 )
                 webcamTarget.delete()
@@ -881,7 +1300,7 @@ class ScreenCaptureService : Service() {
         }
         var joinError: Throwable? = null
         val written = try {
-            joinSegments(target, usableSegments)
+            joinSegments(target, joinSegmentsList, originBasePtsUs)
         } catch (error: Throwable) {
             Log.e(TAG, "could not join recording segments", error)
             joinError = error
@@ -894,9 +1313,11 @@ class ScreenCaptureService : Service() {
             // from here instead (same toast style as the saved notice).
             val storageFailed = CaptureStoragePreflight.isNoSpaceFailure(
                 joinError, availableBytes(filesDir),
-            ) || synchronized(segments) {
-                segments.any { CaptureStoragePreflight.isNoSpaceError(it.failureError) }
-            }
+            ) || CaptureStoragePreflight.isNoSpaceError(fitError) ||
+                CaptureStoragePreflight.isNoSpaceError(cameraJoinError) ||
+                synchronized(segments) {
+                    segments.any { CaptureStoragePreflight.isNoSpaceError(it.failureError) }
+                }
             if (storageFailed) toastNotice(CaptureStoragePreflight.NO_SPACE_MESSAGE)
             target.delete()
             webcamTarget.delete()
@@ -912,7 +1333,7 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        val savedTaps = writeSidecar(target, taps)
+        val savedTaps = writeSidecar(target, taps, joinSegmentsList, dominantCanvas)
         val tapNotice = when {
             !savedTaps || (tapSession != null && tapSession.sampleCount != taps.length()) ->
                 "Couldn't save all taps. You can add zooms in the editor."
@@ -922,7 +1343,22 @@ class ScreenCaptureService : Service() {
             taps.length() == 0 -> "No taps detected. You can add zooms in the editor."
             else -> null
         }
-        if (webcamWritten) writeCameraSidecar(target, webcamTarget, cameraOffsetMs)
+        if (webcamWritten) {
+            // Placement hints are fractions of the joined canvas's display;
+            // use the dominant segment's raw size when the take rotated.
+            val dominantSegment = dominantCanvas?.let { canvas ->
+                joinSegmentsList.firstOrNull {
+                    it.segmentEncodeWidth == canvas.first && it.segmentEncodeHeight == canvas.second
+                }
+            }
+            writeCameraSidecar(
+                target,
+                webcamTarget,
+                cameraOffsetMs,
+                displayWidth = dominantSegment?.segmentRawWidth ?: width,
+                displayHeight = dominantSegment?.segmentRawHeight ?: height,
+            )
+        }
         CameraBubble.stop()
         Log.i(TAG, "recording written: ${target.path} (${target.length()} bytes)")
         CaptureSession.onCaptureStopped(target)
@@ -933,10 +1369,16 @@ class ScreenCaptureService : Service() {
         val finalNotice = CaptureFailureNotice.savedNotice(
             tapNotice = tapNotice,
             microphoneInterrupted = microphoneInterrupted,
-            cameraEnabled = cameraEnabled,
+            // Mode B intentionally writes no camera track; only a failed
+            // separate track is news.
+            cameraEnabled = cameraTrackEnabled,
             webcamWritten = webcamWritten,
             cameraFailure = anyCameraFailure,
-            storageFailed = CaptureStoragePreflight.isNoSpaceError(cameraJoinError),
+            // A full disk during the canvas fit loses a segment even when
+            // the join of the rest succeeds: that loss must surface as the
+            // storage notice, not vanish into a clean save.
+            storageFailed = CaptureStoragePreflight.isNoSpaceError(cameraJoinError) ||
+                CaptureStoragePreflight.isNoSpaceError(fitError),
         )
         notifySaved(target, finalNotice)
         stopSelf()
@@ -944,6 +1386,7 @@ class ScreenCaptureService : Service() {
 
     /** Releases the projection and display; safe to call twice. */
     private fun teardown() = synchronized(captureLock) {
+        unregisterDisplayListener()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         projection?.let { active ->
@@ -954,22 +1397,60 @@ class ScreenCaptureService : Service() {
     }
 
     private fun endCurrentSegment(endedMonoUs: Long = System.nanoTime() / 1000L) {
-        val segment = synchronized(segments) { segments.lastOrNull() } ?: return
+        val pending = synchronized(segments) { segments.drop(nextSegmentOutcome) }
+        val current = pending.lastOrNull() ?: return
+        // After a failed rotation bind, the last segment already received
+        // its stop request. Never request a second stop on its recorders.
+        if (!current.endRequested) requestSegmentEnd(current, endedMonoUs)
+        for (segment in pending) {
+            awaitSegmentEnd(segment)
+            nextSegmentOutcome++
+        }
+    }
+
+    /**
+     * Requests [segment]'s end at [endedMonoUs] without waiting for it: the
+     * drain thread signals EOS, the microphone stops at the boundary and the
+     * camera recorder stops, all asynchronously. Split from [awaitSegmentEnd]
+     * so a rotation can bind the next segment's surface (and start capturing
+     * into it) before waiting on the old segment's drains — the waits used
+     * to occupy the boundary gap whole.
+     */
+    private fun requestSegmentEnd(segment: Segment, endedMonoUs: Long) {
         if (segment.endedMonoUs <= 0L) segment.endedMonoUs = endedMonoUs
         segment.endRequested = true
+        // Stop the microphone AT the segment boundary, with the exact
+        // endedMonoUs, and do it before waiting on the video/camera
+        // drains: requestStop only unblocks the recorder read and sets
+        // the truncation boundary, so the mic encoder finishes alongside
+        // the video drain instead of after it (previously the stop was
+        // issued after the drain await, with a fresh "now" timestamp —
+        // at a rotation boundary that left a drain-length gap of live
+        // audio past the segment end and delayed the next segment's
+        // microphone start). The boundary timestamp is what the segment
+        // join already uses, so audio and video end together; the join
+        // drops anything past the final frame as before.
+        segment.microphone?.requestStop(segment.endedMonoUs)
+        segment.cameraTrack?.let { handle ->
+            CameraBubble.stopTrackSegment(handle)
+        }
+    }
+
+    /**
+     * Waits for a segment whose end [requestSegmentEnd] already requested,
+     * then records its microphone/camera outcome. The video latch first
+     * (its thread flushes the muxer), then microphone, then camera — the
+     * pause/stop order, now also safe to run while the next segment is
+     * already capturing on its own drain thread.
+     */
+    private fun awaitSegmentEnd(segment: Segment) {
         // The drain thread signals EOS and flushes the muxer. Ten seconds is
         // several frame times past generous; a slow device should still finish,
         // and a wedged segment is handled below without throwing.
-        //
-        // Keep the microphone running until the video has flushed: it used to
-        // stop at the same instant as the EOS request, while the encoder still
-        // emitted queued frames, leaving the video 100-300 ms longer than the
-        // audio. The join drops audio past the final frame.
         if (!segment.finished.await(SEGMENT_DRAIN_TIMEOUT_S, TimeUnit.SECONDS)) {
             Log.w(TAG, "segment ${segment.index} did not drain in time")
         }
         segment.microphone?.let { microphone ->
-            microphone.requestStop()
             if (!microphone.finished.await(SEGMENT_DRAIN_TIMEOUT_S, TimeUnit.SECONDS)) {
                 Log.w(TAG, "microphone segment ${segment.index} did not drain in time")
             }
@@ -988,8 +1469,9 @@ class ScreenCaptureService : Service() {
             }
             if (!microphone.hasSamples()) notifyMicrophoneUnavailable()
         }
+        // The recorder stop was already requested above, alongside the
+        // microphone stop; here we only await its latch.
         segment.cameraTrack?.let { handle ->
-            CameraBubble.stopTrackSegment(handle)
             val stopped = handle.stopped.await(SEGMENT_DRAIN_TIMEOUT_S, TimeUnit.SECONDS)
             recordCameraTrackOutcome(segment.index, handle, stopped)
         }
@@ -1052,7 +1534,11 @@ class ScreenCaptureService : Service() {
      * [usable] is the snapshot the camera join also used, so both tracks are
      * built from the same segments even if a stalled drain finishes late.
      */
-    private fun joinSegments(target: File, usable: List<Segment>): Boolean {
+    private fun joinSegments(
+        target: File,
+        usable: List<Segment>,
+        originBasePtsUs: Long = -1L,
+    ): Boolean {
         val stalled = synchronized(segments) {
             segments.count { it.sampleCount > 0 && it.finished.count != 0L }
         }
@@ -1068,7 +1554,7 @@ class ScreenCaptureService : Service() {
         var muxerStarted = false
         var writtenSamples = 0
         try {
-            val videoTrack = muxer.addTrack(trackFormat(usable.first().file, "video/"))
+            val videoTrack = muxer.addTrack(trackFormat(usable.first().videoFile(), "video/"))
             val audioSource = usable.firstNotNullOfOrNull { segment ->
                 segment.microphone?.takeIf { it.hasSamples() }
             }
@@ -1085,34 +1571,51 @@ class ScreenCaptureService : Service() {
             var lastVideoSample: ByteArray? = null
             var lastVideoPtsUs = -1L
             var lastVideoFlags = 0
-            if (usable.first().firstVideoMonoUs < 0L) return false
-            timelineBasePtsUs = usable.first().firstVideoMonoUs - usable.first().pauseOffsetMs * 1000L
-            val firstVideoSize = segmentVideoSize(usable.first().file)
+            var lastVideoWasKeyframe = false
+            // Origin preserved from the original Segment 0 when the caller
+            // supplies it (see stopInternalLocked): if Segment 0 was
+            // excluded by the canvas fit, kept segments keep their true
+            // offset from the take start instead of being rebased onto
+            // Segment 1, which would shift every tap by Segment 0's span.
+            if (originBasePtsUs >= 0L) {
+                timelineBasePtsUs = originBasePtsUs
+            } else {
+                if (usable.first().firstVideoMonoUs < 0L) return false
+                timelineBasePtsUs = usable.first().firstVideoMonoUs - usable.first().pauseOffsetMs * 1000L
+            }
+            val firstVideoSize = segmentVideoSize(usable.first().videoFile())
+            val firstVideoKeys = videoFormatKeys(usable.first().videoFile())
             for ((segmentIndex, segment) in usable.withIndex()) {
-                // Belt and braces on top of usableScreenSegments: never feed
-                // samples encoded at a different size into a track declared
-                // at the first segment's size — that corrupts the MP4. All
-                // segments encode at the locked size, so this only fires if
-                // an encoder ever reported something else.
-                val size = segmentVideoSize(segment.file)
-                if (
-                    size != null && firstVideoSize != null &&
+                // Belt and braces on top of the dominant-canvas fit: never
+                // feed samples encoded at a different size — or with a
+                // different codec parameter set — into a track declared
+                // from the first segment's format. That corrupts the MP4:
+                // P-frames would be decoded against the wrong SPS/PPS.
+                // After fitting (and codec normalization when formats
+                // diverged), every segment matches, so this only fires if
+                // a normalization was skipped or failed. Skipping keeps
+                // the survivors' absolute timestamps, so the loss is a gap,
+                // never a shift.
+                val size = segmentVideoSize(segment.videoFile())
+                val keys = videoFormatKeys(segment.videoFile())
+                val formatMismatch = size != null && firstVideoSize != null &&
                     !SegmentCompatibility.dimensionsMatch(
                         size.first, size.second, firstVideoSize.first, firstVideoSize.second,
                     )
-                ) {
+                val codecMismatch = keys != null && firstVideoKeys != null &&
+                    !VideoFormatCompatibility.matches(keys, firstVideoKeys)
+                if (formatMismatch || codecMismatch) {
                     Log.w(
                         TAG,
-                        "segment $segmentIndex is ${size.first}x${size.second}, first " +
-                            "segment is ${firstVideoSize.first}x${firstVideoSize.second}; " +
-                            "skipping its samples",
+                        "segment $segmentIndex video format does not match the first " +
+                            "segment (size=$size keysMatch=${!codecMismatch}); skipping its samples",
                     )
                     continue
                 }
                 val readers = ArrayList<EncodedTrack>()
                 try {
                     readers.add(EncodedTrack(
-                        segment.file, "video/", videoTrack, segment.firstVideoMonoUs, segment.pauseOffsetMs,
+                        segment.videoFile(), "video/", videoTrack, segment.firstVideoMonoUs, segment.pauseOffsetMs,
                     ))
                     if (audioTrack != null) {
                         segment.microphone?.takeIf { it.hasSamples() }?.let { microphone ->
@@ -1164,6 +1667,35 @@ class ScreenCaptureService : Service() {
                                 continue
                             }
                         }
+                        if (track == videoTrack) {
+                            // Hold-fill for a fresh encoder whose first
+                            // frames landed far apart (the take-start
+                            // shape): re-emit the immediately preceding
+                            // frame at the encoder's own static-repeat
+                            // cadence until this sample. VideoHoldFill only
+                            // permits it when that frame is a keyframe, so
+                            // the copy is the same picture (no stale replay)
+                            // and decodes standalone.
+                            val fills = VideoHoldFill.fillTimestampsUs(
+                                lastVideoPtsUs = lastVideoPtsUs,
+                                nextVideoPtsUs = joinedUs,
+                                repeatUs = STATIC_FRAME_REPEAT_US,
+                                lastWasKeyframe = lastVideoWasKeyframe,
+                            )
+                            val fillSample = lastVideoSample
+                            if (fills.isNotEmpty() && fillSample != null) {
+                                val fillBuffer = java.nio.ByteBuffer.wrap(fillSample)
+                                for (fillUs in fills) {
+                                    info.offset = 0
+                                    info.size = fillSample.size
+                                    info.presentationTimeUs = fillUs
+                                    info.flags = lastVideoFlags
+                                    muxer.writeSampleData(track, fillBuffer, info)
+                                    writtenSamples++
+                                    lastOutUs[track] = fillUs
+                                }
+                            }
+                        }
                         info.offset = 0
                         info.size = size
                         info.presentationTimeUs = joinedUs
@@ -1178,9 +1710,29 @@ class ScreenCaptureService : Service() {
                             lastVideoPtsUs = joinedUs
                             segmentLastVideoOutUs = joinedUs
                             lastVideoFlags = info.flags
+                            lastVideoWasKeyframe =
+                                (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                         }
                         lastOutUs[track] = joinedUs
                         reader.extractor.advance()
+                    }
+                    // Boundary continuity, measured on the joined timeline:
+                    // a switch that left dead time between the segments'
+                    // frames warns here instead of shipping silently.
+                    usable.getOrNull(segmentIndex + 1)?.let { next ->
+                        val gapUs = SegmentSwitchTiming.boundaryGapUs(
+                            prevLastFrameMonoUs = segment.lastVideoMonoUs,
+                            prevPauseOffsetMs = segment.pauseOffsetMs,
+                            nextFirstFrameMonoUs = next.firstVideoMonoUs,
+                            nextPauseOffsetMs = next.pauseOffsetMs,
+                        )
+                        if (gapUs > SegmentSwitchTiming.BOUNDARY_GAP_BUDGET_US) {
+                            Log.w(
+                                TAG,
+                                "segment boundary ${segment.index}->${next.index} joined gap " +
+                                    "${gapUs}us exceeds budget ${SegmentSwitchTiming.BOUNDARY_GAP_BUDGET_US}us",
+                            )
+                        }
                     }
                 } finally {
                     readers.forEach { runCatching { it.extractor.release() } }
@@ -1285,6 +1837,63 @@ class ScreenCaptureService : Service() {
     }
 
     /**
+     * Remaps segment-local cursor samples onto the final joined canvas, in
+     * place. Each sample was normalized against the frame of the segment
+     * recording when it was made (telemetry re-locks at every orientation
+     * boundary); its joined-timeline time selects that segment, and
+     * [CaptureGeometry.remapNormalized] applies the same centered fit the
+     * pixels went through — identity on the dominant canvas, pillarbox for
+     * a portrait segment in a landscape take, letterbox for a landscape
+     * segment in a portrait take. Runs only after a successful join, when
+     * [timelineBasePtsUs] is the base the segment times were rebased to.
+     */
+    private fun remapCursorSamples(
+        samples: JSONArray,
+        joinSegments: List<Segment>,
+        dominantCanvas: Pair<Int, Int>?,
+    ) {
+        if (joinSegments.isEmpty() || dominantCanvas == null || timelineBasePtsUs < 0L) return
+        if (joinSegments.all { it.segmentEncodeWidth == dominantCanvas.first && it.segmentEncodeHeight == dominantCanvas.second }) {
+            return
+        }
+        val startsMs = joinSegments.map { segment ->
+            (segment.firstVideoMonoUs - timelineBasePtsUs - segment.pauseOffsetMs * 1000L) / 1000L
+        }
+        val endsMs = joinSegments.mapIndexed { index, segment ->
+            if (segment.endedMonoUs > 0L) {
+                (segment.endedMonoUs - timelineBasePtsUs - segment.pauseOffsetMs * 1000L) / 1000L
+            } else {
+                joinSegments.getOrNull(index + 1)?.let { next ->
+                    (next.firstVideoMonoUs - timelineBasePtsUs - next.pauseOffsetMs * 1000L) / 1000L
+                } ?: Long.MAX_VALUE
+            }
+        }
+        for (index in 0 until samples.length()) {
+            val sample = samples.optJSONObject(index) ?: continue
+            val segmentIndex = CaptureGeometry.segmentIndexForTime(
+                sample.optLong("timeMs", 0L), startsMs, endsMs,
+            )
+            if (segmentIndex < 0) continue
+            val segment = joinSegments[segmentIndex]
+            val mapped = CaptureGeometry.remapNormalized(
+                cx = sample.optDouble("cx", Double.NaN),
+                cy = sample.optDouble("cy", Double.NaN),
+                targetWidth = sample.optDouble("targetWidth", 0.0),
+                targetHeight = sample.optDouble("targetHeight", 0.0),
+                sourceWidth = segment.segmentEncodeWidth,
+                sourceHeight = segment.segmentEncodeHeight,
+                canvasWidth = dominantCanvas.first,
+                canvasHeight = dominantCanvas.second,
+            )
+            if (mapped.cx.isFinite()) sample.put("cx", mapped.cx)
+            if (mapped.cy.isFinite()) sample.put("cy", mapped.cy)
+            if (sample.has("targetWidth")) sample.put("targetWidth", mapped.targetWidth)
+            if (sample.has("targetHeight")) sample.put("targetHeight", mapped.targetHeight)
+        }
+        Log.i(TAG, "cursor samples remapped onto ${dominantCanvas.first}x${dominantCanvas.second} canvas")
+    }
+
+    /**
      * The cursor sidecar, beside the video at `<video>.cursor.json`.
      *
      * This is the same shape the bridge writes (`{version, samples}`) and the
@@ -1292,7 +1901,13 @@ class ScreenCaptureService : Service() {
      * the renderer because the samples only exist natively, and because the
      * editor asks for them before anything else has had a chance to save.
      */
-    private fun writeSidecar(video: File, samples: JSONArray): Boolean {
+    private fun writeSidecar(
+        video: File,
+        samples: JSONArray,
+        joinSegments: List<Segment> = emptyList(),
+        dominantCanvas: Pair<Int, Int>? = null,
+    ): Boolean {
+        remapCursorSamples(samples, joinSegments, dominantCanvas)
         val body = JSONObject().apply {
             put("version", 1)
             put("samples", samples)
@@ -1330,22 +1945,15 @@ class ScreenCaptureService : Service() {
             ) {
                 return@filter false
             }
-            // A segment whose track is not the locked encode size cannot
-            // contribute to the joined file (see SegmentCompatibility) and
-            // must not shift the camera join's slot alignment either, so it
-            // is excluded here, where both joins share the snapshot.
+            // Any readable size may contribute now: orientation segments
+            // encode at their own size and the stop path fits minority
+            // segments onto the dominant canvas (transcode) before the
+            // sample-copy join. Only a segment with no readable video
+            // track is excluded here, where both joins share the snapshot
+            // (a dropped segment must not shift camera slot alignment).
             val size = segmentVideoSize(segment.file)
             if (size == null) {
                 Log.w(TAG, "segment ${segment.index} has no readable video track; excluding from join")
-                false
-            } else if (
-                !SegmentCompatibility.dimensionsMatch(size.first, size.second, encodeWidth, encodeHeight)
-            ) {
-                Log.w(
-                    TAG,
-                    "segment ${segment.index} is ${size.first}x${size.second}, not locked " +
-                        "${encodeWidth}x$encodeHeight; excluding from join",
-                )
                 false
             } else {
                 true
@@ -1360,6 +1968,208 @@ class ScreenCaptureService : Service() {
     }.getOrNull()
 
     /**
+     * Full-format keys of [file]'s first video track (mime, size, color
+     * standard/transfer/range, profile/level, csd-0/1/2 as hex), or null
+     * when unreadable. Sample-copy joins compare these via
+     * [VideoFormatCompatibility] before mixing samples under one track.
+     */
+    private fun videoFormatKeys(file: File): VideoFormatCompatibility.Keys? = runCatching {
+        val format = trackFormat(file, "video/")
+        fun formatInt(key: String): Int =
+            if (format.containsKey(key)) format.getInteger(key) else 0
+        fun csdHex(key: String): String? = format.getByteBuffer(key)?.let { buffer ->
+            val duplicate = buffer.duplicate()
+            val bytes = ByteArray(duplicate.remaining())
+            duplicate.get(bytes)
+            bytes.joinToString("") { byte -> "%02x".format(byte) }
+        }
+        VideoFormatCompatibility.Keys(
+            mime = format.getString(MediaFormat.KEY_MIME),
+            width = formatInt(MediaFormat.KEY_WIDTH),
+            height = formatInt(MediaFormat.KEY_HEIGHT),
+            colorStandard = formatInt(MediaFormat.KEY_COLOR_STANDARD),
+            colorTransfer = formatInt(MediaFormat.KEY_COLOR_TRANSFER),
+            colorRange = formatInt(MediaFormat.KEY_COLOR_RANGE),
+            profile = formatInt(MediaFormat.KEY_PROFILE),
+            level = formatInt(MediaFormat.KEY_LEVEL),
+            csd0Hex = csdHex("csd-0"),
+            csd1Hex = csdHex("csd-1"),
+            csd2Hex = csdHex("csd-2"),
+        )
+    }.getOrNull()
+
+    /**
+     * The joined take's canvas from the usable segments' actual encoded
+     * sizes and active durations (see [CaptureGeometry.dominantCanvas]).
+     */
+    private fun dominantCanvasFor(usable: List<Segment>): Pair<Int, Int>? =
+        CaptureGeometry.dominantCanvas(
+            usable.map { segment ->
+                val size = segmentVideoSize(segment.file)
+                    ?: (segment.segmentEncodeWidth to segment.segmentEncodeHeight)
+                CaptureGeometry.SegmentCanvas(size.first, size.second, segment.activeDurationMs())
+            },
+        )
+
+    /**
+     * Records a stop-time transcode failure that means the disk filled up:
+     * the segment is still excluded (its pixels cannot be fitted), but the
+     * error is kept on the segment and on [transcodeFitError] so finalize
+     * surfaces the honest storage message instead of a silently shortened
+     * take. Other failures stay ordinary exclusions.
+     */
+    private fun recordFitFailure(segment: Segment, error: Throwable) {
+        if (CaptureStoragePreflight.isNoSpaceError(error)) {
+            if (segment.failureError == null) segment.failureError = error
+            if (transcodeFitError == null) transcodeFitError = error
+        }
+    }
+
+    /**
+     * Fits every usable segment onto [canvas] for the sample-copy join:
+     * segments already at the canvas size pass through untouched (the fast
+     * path, bit-exact), and each minority-orientation segment is transcoded
+     * once onto the canvas (its microphone audio lives in a sibling file
+     * the join muxes separately, so the transcode stays video-only). A
+     * segment whose transcode fails is excluded from *both* joins — the
+     * camera parts follow the same kept list — rather than failing a take
+     * whose dominant content is intact; a full-disk failure is recorded
+     * via [recordFitFailure] so it surfaces honestly at finalize.
+     *
+     * Fitting fixes dimensions, not codec parameter sets: a transcoded
+     * minority segment can carry a different SPS/PPS profile than the raw
+     * dominant segments it is copied alongside, and mixing parameter sets
+     * under one track header corrupts the MP4. So when the kept segments'
+     * full video formats ([VideoFormatCompatibility]) diverge, every kept
+     * segment is re-encoded once through [RecordingTranscoder] onto the
+     * canvas — one encoder, one settings parity — and any survivor still
+     * mismatching the first kept segment is excluded rather than copied.
+     */
+    private fun fitSegmentsToCanvas(usable: List<Segment>, canvas: Pair<Int, Int>): List<Segment> {
+        val kept = ArrayList<Segment>(usable.size)
+        for (segment in usable) {
+            val size = segmentVideoSize(segment.file)
+                ?: (segment.segmentEncodeWidth to segment.segmentEncodeHeight)
+            if (
+                SegmentCompatibility.dimensionsMatch(
+                    size.first, size.second, canvas.first, canvas.second,
+                )
+            ) {
+                kept.add(segment)
+                continue
+            }
+            val canvasFile = File(segmentDir, "segment-${segment.index}-canvas.mp4")
+            canvasFile.delete()
+            try {
+                Log.i(
+                    TAG,
+                    "fitting segment ${segment.index} (${size.first}x${size.second}) onto " +
+                        "dominant canvas ${canvas.first}x${canvas.second}",
+                )
+                RecordingTranscoder.transcodeToCanvas(
+                    context = this,
+                    input = segment.file,
+                    output = canvasFile,
+                    width = canvas.first,
+                    height = canvas.second,
+                )
+                val fittedSize = segmentVideoSize(canvasFile)
+                if (
+                    fittedSize == null ||
+                    !SegmentCompatibility.dimensionsMatch(
+                        fittedSize.first, fittedSize.second, canvas.first, canvas.second,
+                    )
+                ) {
+                    throw IllegalStateException("fitted segment is ${fittedSize}, not the canvas")
+                }
+                segment.joinFileOverride = canvasFile
+                kept.add(segment)
+            } catch (error: Throwable) {
+                Log.w(
+                    TAG,
+                    "segment ${segment.index} could not be fitted onto the dominant canvas; " +
+                        "excluding it from the join",
+                    error,
+                )
+                recordFitFailure(segment, error)
+                canvasFile.delete()
+            }
+        }
+        return normalizeSegmentFormats(kept, canvas)
+    }
+
+    /**
+     * Codec-parameter-set normalization for the sample-copy join (see
+     * [fitSegmentsToCanvas]): when kept segments disagree on the full
+     * video format, re-encode every kept segment through
+     * [RecordingTranscoder] onto [canvas] so the survivors share one
+     * encoder's SPS/PPS. Segments that still mismatch the first survivor
+     * (or fail to re-encode) are excluded; full-disk failures are recorded
+     * via [recordFitFailure].
+     */
+    private fun normalizeSegmentFormats(
+        kept: List<Segment>,
+        canvas: Pair<Int, Int>,
+    ): List<Segment> {
+        if (kept.size <= 1) return kept
+        val reference = videoFormatKeys(kept.first().videoFile()) ?: return kept
+        val diverged = kept.any { segment ->
+            val keys = videoFormatKeys(segment.videoFile())
+            keys != null && !VideoFormatCompatibility.matches(keys, reference)
+        }
+        if (!diverged) return kept
+        Log.i(
+            TAG,
+            "segment video formats diverge; re-encoding ${kept.size} segment(s) onto " +
+                "${canvas.first}x${canvas.second} for a uniform codec parameter set",
+        )
+        val normalized = ArrayList<Segment>(kept.size)
+        for (segment in kept) {
+            val normalizedFile = File(segmentDir, "segment-${segment.index}-normalized.mp4")
+            normalizedFile.delete()
+            try {
+                RecordingTranscoder.transcodeToCanvas(
+                    context = this,
+                    input = segment.file,
+                    output = normalizedFile,
+                    width = canvas.first,
+                    height = canvas.second,
+                )
+                if (segmentVideoSize(normalizedFile) == null) {
+                    throw IllegalStateException("normalized segment ${segment.index} is unreadable")
+                }
+                segment.joinFileOverride = normalizedFile
+                normalized.add(segment)
+            } catch (error: Throwable) {
+                Log.w(
+                    TAG,
+                    "segment ${segment.index} could not be normalized to the join codec; " +
+                        "excluding it from the join",
+                    error,
+                )
+                recordFitFailure(segment, error)
+                normalizedFile.delete()
+            }
+        }
+        // Final guard: survivors must all match the first survivor's full
+        // format, or the sample-copy join would mix parameter sets.
+        val survivorReference = normalized.firstOrNull()?.let { videoFormatKeys(it.videoFile()) }
+            ?: return normalized
+        return normalized.filter { segment ->
+            val keys = videoFormatKeys(segment.videoFile())
+            val matches = keys == null || VideoFormatCompatibility.matches(keys, survivorReference)
+            if (!matches) {
+                Log.w(
+                    TAG,
+                    "segment ${segment.index} still mismatches the normalized join format; " +
+                        "excluding it from the join",
+                )
+            }
+            matches
+        }
+    }
+
+    /**
      * When the webcam track starts on the joined screen timeline, in ms, or `0`
      * with no usable camera part.
      *
@@ -1369,34 +2179,89 @@ class ScreenCaptureService : Service() {
      * segments later. The screen base keeps the segment's pause offset so the
      * value matches the instant joinSegments() rebases the screen track to.
      */
-    private fun cameraTrackOffsetMs(usable: List<Segment>): Long {
+    private fun cameraTrackOffsetMs(
+        usable: List<Segment>,
+        originBasePtsUs: Long = -1L,
+    ): Long {
         val base = usable.firstOrNull() ?: return 0L
         val cameraStartUs = usable.asSequence()
             .mapNotNull { it.cameraTrack }
             .firstOrNull { !it.failed && it.startedMonoUs >= 0L }
             ?.startedMonoUs ?: return 0L
-        val screenBaseUs = if (base.firstVideoMonoUs >= 0L) base.firstVideoMonoUs else base.startedMonoUs
-        val timelineBaseUs = screenBaseUs - base.pauseOffsetMs * 1000L
+        // Same preserved origin as the screen join: when Segment 0 was
+        // excluded by the canvas fit, the webcam offset must still be
+        // measured from the take's true start, not from Segment 1.
+        val timelineBaseUs = if (originBasePtsUs >= 0L) {
+            originBasePtsUs
+        } else {
+            val screenBaseUs = if (base.firstVideoMonoUs >= 0L) base.firstVideoMonoUs else base.startedMonoUs
+            screenBaseUs - base.pauseOffsetMs * 1000L
+        }
         return (cameraStartUs - timelineBaseUs) / 1000L
     }
 
+    /** One usable camera part for [joinCameraSegments], with its join slot. */
+    private inner class CameraJoinPart(
+        val segment: Segment,
+        val handle: CameraBubble.TrackHandle,
+        val width: Int,
+        val height: Int,
+        val hint: Int,
+        val durationMs: Long,
+    ) {
+        /** File the join reads samples from (the original, or its canvas fit). */
+        var joinFile: File = handle.file
+
+        /** False when this part could not be fitted/normalized; its slot is kept. */
+        var included: Boolean = true
+    }
+
+    /** Container duration of a camera part in ms, or [fallbackMs] when unreadable. */
+    private fun cameraPartDurationMs(file: File, fallbackMs: Long): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.path)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?: fallbackMs
+        } catch (error: Throwable) {
+            Log.w(TAG, "cannot read camera part duration for ${file.name}", error)
+            fallbackMs
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     /**
-     * Joins the per-segment camera MP4s into `<take>-webcam.mp4` by copying
-     * samples (no re-encode), rebasing each segment after the previous one.
-     * Pause gaps are removed the same way the screen join removes them, so
-     * the two tracks stay aligned segment-for-segment.
+     * Joins the per-segment camera MP4s into `<take>-webcam.mp4`, rebasing
+     * each part onto its own slot of the joined timeline. Pause gaps are
+     * removed the same way the screen join removes them, so the two tracks
+     * stay aligned segment-for-segment.
      *
-     * A segment without a usable camera part is skipped and the next part is
-     * appended directly; the sidecar offset can only place the track's start,
-     * so a camera gap in the middle of a take would compress what follows. That
-     * is a limit of the one-offset contract, not of this join.
+     * One joined file has one track size, one orientation hint and one
+     * codec parameter set. The dominant canvas (size + hint) is picked by
+     * longest total active camera duration, mirroring the screen track's
+     * [CaptureGeometry.dominantCanvas] — not by whichever part recorded
+     * first. Parts matching it are sample-copied; minority parts (a
+     * different size, or a different hint after a mid-take rotation) are
+     * transcoded onto the dominant canvas by [RecordingTranscoder] instead
+     * of being dropped, and if the fitted parts' full video formats still
+     * diverge they are all re-encoded through the one transcoder factory.
+     * A part that cannot be fitted at all keeps its timeline slot (later
+     * parts stay in sync; the sidecar offset can only place the track's
+     * start) instead of collapsing what follows onto it. A full disk
+     * during a transcode propagates: the caller already surfaces that as
+     * the storage notice.
      *
-     * [usableScreen] is the segment snapshot [usableScreenSegments] returned
-     * before the screen join ran (that join clears and deletes the segments).
+     * [usableScreen] is the kept-segment snapshot the screen join uses
+     * (that join clears and deletes the segments), so camera slots follow
+     * exactly the segments the screen join keeps.
      */
     private fun joinCameraSegments(target: File, usableScreen: List<Segment>): Boolean {
         val parts = usableScreen.mapNotNull { it.cameraTrack }
-        val usableHandles = parts.mapNotNull { handle ->
+        val usableParts = usableScreen.mapNotNull { segment ->
+            val handle = segment.cameraTrack ?: return@mapNotNull null
             if (handle.failed || handle.startedMonoUs < 0L) return@mapNotNull null
             val file = handle.file
             if (!file.isFile || file.length() <= 0L) return@mapNotNull null
@@ -1408,48 +2273,17 @@ class ScreenCaptureService : Service() {
                 Log.w(TAG, "camera segment ${file.name} never finalized; skipping it")
                 return@mapNotNull null
             }
-            handle
+            val size = segmentVideoSize(file) ?: (handle.videoWidth to handle.videoHeight)
+            CameraJoinPart(
+                segment = segment,
+                handle = handle,
+                width = size.first,
+                height = size.second,
+                hint = handle.orientationHint,
+                durationMs = cameraPartDurationMs(file, segment.activeDurationMs()),
+            )
         }
-        // One joined file has one track size and one orientation hint. A
-        // part recorded after a mid-pause rotation carries a different hint
-        // (its raw frames turned with the device); muxing it under the first
-        // part's hint would play it sideways, so only parts matching the
-        // first usable part's size + hint are joined and the rest are
-        // dropped (logged). The extractor size is authoritative; the handle
-        // fields are the fallback. Dropping compresses the camera timeline
-        // exactly like the existing missing-part case above.
-        val reference = usableHandles.firstOrNull()
-        val compatibleHandles = if (reference == null) {
-            emptyList()
-        } else {
-            val referenceSize = segmentVideoSize(reference.file)
-            val referenceWidth = referenceSize?.first ?: reference.videoWidth
-            val referenceHeight = referenceSize?.second ?: reference.videoHeight
-            usableHandles.filter { handle ->
-                val size = segmentVideoSize(handle.file)
-                    ?: (handle.videoWidth to handle.videoHeight)
-                val compatible = CameraOrientation.compatibleForJoin(
-                    referenceHint = reference.orientationHint,
-                    referenceWidth = referenceWidth,
-                    referenceHeight = referenceHeight,
-                    otherHint = handle.orientationHint,
-                    otherWidth = size.first,
-                    otherHeight = size.second,
-                )
-                if (!compatible) {
-                    Log.w(
-                        TAG,
-                        "camera segment ${handle.file.name} is ${size.first}x${size.second} " +
-                            "hint=${handle.orientationHint}; first usable part is " +
-                            "${referenceWidth}x$referenceHeight hint=${reference.orientationHint}; " +
-                            "dropping it from the join",
-                    )
-                }
-                compatible
-            }
-        }
-        val usable = compatibleHandles.map { it.file }
-        if (usable.isEmpty()) {
+        if (usableParts.isEmpty()) {
             Log.w(
                 TAG,
                 if (parts.isEmpty()) {
@@ -1461,9 +2295,78 @@ class ScreenCaptureService : Service() {
             return false
         }
         target.parentFile?.mkdirs()
-        if (usable.size == 1) {
-            usable.first().copyTo(target, overwrite = true)
+        if (usableParts.size == 1) {
+            // Single part: a plain copy keeps its own hint/size metadata.
+            usableParts.first().handle.file.copyTo(target, overwrite = true)
             return target.length() > 0L
+        }
+        // Dominant camera canvas by total active duration (size + hint
+        // grouped, so a rotated minority cannot win on raw size alone).
+        val dominant = CaptureGeometry.dominantCameraCanvas(
+            usableParts.map { part ->
+                CaptureGeometry.CameraSegmentCanvas(
+                    part.width, part.height, part.hint, part.durationMs,
+                )
+            },
+        ) ?: usableParts.first().let {
+            CaptureGeometry.DominantCameraCanvas(it.width, it.height, it.hint)
+        }
+        // Fit minority parts onto the dominant canvas; matching parts are
+        // copied as-is. A failed fit excludes the part but keeps its slot.
+        for (part in usableParts) {
+            if (
+                part.width == dominant.width && part.height == dominant.height &&
+                part.hint == dominant.orientationHintDegrees
+            ) {
+                continue
+            }
+            val canvasFile = File(segmentDir, "webcam-${part.segment.index}-canvas.mp4")
+            canvasFile.delete()
+            try {
+                Log.i(
+                    TAG,
+                    "fitting camera segment ${part.segment.index} " +
+                        "(${part.width}x${part.height} hint=${part.hint}) onto dominant " +
+                        "camera canvas ${dominant.width}x${dominant.height} " +
+                        "hint=${dominant.orientationHintDegrees}",
+                )
+                RecordingTranscoder.transcodeToCanvas(
+                    context = this,
+                    input = part.handle.file,
+                    output = canvasFile,
+                    width = dominant.width,
+                    height = dominant.height,
+                )
+                val fittedSize = segmentVideoSize(canvasFile)
+                if (
+                    fittedSize == null ||
+                    !SegmentCompatibility.dimensionsMatch(
+                        fittedSize.first, fittedSize.second, dominant.width, dominant.height,
+                    )
+                ) {
+                    throw IllegalStateException("fitted camera part is ${fittedSize}, not the canvas")
+                }
+                part.joinFile = canvasFile
+            } catch (error: Throwable) {
+                // A full disk must surface as the storage verdict, not as a
+                // silently missing camera segment: propagate it to the
+                // caller's cameraJoinError classification.
+                if (CaptureStoragePreflight.isNoSpaceError(error)) throw error
+                Log.w(
+                    TAG,
+                    "camera segment ${part.segment.index} could not be fitted onto the " +
+                        "dominant camera canvas; keeping its timeline slot empty",
+                    error,
+                )
+                part.included = false
+                canvasFile.delete()
+            }
+        }
+        normalizeCameraPartFormats(usableParts, dominant)
+        val includedParts = usableParts.filter { it.included }
+        if (includedParts.isEmpty()) {
+            Log.w(TAG, "camera enabled: ${usableParts.size} camera part(s), none could be joined")
+            return false
         }
         val muxer = MediaMuxer(target.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         val buffer = java.nio.ByteBuffer.allocateDirect(MAX_SAMPLE_BYTES)
@@ -1471,50 +2374,61 @@ class ScreenCaptureService : Service() {
         var muxerStarted = false
         var written = 0
         try {
-            val track = muxer.addTrack(trackFormat(usable.first(), "video/"))
+            val track = muxer.addTrack(trackFormat(includedParts.first().joinFile, "video/"))
             // MediaMuxer does not carry the input file's rotation metadata
             // through a re-mux; without this a pause/resume take played the
             // camera sideways even though each segment was written with 90.
-            muxer.setOrientationHint(compatibleHandles.first().orientationHint)
+            muxer.setOrientationHint(dominant.orientationHintDegrees)
             muxer.start()
             muxerStarted = true
-            var offsetUs = 0L
+            var slotOffsetUs = 0L
             var lastOutUs = -1L
-            for (file in usable) {
-                val extractor = MediaExtractor()
-                try {
-                    extractor.setDataSource(file.path)
-                    val sourceTrack = (0 until extractor.trackCount).first { index ->
-                        extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
-                            ?.startsWith("video/") == true
+            for (part in usableParts) {
+                val partSlotUs = slotOffsetUs
+                // Default span: the part's probed duration. Excluded parts
+                // still advance the slot by it, so what follows never
+                // collapses onto the gap.
+                var spanUs = part.durationMs.coerceAtLeast(0L) * 1000L
+                if (part.included) {
+                    val extractor = MediaExtractor()
+                    try {
+                        extractor.setDataSource(part.joinFile.path)
+                        val sourceTrack = (0 until extractor.trackCount).first { index ->
+                            extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                                ?.startsWith("video/") == true
+                        }
+                        extractor.selectTrack(sourceTrack)
+                        var segmentFirstUs = -1L
+                        var segmentLastUs = -1L
+                        while (true) {
+                            val sampleTime = extractor.sampleTime
+                            if (sampleTime < 0L) break
+                            if (segmentFirstUs < 0L) segmentFirstUs = sampleTime
+                            segmentLastUs = sampleTime
+                            buffer.clear()
+                            val size = extractor.readSampleData(buffer, 0)
+                            if (size < 0) break
+                            val ptsUs = maxOf(
+                                partSlotUs + (sampleTime - segmentFirstUs),
+                                lastOutUs + 1L,
+                            )
+                            info.offset = 0
+                            info.size = size
+                            info.presentationTimeUs = ptsUs
+                            info.flags = extractor.sampleFlags
+                            muxer.writeSampleData(track, buffer, info)
+                            lastOutUs = ptsUs
+                            written++
+                            extractor.advance()
+                        }
+                        if (segmentLastUs >= segmentFirstUs && segmentFirstUs >= 0L) {
+                            spanUs = segmentLastUs - segmentFirstUs
+                        }
+                    } finally {
+                        extractor.release()
                     }
-                    extractor.selectTrack(sourceTrack)
-                    var segmentFirstUs = -1L
-                    var segmentLastUs = -1L
-                    while (true) {
-                        val sampleTime = extractor.sampleTime
-                        if (sampleTime < 0L) break
-                        if (segmentFirstUs < 0L) segmentFirstUs = sampleTime
-                        segmentLastUs = sampleTime
-                        buffer.clear()
-                        val size = extractor.readSampleData(buffer, 0)
-                        if (size < 0) break
-                        val ptsUs = maxOf(offsetUs + (sampleTime - segmentFirstUs), lastOutUs + 1L)
-                        info.offset = 0
-                        info.size = size
-                        info.presentationTimeUs = ptsUs
-                        info.flags = extractor.sampleFlags
-                        muxer.writeSampleData(track, buffer, info)
-                        lastOutUs = ptsUs
-                        written++
-                        extractor.advance()
-                    }
-                    if (segmentLastUs >= segmentFirstUs && segmentFirstUs >= 0L) {
-                        offsetUs += (segmentLastUs - segmentFirstUs) + 33_333L
-                    }
-                } finally {
-                    extractor.release()
                 }
+                slotOffsetUs = partSlotUs + spanUs + 33_333L
             }
             muxer.stop()
             muxerStarted = false
@@ -1523,6 +2437,74 @@ class ScreenCaptureService : Service() {
             runCatching { muxer.release() }
         }
         return written > 0 && target.length() > 0L
+    }
+
+    /**
+     * Codec-parameter-set normalization for the camera join (see
+     * [joinCameraSegments]): when included parts disagree on the full
+     * video format (e.g. a transcoded minority part next to raw dominant
+     * parts), re-encode every included part through [RecordingTranscoder]
+     * onto the dominant canvas. Full-disk failures propagate; other
+     * failures exclude the part but keep its slot.
+     */
+    private fun normalizeCameraPartFormats(
+        parts: List<CameraJoinPart>,
+        dominant: CaptureGeometry.DominantCameraCanvas,
+    ) {
+        val included = parts.filter { it.included }
+        if (included.size <= 1) return
+        val reference = videoFormatKeys(included.first().joinFile) ?: return
+        val diverged = included.any { part ->
+            val keys = videoFormatKeys(part.joinFile)
+            keys != null && !VideoFormatCompatibility.matches(keys, reference)
+        }
+        if (!diverged) return
+        Log.i(
+            TAG,
+            "camera part formats diverge; re-encoding ${included.size} part(s) onto " +
+                "${dominant.width}x${dominant.height} for a uniform codec parameter set",
+        )
+        for (part in included) {
+            val normalizedFile = File(segmentDir, "webcam-${part.segment.index}-normalized.mp4")
+            normalizedFile.delete()
+            try {
+                RecordingTranscoder.transcodeToCanvas(
+                    context = this,
+                    input = part.handle.file,
+                    output = normalizedFile,
+                    width = dominant.width,
+                    height = dominant.height,
+                )
+                if (segmentVideoSize(normalizedFile) == null) {
+                    throw IllegalStateException("normalized camera part ${part.segment.index} is unreadable")
+                }
+                part.joinFile = normalizedFile
+            } catch (error: Throwable) {
+                if (CaptureStoragePreflight.isNoSpaceError(error)) throw error
+                Log.w(
+                    TAG,
+                    "camera segment ${part.segment.index} could not be normalized; " +
+                        "keeping its timeline slot empty",
+                    error,
+                )
+                part.included = false
+                normalizedFile.delete()
+            }
+        }
+        val survivors = parts.filter { it.included }
+        val survivorReference = survivors.firstOrNull()?.let { videoFormatKeys(it.joinFile) }
+            ?: return
+        for (part in survivors) {
+            val keys = videoFormatKeys(part.joinFile)
+            if (keys != null && !VideoFormatCompatibility.matches(keys, survivorReference)) {
+                Log.w(
+                    TAG,
+                    "camera segment ${part.segment.index} still mismatches the normalized " +
+                        "join format; keeping its timeline slot empty",
+                )
+                part.included = false
+            }
+        }
     }
 
     /**
@@ -1560,7 +2542,13 @@ class ScreenCaptureService : Service() {
      * size are approximations of the setup bubble — the editor owns the
      * final placement and can move everything afterwards.
      */
-    private fun writeCameraSidecar(video: File, webcam: File, offsetMs: Long) {
+    private fun writeCameraSidecar(
+        video: File,
+        webcam: File,
+        offsetMs: Long,
+        displayWidth: Int = width,
+        displayHeight: Int = height,
+    ) {
         try {
             val store = SettingsStore(this)
             val shape = CameraBubble.Shape.fromName(store.preferredCameraShape())
@@ -1568,8 +2556,8 @@ class ScreenCaptureService : Service() {
             val bubbleW = shape.widthDp * density
             val bubbleH = shape.heightDp * density
             val center = store.cameraCenter()
-            val displayW = width.coerceAtLeast(1)
-            val displayH = height.coerceAtLeast(1)
+            val displayW = displayWidth.coerceAtLeast(1)
+            val displayH = displayHeight.coerceAtLeast(1)
             val marginPx = 12f * density
             fun axis(centerPx: Float, displaySize: Int, bubbleSize: Float): Double {
                 val available = (displaySize - bubbleSize - 2f * marginPx).coerceAtLeast(1f)
@@ -1607,8 +2595,36 @@ class ScreenCaptureService : Service() {
     // Encoding
     // ------------------------------------------------------------------ //
 
-    private inner class Segment(val index: Int, val pauseOffsetMs: Long) {
+    private inner class Segment(
+        val index: Int,
+        val pauseOffsetMs: Long,
+        /** Encoded size this segment was recorded at (its canvas). */
+        val segmentEncodeWidth: Int,
+        val segmentEncodeHeight: Int,
+        /** Raw display size this segment was recorded in. */
+        val segmentRawWidth: Int,
+        val segmentRawHeight: Int,
+    ) {
         val file = File(segmentDir, "segment-$index.mp4")
+
+        /**
+         * Minority-orientation segments are transcoded onto the dominant
+         * canvas at stop; the join then reads this file instead of [file]
+         * (the original stays untouched until scratch cleanup).
+         */
+        @Volatile
+        var joinFileOverride: File? = null
+
+        fun videoFile(): File = joinFileOverride ?: file
+
+        /** Active recorded time of this segment (paused spans are other segments). */
+        fun activeDurationMs(): Long {
+            val endUs = endedMonoUs
+            if (endUs <= 0L) return 0L
+            val startUs = if (firstVideoMonoUs >= 0L) firstVideoMonoUs else startedMonoUs
+            if (startUs <= 0L) return 0L
+            return ((endUs - startUs).coerceAtLeast(0L) + 500L) / 1000L
+        }
 
         lateinit var codec: MediaCodec
         lateinit var surface: Surface
@@ -1629,6 +2645,10 @@ class ScreenCaptureService : Service() {
 
         @Volatile
         var firstVideoMonoUs = -1L
+
+        /** Mono instant of the most recently drained frame (-1 until the first). */
+        @Volatile
+        var lastVideoMonoUs = -1L
 
         @Volatile
         var videoPtsToMonoOffsetUs = 0L
@@ -1697,21 +2717,23 @@ class ScreenCaptureService : Service() {
     private fun encoderFormat(
         capabilities: MediaCodecInfo.VideoCapabilities?,
         includeRepeatAfter: Boolean,
+        segmentWidth: Int = encodeWidth,
+        segmentHeight: Int = encodeHeight,
     ): MediaFormat = MediaFormat.createVideoFormat(
         MediaFormat.MIMETYPE_VIDEO_AVC,
-        encodeWidth,
-        encodeHeight,
+        segmentWidth,
+        segmentHeight,
     ).apply {
         setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
         )
-        val rawBitrate = bitrate(encodeWidth, encodeHeight)
+        val rawBitrate = bitrate(segmentWidth, segmentHeight)
         val clampedBitrate = capabilities?.bitrateRange?.let { range ->
             rawBitrate.coerceIn(range.lower, range.upper)
         } ?: rawBitrate
         val maxFps = capabilities?.let { caps ->
-            runCatching { caps.getSupportedFrameRatesFor(encodeWidth, encodeHeight).upper.toInt() }.getOrNull()
+            runCatching { caps.getSupportedFrameRatesFor(segmentWidth, segmentHeight).upper.toInt() }.getOrNull()
         } ?: TARGET_FRAME_RATE
         val configuredFps = maxFps.coerceIn(24, TARGET_FRAME_RATE)
         setInteger(MediaFormat.KEY_BIT_RATE, clampedBitrate)
@@ -1739,13 +2761,13 @@ class ScreenCaptureService : Service() {
         return scaled.toInt()
     }
 
-    private fun configureVideoEncoder(codec: MediaCodec) {
+    private fun configureVideoEncoder(codec: MediaCodec, segmentWidth: Int, segmentHeight: Int) {
         val capabilities = runCatching {
             codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
         }.getOrNull() ?: findAvcVideoCapabilities()
         try {
             codec.configure(
-                encoderFormat(capabilities, includeRepeatAfter = true),
+                encoderFormat(capabilities, includeRepeatAfter = true, segmentWidth, segmentHeight),
                 null,
                 null,
                 MediaCodec.CONFIGURE_FLAG_ENCODE,
@@ -1753,7 +2775,7 @@ class ScreenCaptureService : Service() {
         } catch (error: Throwable) {
             Log.w(TAG, "retrying encoder configure without KEY_REPEAT_PREVIOUS_FRAME_AFTER", error)
             codec.configure(
-                encoderFormat(capabilities, includeRepeatAfter = false),
+                encoderFormat(capabilities, includeRepeatAfter = false, segmentWidth, segmentHeight),
                 null,
                 null,
                 MediaCodec.CONFIGURE_FLAG_ENCODE,
@@ -1761,83 +2783,196 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun startSegment(pauseOffsetMs: Long): Segment? {
+    /**
+     * Builds (but does not bind) one segment's encoder: create, configure,
+     * input surface, muxer, start. Nothing here touches the virtual display,
+     * the segment list, or the microphone/camera, so a rotation can prepare
+     * the next segment while the current one is still capturing — encoder
+     * creation latency then overlaps live recording instead of sitting in
+     * the boundary gap. A failure cleans up only its own half-built encoder
+     * and returns null; the live segment, if any, is untouched (a device
+     * that refuses a second encoder instance while the first runs fails
+     * here, and the caller falls back to ending the old segment first).
+     */
+    private fun prepareSegment(
+        pauseOffsetMs: Long,
+        encodeWidth: Int = currentEncodeWidth,
+        encodeHeight: Int = currentEncodeHeight,
+        rawWidth: Int = currentRawWidth,
+        rawHeight: Int = currentRawHeight,
+    ): Segment? {
         // A stale error from an earlier segment must not classify this one.
         segmentStartError = null
         val index = synchronized(segments) { segments.size }
-        val segment = Segment(index, pauseOffsetMs)
+        val segment = Segment(
+            index = index,
+            pauseOffsetMs = pauseOffsetMs,
+            segmentEncodeWidth = encodeWidth,
+            segmentEncodeHeight = encodeHeight,
+            segmentRawWidth = rawWidth,
+            segmentRawHeight = rawHeight,
+        )
         segment.file.delete()
         segment.file.parentFile?.mkdirs()
 
         return try {
             val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            configureVideoEncoder(codec)
-            val surface = codec.createInputSurface()
-            val muxer = MediaMuxer(segment.file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            // Recorded on the segment immediately so the failure cleanup
+            // below releases whatever was created, even mid-sequence.
             segment.codec = codec
+            configureVideoEncoder(codec, encodeWidth, encodeHeight)
+            val surface = codec.createInputSurface()
             segment.surface = surface
+            val muxer = MediaMuxer(segment.file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             segment.muxer = muxer
             codec.start()
-
-            val display = virtualDisplay ?: throw IllegalStateException("VirtualDisplay is gone")
-            display.surface = surface
-            segment.startedMonoUs = System.nanoTime() / 1000L
-
-            if (microphoneEnabled) {
-                segment.microphone = try {
-                    MicrophoneCapture.start(File(segmentDir, "microphone-$index.m4a"))
-                } catch (error: Throwable) {
-                    Log.w(TAG, "could not start the microphone", error)
-                    microphoneEnabled = false
-                    notifyMicrophoneUnavailable()
-                    null
-                }
-            }
-            if (cameraEnabled) {
-                if (cameraTrackFailures < MAX_CAMERA_TRACK_FAILURES) {
-                    val handle = CameraBubble.beginTrackSegment(
-                        this,
-                        File(segmentDir, "webcam-$index.mp4"),
-                    )
-                    // Stored even when the recorder failed: endCurrentSegment
-                    // logs why and the camera join skips failed handles. Keeping
-                    // the handle is also what lets a later segment (pause or
-                    // resume, a recovered encoder) try the camera again instead
-                    // of a single missed start silencing it for the take.
-                    segment.cameraTrack = handle
-                    if (handle.failed) {
-                        Log.w(
-                            TAG,
-                            "camera track segment $index failed to start; " +
-                                "screen capture continues without it",
-                        )
-                    }
-                } else {
-                    Log.w(
-                        TAG,
-                        "camera track skipped for segment $index after " +
-                            "$cameraTrackFailures consecutive failures",
-                    )
-                }
-            }
-            synchronized(segments) { segments.add(segment) }
-
-            Thread({ drain(segment) }, "recordly-encoder-$index").apply {
-                isDaemon = true
-            }.start()
             segment
         } catch (error: Throwable) {
             Log.e(TAG, "cannot start encoder segment $index", error)
             segmentStartError = error
-            runCatching { virtualDisplay?.surface = null }
-            segment.cameraTrack?.let { CameraBubble.stopTrackSegment(it) }
-            segment.microphone?.requestStop()
-            runCatching { segment.codec.stop() }
-            runCatching { segment.codec.release() }
-            runCatching { segment.surface.release() }
-            runCatching { segment.muxer.release() }
+            releasePreparedSegment(segment)
             null
         }
+    }
+
+    /**
+     * Binds a prepared segment to the virtual display and starts its drain
+     * thread. The drain launches here — before the microphone's synchronous
+     * start — because an encoder whose output nobody dequeues stalls after
+     * a few frames and SurfaceFlinger then overwrites the queued input, so
+     * the first frames of the segment land hundreds of milliseconds apart
+     * (the take-start gap). Throws when the display is gone; [segment] is
+     * only added to the segment list once its surface is bound.
+     */
+    private fun bindSegmentSurface(segment: Segment) {
+        val display = virtualDisplay ?: throw IllegalStateException("VirtualDisplay is gone")
+        // One VirtualDisplay per projection (API 34+): resize the same
+        // display to this segment's size before binding its surface.
+        // A no-op when the size is unchanged (the common case).
+        if (
+            virtualEncodeWidth != segment.segmentEncodeWidth ||
+            virtualEncodeHeight != segment.segmentEncodeHeight
+        ) {
+            display.resize(segment.segmentEncodeWidth, segment.segmentEncodeHeight, densityDpi)
+            virtualEncodeWidth = segment.segmentEncodeWidth
+            virtualEncodeHeight = segment.segmentEncodeHeight
+            Log.i(TAG, "virtual display resized to ${segment.segmentEncodeWidth}x${segment.segmentEncodeHeight}")
+        }
+        display.surface = segment.surface
+        currentEncodeWidth = segment.segmentEncodeWidth
+        currentEncodeHeight = segment.segmentEncodeHeight
+        currentRawWidth = segment.segmentRawWidth
+        currentRawHeight = segment.segmentRawHeight
+        segment.startedMonoUs = System.nanoTime() / 1000L
+        synchronized(segments) { segments.add(segment) }
+        Thread({ drain(segment) }, "recordly-encoder-${segment.index}").apply {
+            isDaemon = true
+        }.start()
+    }
+
+    /**
+     * Starts a bound segment's microphone and camera track. Deliberately
+     * after [bindSegmentSurface]: the microphone start is synchronous and
+     * slow on some devices, and it must not delay the drain thread (see
+     * there). Failures are non-fatal to the screen track by design — the
+     * microphone failure is toasted and disables audio for the take, a
+     * camera failure is recorded on the handle for the saved notice.
+     */
+    private fun startSegmentAudio(
+        segment: Segment,
+        previousCameraHandle: CameraBubble.TrackHandle? = null,
+    ) {
+        val index = segment.index
+        if (microphoneEnabled) {
+            segment.microphone = try {
+                MicrophoneCapture.start(File(segmentDir, "microphone-$index.m4a"))
+            } catch (error: Throwable) {
+                Log.w(TAG, "could not start the microphone", error)
+                microphoneEnabled = false
+                notifyMicrophoneUnavailable()
+                null
+            }
+        }
+        // Mode B never starts a recorder: the preview bubble stays
+        // preview-only and burns into the screen track.
+        if (cameraTrackEnabled) {
+            if (previousCameraHandle != null) {
+                // A new camera track cannot begin while the previous
+                // segment's recorder still holds the device
+                // (beginTrackSegment fails closed then). Its stop was
+                // already requested at the boundary; wait only for that
+                // latch here — off the video-critical path, which is bound
+                // and draining, and after the microphone above has started.
+                previousCameraHandle.stopped.await(
+                    SEGMENT_DRAIN_TIMEOUT_S,
+                    TimeUnit.SECONDS,
+                )
+            }
+            if (cameraTrackFailures < MAX_CAMERA_TRACK_FAILURES) {
+                val handle = CameraBubble.beginTrackSegment(
+                    this,
+                    File(segmentDir, "webcam-$index.mp4"),
+                )
+                // Stored even when the recorder failed: endCurrentSegment
+                // logs why and the camera join skips failed handles. Keeping
+                // the handle is also what lets a later segment (pause or
+                // resume, a recovered encoder) try the camera again instead
+                // of a single missed start silencing it for the take.
+                segment.cameraTrack = handle
+                if (handle.failed) {
+                    Log.w(
+                        TAG,
+                        "camera track segment $index failed to start; " +
+                            "screen capture continues without it",
+                    )
+                }
+            } else {
+                Log.w(
+                    TAG,
+                    "camera track skipped for segment $index after " +
+                        "$cameraTrackFailures consecutive failures",
+                )
+            }
+        }
+    }
+
+    /** Releases a prepared-but-never-bound segment's encoder resources. */
+    private fun releasePreparedSegment(segment: Segment) {
+        runCatching { segment.codec.stop() }
+        runCatching { segment.codec.release() }
+        runCatching { segment.surface.release() }
+        runCatching { segment.muxer.release() }
+    }
+
+    private fun startSegment(
+        pauseOffsetMs: Long,
+        encodeWidth: Int = currentEncodeWidth,
+        encodeHeight: Int = currentEncodeHeight,
+        rawWidth: Int = currentRawWidth,
+        rawHeight: Int = currentRawHeight,
+    ): Segment? {
+        val segment = prepareSegment(pauseOffsetMs, encodeWidth, encodeHeight, rawWidth, rawHeight)
+            ?: return null
+        // Snapshot the previous segment's camera handle before binding
+        // (binding appends this segment, after which "last" would be it).
+        val previousCamera =
+            synchronized(segments) { segments.lastOrNull()?.cameraTrack }
+        try {
+            bindSegmentSurface(segment)
+        } catch (error: Throwable) {
+            Log.e(TAG, "cannot bind encoder segment ${segment.index}", error)
+            segmentStartError = error
+            runCatching { virtualDisplay?.surface = null }
+            releasePreparedSegment(segment)
+            return null
+        }
+        // The screen segment is live from here on; an audio/camera start
+        // failure must not tear it down (both are non-fatal by design).
+        runCatching { startSegmentAudio(segment, previousCamera) }
+            .onFailure { error ->
+                Log.w(TAG, "segment ${segment.index} microphone/camera start failed; screen capture continues", error)
+            }
+        return segment
     }
 
     /**
@@ -1882,6 +3017,7 @@ class ScreenCaptureService : Service() {
                             info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
                         ) {
                             val monoUs = recordVideoTimestamp(segment, info.presentationTimeUs)
+                            segment.lastVideoMonoUs = monoUs
                             if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) {
                                 lastKeyFrameMonoUs = monoUs
                             } else if (
@@ -1918,7 +3054,8 @@ class ScreenCaptureService : Service() {
             if (unexpectedFailure) {
                 if (segment.endedMonoUs <= 0L) segment.endedMonoUs = System.nanoTime() / 1000L
                 segment.failedUnexpectedly = true
-                segment.microphone?.requestStop()
+                // Exact segment end, same boundary the join uses.
+                segment.microphone?.requestStop(segment.endedMonoUs)
             }
             runCatching { segment.codec.stop() }
             runCatching { segment.codec.release() }

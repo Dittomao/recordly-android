@@ -278,6 +278,7 @@ const fail = (name, error) => {
 };
 
 let completed = false;
+let originalShowCameraPreviewWhileRecording = null;
 try {
 	await shell(['am', 'start', '-n', `${packageName}/app.recordly.android.MainActivity`]);
 	await delay(1_000);
@@ -297,6 +298,44 @@ try {
 	}
 	assert.ok(await homeVisible(), 'Could not reach Home');
 
+	// Mode A enforcement: this verifier proves the separate `-webcam.mp4`
+	// track path, which only runs when showCameraPreviewWhileRecording is
+	// false. A previous Mode B opt-in (persisted preference) would leak
+	// into the take — no sibling track is written then — so record the
+	// original preference, force Mode A off through the recording
+	// preferences bridge before opening the recorder, and restore the
+	// original value in `finally`. The recorder switch is checked again
+	// below as the authoritative UI state.
+	const readShowCameraPreviewWhileRecording = async () =>
+		editor
+			.evaluate(async () => {
+				const result = await window.electronAPI.getRecordingPreferences?.();
+				return typeof result?.showCameraPreviewWhileRecording === 'boolean'
+					? result.showCameraPreviewWhileRecording
+					: null;
+			})
+			.catch(() => null);
+	originalShowCameraPreviewWhileRecording = await readShowCameraPreviewWhileRecording();
+	await editor
+		.evaluate(async () => {
+			await window.electronAPI.setRecordingPreferences?.({
+				showCameraPreviewWhileRecording: false,
+			});
+		})
+		.catch(() => {});
+	const enforcedShowCameraPreviewWhileRecording = await readShowCameraPreviewWhileRecording();
+	if (enforcedShowCameraPreviewWhileRecording !== null) {
+		assert.equal(
+			enforcedShowCameraPreviewWhileRecording,
+			false,
+			'showCameraPreviewWhileRecording (Mode B) must be off before the camera-track take',
+		);
+	}
+	step('modeA', {
+		showCameraPreviewWhileRecording: enforcedShowCameraPreviewWhileRecording,
+		originalShowCameraPreviewWhileRecording,
+	});
+
 	await editor.getByRole('button', { name: 'New recording', exact: true }).first().click();
 	await delay(1_200);
 	let recorder = pages().find((page) => page.url().includes('recorder.html'));
@@ -314,32 +353,89 @@ try {
 	// The switch is the product's own control; clicking its row label also
 	// toggles it. Prefer the switch so the accessible state is unambiguous.
 	let cameraSwitch = recorder.getByRole('switch', { name: 'Front camera' });
-	// The compact pill auto-dismisses after 10 s. Expand through the page's
-	// own event first (the same one the native pill tap dispatches), then fall
+	// Genuine expansion has a DOM signature: RecorderSetup passes its
+	// `expanded` state to Sileo, which renders [data-sileo-toast]
+	// data-expanded, [data-sileo-header-stack] aria-expanded and
+	// [data-sileo-content] data-visible all "true". Only then does
+	// RecorderSetup swap the 10 s compact auto-dismiss for the 20 s idle
+	// fold. isVisible() alone is not proof: the switch exists in the DOM
+	// while compact, so the old loop exited without expanding and the 10 s
+	// timer closed recorder.html mid-step ("Target page ... has been
+	// closed" on the next getAttribute).
+	const sileoExpanded = async (page) =>
+		page
+			.evaluate(() => {
+				const toast = document.querySelector('[data-sileo-toast]');
+				const header = document.querySelector('[data-sileo-header-stack]');
+				const content = document.querySelector('[data-sileo-content]');
+				return (
+					toast?.getAttribute('data-expanded') === 'true' &&
+					header?.getAttribute('aria-expanded') === 'true' &&
+					content?.getAttribute('data-visible') === 'true'
+				);
+			})
+			.catch(() => false);
+	const reopenRecorder = async () => {
+		await editor.getByRole('button', { name: 'New recording', exact: true }).first().click();
+		await delay(1_200);
+		recorder = pages().find((page) => page.url().includes('recorder.html'));
+		assert.ok(recorder, 'Recorder page closed and could not be reopened');
+		await recorder.waitForFunction(
+			() => document.querySelector('.recorder-stage')?.getAttribute('data-booted') === 'true',
+			null,
+			{ timeout: 8_000 },
+		);
+		cameraSwitch = recorder.getByRole('switch', { name: 'Front camera' });
+	};
+	// Expand through the page's own event first (the same one the native pill
+	// tap dispatches; it is ignored while phase is "arriving"), then fall
 	// back to a real click, and reopen the sheet if it closed while settling.
-	for (let attempt = 0; attempt < 3; attempt += 1) {
-		if (await cameraSwitch.isVisible().catch(() => false)) break;
-		if (recorder.isClosed()) {
-			await editor.getByRole('button', { name: 'New recording', exact: true }).first().click();
-			await delay(1_200);
-			recorder = pages().find((page) => page.url().includes('recorder.html'));
-			assert.ok(recorder, 'Recorder page closed and could not be reopened');
-			await recorder.waitForFunction(
-				() => document.querySelector('.recorder-stage')?.getAttribute('data-booted') === 'true',
+	let expandedConfirmed = false;
+	for (let attempt = 0; attempt < 8 && !expandedConfirmed; attempt += 1) {
+		if (recorder.isClosed()) await reopenRecorder();
+		await recorder
+			.waitForFunction(
+				() => document.querySelector('.recorder-stage')?.getAttribute('data-phase') === 'setup',
 				null,
-				{ timeout: 8_000 },
-			);
-			cameraSwitch = recorder.getByRole('switch', { name: 'Front camera' });
+				{ timeout: 3_000 },
+			)
+			.catch(() => {});
+		if (recorder.isClosed()) {
+			await reopenRecorder();
+			continue;
 		}
 		await recorder
 			.evaluate(() => window.dispatchEvent(new Event('tapswoop-recorder-open')))
 			.catch(() => {});
-		await delay(650);
-		if (!(await cameraSwitch.isVisible().catch(() => false))) {
+		expandedConfirmed = await recorder
+			.waitForFunction(
+				() =>
+					document.querySelector('[data-sileo-toast]')?.getAttribute('data-expanded') ===
+						'true' &&
+					document
+						.querySelector('[data-sileo-header-stack]')
+						?.getAttribute('aria-expanded') === 'true' &&
+					document.querySelector('[data-sileo-content]')?.getAttribute('data-visible') === 'true',
+				null,
+				{ timeout: 3_000 },
+			)
+			.then(() => true)
+			.catch(() => false);
+		if (!expandedConfirmed && !recorder.isClosed()) {
 			await recorder.locator('[data-sileo-header-stack]').click({ timeout: 2_000 }).catch(() => {});
 			await delay(650);
+			expandedConfirmed = await sileoExpanded(recorder);
+		}
+		if (recorder.isClosed()) {
+			await reopenRecorder();
+			expandedConfirmed = false;
 		}
 	}
+	assert.ok(
+		expandedConfirmed,
+		'Sileo recorder never confirmed expanded (data-expanded/aria-expanded/data-visible); ' +
+			'the 10 s compact auto-dismiss would close recorder.html',
+	);
 	assert.ok(
 		await cameraSwitch.isVisible().catch(() => false),
 		'Front camera switch never became visible in the recorder setup',
@@ -350,12 +446,15 @@ try {
 		await cameraSwitch.evaluate((element) => element.click());
 		await delay(500);
 		// A first run asks for the camera permission in a system dialog.
+		const permissionLabels = ['While using the app', 'Allow', 'Only this time'].map((label) =>
+			label.toLowerCase(),
+		);
 		for (let attempt = 0; attempt < 12; attempt += 1) {
 			const nodes = await androidNodes();
-			const allow = nodes.find((node) =>
-				['While using the app', 'Allow', 'Only this time'].includes(
-					(node.text || '').toLowerCase(),
-				) || ['While using the app', 'Allow', 'Only this time'].includes(node['content-desc']),
+			const allow = nodes.find(
+				(node) =>
+					permissionLabels.includes((node.text || '').toLowerCase()) ||
+					permissionLabels.includes((node['content-desc'] || '').toLowerCase()),
 			);
 			if (allow) {
 				await tapNode(allow);
@@ -370,6 +469,39 @@ try {
 		'true',
 		'Front camera switch did not stay on',
 	);
+
+	// Mode A via the recorder's own switch: with Front camera on, the
+	// "Camera visible while recording" row appears. It must be off (and
+	// the native preference behind it false), or the take becomes Mode B
+	// and writes no separate webcam track. Toggle it off through the
+	// switch's own click when a leaked preference turned it on.
+	const previewSwitch = recorder.getByRole('switch', {
+		name: /Keep camera visible while recording/,
+	});
+	if (await previewSwitch.count()) {
+		for (let attempt = 0; attempt < 4; attempt += 1) {
+			if ((await previewSwitch.getAttribute('aria-checked').catch(() => null)) !== 'true') break;
+			await previewSwitch.evaluate((element) => element.click()).catch(() => {});
+			await delay(500);
+		}
+		assert.equal(
+			await previewSwitch.getAttribute('aria-checked'),
+			'false',
+			'Camera visible while recording (Mode B) must be off for the camera-track take',
+		);
+		const nativePreview = await recorder
+			.evaluate(() => {
+				try {
+					return window.TapswoopRecorder?.showCameraPreviewWhileRecording?.() ?? null;
+				} catch {
+					return null;
+				}
+			})
+			.catch(() => null);
+		if (nativePreview !== null) {
+			assert.equal(nativePreview, false, 'Native showCameraPreviewWhileRecording preference is still on (Mode B leakage)');
+		}
+	}
 
 	// The native bubble needs a moment to open the camera and pump frames.
 	await delay(2_500);
@@ -386,16 +518,68 @@ try {
 		.evaluate(() => window.electronAPI.getCurrentVideoPath())
 		.then((result) => result?.path || null)
 		.catch(() => null);
+	const startedEpoch = Number((await shell(['date', '+%s'])).stdout.trim());
 	await shell(['logcat', '-c']);
+	// The permission step can outlast the 20 s expanded idle fold; re-open
+	// through the same event and confirm before touching the page again.
+	if (!recorder.isClosed() && !(await sileoExpanded(recorder))) {
+		await recorder
+			.evaluate(() => window.dispatchEvent(new Event('tapswoop-recorder-open')))
+			.catch(() => {});
+		await delay(650);
+		assert.ok(
+			await sileoExpanded(recorder),
+			'Sileo recorder was not expanded immediately before Record',
+		);
+	}
 	const recording = await recorder.evaluate(() => {
 		const stage = document.querySelector('.recorder-stage');
 		return stage?.getAttribute('data-phase') || null;
 	});
 	assert.equal(recording, 'setup', `Unexpected recorder phase before Record: ${recording}`);
-	// The compact Sileo pill can fold while this script settles, detaching the
-	// sheet's record button. Call the same bridge the button invokes after its
-	// start delay; the button UI itself is covered by the recorder harness.
-	await recorder.evaluate(() => window.TapswoopRecorder.start(true));
+	// Keep the take's microphone state the UI one this verifier always
+	// used: the old bridge bypass hardcoded start(true). Turn the sheet's
+	// own Mic switch on when needed, then start through the sheet's own
+	// Record control ("New recording") so the take goes through
+	// RecorderSetup's starting phase (reveal, fold, then the bridge start
+	// with the UI mic state) instead of bypassing it.
+	const micSwitch = recorder.getByRole('switch', { name: 'Microphone' });
+	if (await micSwitch.count()) {
+		if ((await micSwitch.getAttribute('aria-checked').catch(() => null)) !== 'true') {
+			await micSwitch.evaluate((element) => element.click()).catch(() => {});
+			await delay(400);
+		}
+		assert.equal(
+			await micSwitch.getAttribute('aria-checked').catch(() => null),
+			'true',
+			'Microphone switch must be on before Record',
+		);
+	}
+	const recordButton = recorder.getByRole('button', { name: 'New recording', exact: true });
+	let recordStartedViaUi = false;
+	try {
+		// Real hit-tested click on the Record control.
+		await recordButton.click({ timeout: 5_000 });
+		recordStartedViaUi = true;
+	} catch {
+		// Sileo's header layer covers the sheet in Playwright hit-testing
+		// (the same reason the switches above use element.click()): fall
+		// back to the button's own click, which runs the same handler path.
+		try {
+			await recordButton.evaluate((element) => element.click());
+			recordStartedViaUi = true;
+		} catch {
+			recordStartedViaUi = false;
+		}
+	}
+	if (!recordStartedViaUi) {
+		// Last resort only: the bridge call the button itself ends with
+		// after its start delay, for a sheet that detached mid-click.
+		await recorder.evaluate(() => window.TapswoopRecorder.start(true));
+	}
+	step('recordButton', { viaUi: recordStartedViaUi });
+	// RecorderSetup folds, then calls the bridge after its start delay.
+	await delay(900);
 	const consentTapped = await acceptProjection(30_000);
 	await delay(4_000);
 	if (process.env.CAMERA_PAUSE === '1') {
@@ -433,6 +617,15 @@ try {
 		await delay(500);
 	}
 	assert.ok(written, 'No recording was written');
+	// getCurrentVideoPath can move to a stale project if this run's capture
+	// never started; require the written file to be from this run.
+	const writtenMtime = Number(
+		(await shell(['run-as', packageName, 'stat', '-c', '%Y', written])).stdout.trim(),
+	);
+	assert.ok(
+		writtenMtime >= startedEpoch - 10,
+		`Written take predates this run (mtime ${writtenMtime} vs start ${startedEpoch}): ${written}`,
+	);
 	await editor.waitForURL(/windowType=editor/, { timeout: 20_000 }).catch(() => {});
 	step('written', { path: written });
 
@@ -468,14 +661,11 @@ try {
 		duration,
 		rotation,
 	});
-	if (/^emulator-/.test(device)) {
-		// Front sensor 270 on this AVD: an upright portrait take carries a
-		// quarter-turn display matrix. Without it the editor shows the face
-		// sideways and the exported bubble inherits that.
-		assert.ok(
-			Math.abs(Math.abs(Number(rotation ?? 0)) - 90) < 1,
-			`Camera track has no quarter-turn display matrix (rotation ${rotation})`,
-		);
+	const model = (await shell(['getprop', 'ro.product.model'])).stdout.trim();
+	if (/^emulator-/.test(device) || model === 'CPH2707') {
+		// Portrait on these 270-degree front sensors. FFprobe reports the
+		// MP4's 270-degree clockwise orientation as +90 degrees.
+		assert.equal(rotation, 90, 'Camera track has the wrong portrait display matrix');
 	}
 
 	// ffmpeg honours the track's rotation metadata, so this frame shows the
@@ -537,6 +727,7 @@ try {
 				width: element.videoWidth,
 				height: element.videoHeight,
 				readyState: element.readyState,
+				objectFit: getComputedStyle(element).objectFit,
 				visible: Boolean(
 					element.getClientRects().length &&
 						element.offsetWidth > 0 &&
@@ -558,6 +749,7 @@ try {
 	assert.ok(editorState?.webcam, `Editor has no webcam video: ${JSON.stringify(editorState?.videos)}`);
 	assert.ok(editorState.overlayReady === 'true', 'Editor webcam overlay never became ready');
 	assert.ok(editorState.webcam.width > 0 && editorState.webcam.height > 0, 'Webcam media is not decoded');
+	assert.equal(editorState.webcam.objectFit, 'cover', 'The preview must preserve the camera image proportions');
 	step('editor', editorState);
 	await screenshot('camera-editor.png');
 
@@ -600,6 +792,30 @@ try {
 			await delay(2_000);
 		} catch {
 			// Best effort only.
+		}
+	}
+	// Restore the pre-run camera-preview preference (Mode A was forced for
+	// this take); a null original means it was unreadable, so leave the
+	// enforced Mode A value in place.
+	if (originalShowCameraPreviewWhileRecording !== null) {
+		try {
+			const page = browser
+				.contexts()
+				.flatMap((context) => context.pages())
+				.find((candidate) => candidate.url().includes('windowType=editor'));
+			if (page) {
+				await page.evaluate(
+					async (enabled) => {
+						await window.electronAPI.setRecordingPreferences?.({
+							showCameraPreviewWhileRecording: enabled,
+						});
+					},
+					originalShowCameraPreviewWhileRecording,
+				);
+			}
+			report.steps.modeARestored = originalShowCameraPreviewWhileRecording;
+		} catch {
+			// Best effort only; the enforced Mode A value stays.
 		}
 	}
 	await writeFile(new URL('camera-report.json', outputDir), JSON.stringify(report, null, 2));

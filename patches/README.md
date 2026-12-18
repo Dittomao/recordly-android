@@ -30,7 +30,10 @@ The Android build runs the upstream Recordly renderer from
   live state, theme and reduced-motion support, and replay from Settings
 - Touch timeline zoom, full-take navigation, merge and temporary markers,
   fixed inspector delete actions, manual focus gestures, Android motion
-  controls, the native MP4 recipe, export stop confirmation and retryable saves
+  controls, selectable MP4 resolution, frame rate and encoding, export stop
+  confirmation, cancellation reset and retryable saves
+- Camera preview preference and native sync, scrollable recorder options above
+  the action row, and webcam drag, resize and pinch previews
 - Android-only app display name, without changing desktop releases
 - Live Tap focus connection state in Home, the floating recorder, onboarding
   and Settings (reports `enabled`/`connected`, with one-tap Fix/Turn on)

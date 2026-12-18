@@ -116,9 +116,13 @@ async function verifySaveRecovery(page, editor, back) {
 		state.streams = 0;
 		state.saved = [];
 		api.setExportInProgress = (active) => state.activity.push(active);
-		api.openExportStream = async () => ({
-			success: true, streamId: String(++state.streams), tempPath: "/tmp/video.mp4",
-		});
+		// Pause the first export before it writes bytes, keeping both confirmation
+		// actions testable even on machines where this fixture exports quickly.
+		api.openExportStream = async () => {
+			const id = ++state.streams;
+			if (id === 1) await new Promise((resolve) => { state.releaseStream = resolve; });
+			return { success: true, streamId: String(id), tempPath: "/tmp/video.mp4" };
+		};
 		api.writeExportStreamChunk = async () => ({ success: true });
 		api.closeExportStream = async () => ({ success: true, tempPath: "/tmp/video.mp4" });
 		api.finalizeExportedVideo = async ({ tempPath }) => {
@@ -132,11 +136,28 @@ async function verifySaveRecovery(page, editor, back) {
 	const open = editor.getByRole("button", { name: "Export", exact: true });
 	const card = page.locator(".cut-export-card");
 	const saveAgain = page.getByRole("button", { name: "Save Again" });
+	// Phase 1's button belongs to the card; the closing popover can still be
+	// exiting with its own Save Again when the card appears.
+	const cardSaveAgain = card.getByRole("button", { name: "Save Again" });
 	await open.tap();
-	await page.getByRole("button", { name: "Export Video" }).tap();
+	const start = page.getByRole("button", { name: "Export Video" });
+	await start.tap();
+	await page.waitForFunction(() => Boolean(window.__cutRoomTest.releaseStream), null, { timeout: 60000 });
+	const cancel = page.locator("[data-export-cancel]");
+	await cancel.waitFor();
+	assert(await back());
+	await page.getByRole("button", { name: "Keep exporting" }).tap();
+	await cancel.tap();
+	await page.getByRole("button", { name: "Stop export" }).tap();
+	await page.evaluate(() => window.__cutRoomTest.releaseStream());
+	await cancel.waitFor({ state: "detached" });
+	await page.waitForFunction(() => window.__cutRoomTest.activity.at(-1) === false);
+	assert.deepEqual(await page.evaluate(() => window.__cutRoomTest.saved), []);
+	// Same mounted button must be usable after Stop.
+	await start.tap();
 	await card.locator("[data-export-error-details]").waitFor({ timeout: 90000 });
 	assert.match(await card.innerText(), /Disk full/);
-	await saveAgain.waitFor();
+	await cardSaveAgain.waitFor();
 	assert(await back());
 	await card.waitFor({ state: "detached" });
 	await open.tap();
@@ -150,7 +171,7 @@ async function verifySaveRecovery(page, editor, back) {
 		const { streams, saved, activity } = window.__cutRoomTest;
 		return { streams, saved, activity };
 	});
-	assert.deepEqual(result, { streams: 1, saved: ["/tmp/video.mp4", "/tmp/video.mp4"], activity: [true, false, true, false] });
+	assert.deepEqual(result, { streams: 2, saved: ["/tmp/video.mp4", "/tmp/video.mp4"], activity: [true, false, true, false, true, false] });
 	assert(await back());
 	await card.waitFor({ state: "detached" });
 	await open.waitFor();

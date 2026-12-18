@@ -97,7 +97,7 @@ object SileoOverlay {
     private const val HUD_COMPACT_WIDTH_DP = 118
     private const val HUD_PANEL_WIDTH_DP = 268
     private const val HUD_PANEL_HEIGHT_DP = 56
-    private const val FIXED_WEBVIEW_HEIGHT_DP = 360
+
     private const val INITIAL_BODY_HEIGHT_DP = 248
 
     private val main = Handler(Looper.getMainLooper())
@@ -110,8 +110,6 @@ object SileoOverlay {
         val baseUrl: String,
         /** Width of the expanded body, in pixels. */
         val bodyWidth: Int,
-        /** Total WebView height, in pixels. */
-        val webViewHeight: Int,
     ) {
         var ready = false
         var expanded = false
@@ -604,7 +602,6 @@ object SileoOverlay {
             hudTimer = timer,
             baseUrl = lastBaseUrl.orEmpty(),
             bodyWidth = hudWidth,
-            webViewHeight = hudHeight,
         ).apply {
             ready = true
             systemWindow = true
@@ -877,9 +874,9 @@ object SileoOverlay {
             .coerceAtLeast(dp(activity, 160))
         val compactHeight = dp(activity, 64)
         val initialExpandedHeight = dp(activity, INITIAL_BODY_HEIGHT_DP)
-        val webViewHeight = dp(activity, FIXED_WEBVIEW_HEIGHT_DP)
         val topMarginPx = dp(activity, 12)
-
+        // MainActivity already pads the host for system bars. Measure against
+        // that host so CSS sees the available height even after a window resize.
         val webView = WebView(activity).apply {
             settings.configureForOverlay()
             setBackgroundColor(Color.TRANSPARENT)
@@ -936,10 +933,11 @@ object SileoOverlay {
                 webView,
                 FrameLayout.LayoutParams(
                     bodyWidth,
-                    webViewHeight,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.TOP or Gravity.CENTER_HORIZONTAL,
                 ).apply {
                     topMargin = topMarginPx
+                    bottomMargin = topMarginPx
                 },
             )
         }
@@ -958,7 +956,6 @@ object SileoOverlay {
             webView = webView,
             baseUrl = baseUrl,
             bodyWidth = bodyWidth,
-            webViewHeight = webViewHeight,
         )
         host = entry
 
@@ -991,8 +988,18 @@ object SileoOverlay {
         if (!current.finished.compareAndSet(false, true)) return
         host = null
         // The setup preview bubble lives with the setup; a take in progress
-        // owns it through the capture service instead.
-        if (!CaptureSession.isRecording()) CameraBubble.stop()
+        // owns it through the capture service instead. In Mode B
+        // (preview-while-recording) the bubble is burned into the take, so
+        // setup teardown at capture start must never close or glitch it
+        // mid-take — the capture service stops it during finalize.
+        if (
+            CameraPreviewWhileRecordingPolicy.shouldStopBubbleOnOverlayHide(
+                isRecording = CaptureSession.isRecording(),
+                previewWhileRecording = CameraBubble.isPreviewWhileRecording(),
+            )
+        ) {
+            CameraBubble.stop()
+        }
         if (current.systemWindow) {
             unregisterHudDisplayCallbacks()
             runCatching { current.windowManager?.removeView(current.root) }
@@ -1036,6 +1043,44 @@ object SileoOverlay {
                     "window.dispatchEvent(new Event('tapswoop-recorder-arrived'))",
                     null,
                 )
+                // Broadcast the current mic/camera/Mode B state on open so
+                // the page's toggles reflect native truth (a permission
+                // revoked since the last setup, a pref changed in
+                // Settings) instead of whatever it last rendered.
+                emitRecorderSync()
+            }
+        }
+
+        // Notify the setup after permission decisions and preference changes.
+        // It re-reads native values so effective camera access and the stored
+        // live-preview choice can change independently.
+        private fun emitRecorderSync() {
+            main.post {
+                if (host !== entry || entry.finished.get()) return@post
+                val context = entry.root.context
+                val store = SettingsStore(context)
+                val cameraEnabled = store.preferredCameraEnabled() &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                val detail = JSONObject().apply {
+                    put("cameraEnabled", cameraEnabled)
+                    put(
+                        "showCameraPreviewWhileRecording",
+                        CameraPreviewWhileRecordingPolicy.effectiveShowPreviewWhileRecording(
+                            showCameraPreviewWhileRecording =
+                            store.preferredShowCameraPreviewWhileRecording(),
+                            cameraEnabled = cameraEnabled,
+                        ),
+                    )
+                    put(
+                        "microphoneEnabled",
+                        store.preferredMicrophoneEnabled(defaultValue = true),
+                    )
+                }
+                entry.webView?.evaluate(
+                    "window.dispatchEvent(new CustomEvent('tapswoop-recorder-sync'," +
+                        "{detail:$detail}))",
+                )
             }
         }
 
@@ -1047,7 +1092,7 @@ object SileoOverlay {
                 val density = context.resources.displayMetrics.density
                 if (expandedHeightCss > 0.0) {
                     val height = (expandedHeightCss * density).roundToInt()
-                        .coerceIn(dp(context, 64), entry.webViewHeight)
+                        .coerceIn(dp(context, 64), (entry.webView?.height ?: 0).coerceAtLeast(dp(context, 64)))
                     entry.root.updateGeometry(compactWidth = null, expandedHeight = height, expanded = entry.expanded)
                 }
             }
@@ -1060,7 +1105,8 @@ object SileoOverlay {
                 val context = entry.root.context
                 val density = context.resources.displayMetrics.density
                 val newHeight = if (expanded && heightCss > 0.0) {
-                    (heightCss * density).roundToInt().coerceIn(dp(context, 64), entry.webViewHeight)
+                    (heightCss * density).roundToInt()
+                        .coerceIn(dp(context, 64), (entry.webView?.height ?: 0).coerceAtLeast(dp(context, 64)))
                 } else {
                     null
                 }
@@ -1101,6 +1147,7 @@ object SileoOverlay {
         fun setMicrophone(enabled: Boolean) {
             SettingsStore(entry.root.context)
                 .mergeRecordingPreference(SettingsStore.KEY_MICROPHONE_ENABLED, enabled)
+            emitRecorderSync()
         }
 
         @JavascriptInterface
@@ -1111,14 +1158,21 @@ object SileoOverlay {
                 PackageManager.PERMISSION_GRANTED
         }
 
+        // Main-thread only. A permission result can arrive after the user
+        // turned the camera off, closed setup or opened a different setup.
+        private var cameraRequest = 0
+
         @JavascriptInterface
         fun setCamera(enabled: Boolean) {
             main.post {
+                if (host !== entry || entry.finished.get()) return@post
+                val requestId = ++cameraRequest
                 val context = entry.root.context.applicationContext
                 val store = SettingsStore(context)
                 if (!enabled) {
                     store.mergeRecordingPreference(SettingsStore.KEY_CAMERA_ENABLED, false)
                     CameraBubble.stop()
+                    emitRecorderSync()
                     return@post
                 }
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -1126,26 +1180,37 @@ object SileoOverlay {
                 ) {
                     store.mergeRecordingPreference(SettingsStore.KEY_CAMERA_ENABLED, true)
                     CameraBubble.start(context)
+                    emitRecorderSync()
                     return@post
                 }
                 val request = CaptureSession.requestCameraPermissionNow()
                 if (request == null) {
                     store.mergeRecordingPreference(SettingsStore.KEY_CAMERA_ENABLED, false)
+                    emitRecorderSync()
                     return@post
                 }
                 request.whenComplete { granted, _ ->
-                    main.post {
+                    main.post permission@{
+                        if (host !== entry || entry.finished.get() || requestId != cameraRequest) {
+                            return@permission
+                        }
                         if (granted == true) {
                             store.mergeRecordingPreference(
                                 SettingsStore.KEY_CAMERA_ENABLED,
                                 true,
                             )
                             CameraBubble.start(context)
+                            emitRecorderSync()
                         } else {
                             store.mergeRecordingPreference(
                                 SettingsStore.KEY_CAMERA_ENABLED,
                                 false,
                             )
+                            // Flip the page's toggle (and hide the Mode B
+                            // row) right away: the stored pref alone left
+                            // the setup showing a camera that will not
+                            // record.
+                            emitRecorderSync()
                             // A silent toggle-off reads as a broken switch;
                             // say the camera is off because permission was
                             // denied, and where to grant it permanently.
@@ -1179,13 +1244,23 @@ object SileoOverlay {
         }
 
         @JavascriptInterface
+        fun showCameraPreviewWhileRecording(): Boolean =
+            SettingsStore(entry.root.context).preferredShowCameraPreviewWhileRecording()
+
+        @JavascriptInterface
+        fun setShowCameraPreviewWhileRecording(enabled: Boolean) {
+            SettingsStore(entry.root.context).setShowCameraPreviewWhileRecording(enabled)
+            emitRecorderSync()
+        }
+
+        @JavascriptInterface
         fun start(microphone: Boolean) {
             main.post { startRecording(entry, microphone) }
         }
 
         @JavascriptInterface
         fun close() {
-            main.post { hideLocked() }
+            main.post { if (host === entry) hideLocked() }
         }
 
         @JavascriptInterface
@@ -1494,6 +1569,10 @@ private class OverlayRoot(
 
 private fun WebSettings.configureForOverlay() {
     javaScriptEnabled = true
+    // Match MainActivity's app WebView: the setup page's CSS pixel sizes
+    // (and the heights it reports back through prepare()/resize()) assume
+    // resident text at 100%, unaffected by the system font-scale setting.
+    textZoom = 100
     domStorageEnabled = false
     allowFileAccess = false
     allowContentAccess = false

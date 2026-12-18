@@ -273,8 +273,20 @@
 		var exportNode = backLastVisible("[data-export-active='true']");
 		if (exportNode) {
 			var exportConfirm = backLastVisible("[role='alertdialog']");
-			if (exportConfirm) return { node: exportConfirm.closest("[role='alertdialog']") || exportConfirm,
-				dismiss: function () { backCloseModal(exportConfirm); } };
+			if (exportConfirm) {
+				// The confirmation is a stacked modal above the export popover:
+				// preview/dismiss its outer backdrop wrapper, and prefer the
+				// explicit "Keep exporting" action over a bare Escape.
+				var confirmOuter =
+					exportConfirm.closest("[data-slot='modal-backdrop'], .modal__backdrop") ||
+					exportConfirm.closest("[role='dialog']") || exportConfirm;
+				var keepExporting = backFirstVisible(exportConfirm, "[data-cut-close]") ||
+					backFirstVisible(confirmOuter, "[data-cut-close]");
+				return { node: confirmOuter,
+					dismiss: function () {
+						if (!backClick(keepExporting)) backCloseModal(exportConfirm);
+					} };
+			}
 			var exportCancel = null;
 			try {
 				if (exportNode.matches &&
@@ -286,7 +298,10 @@
 				exportCancel = backFirstVisible(exportNode,
 					"[data-export-cancel], button[aria-label='Cancel export'], button[aria-label='Cancel']");
 			}
-			if (exportCancel) return { node: exportNode,
+			// Blocked for the gesture: no slide-away preview while an export
+			// runs. The commit still clicks Cancel, which only opens the
+			// confirmation — one Back can never abort an export unconfirmed.
+			if (exportCancel) return { node: exportNode, kind: "blocked",
 				dismiss: function () { backClick(exportCancel); } };
 			return { node: exportNode, kind: "blocked", dismiss: function () {} };
 		}

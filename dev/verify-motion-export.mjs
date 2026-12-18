@@ -24,9 +24,18 @@ try {
 	const editor = await page.evaluate(async () => {
 		const { project } = await window.electronAPI.loadCurrentProjectFile();
 		const {
-			zoomRegions, zoomMotionBlur, mp4FrameRate, cursorClickEffect,
+			zoomRegions, zoomMotionBlur, cursorClickEffect,
 			cursorClickEffectDurationMs, showCursor,
 		} = project?.editor ?? {};
+		// Export frame rate is an app preference now, stripped from project
+		// files (stripProjectUserPreferences); old projects may still carry it.
+		let mp4FrameRate = project?.editor?.mp4FrameRate;
+		try {
+			const preferences = JSON.parse(
+				window.localStorage.getItem("recordly.editor.preferences") ?? "{}",
+			);
+			if (typeof preferences.mp4FrameRate === "number") mp4FrameRate = preferences.mp4FrameRate;
+		} catch { /* keep the project value */ }
 		return {
 			zoomRegions, zoomMotionBlur, mp4FrameRate, cursorClickEffect,
 			cursorClickEffectDurationMs, showCursor,

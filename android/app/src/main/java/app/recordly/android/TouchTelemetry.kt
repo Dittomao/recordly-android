@@ -12,7 +12,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
+import android.view.WindowManager
+import android.hardware.display.DisplayManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -135,6 +139,141 @@ object CaptureGeometry {
         val targetHeight = ((rectHeightPx.toDouble() / effectiveCurrentHeight) * fit.scaleY)
             .coerceIn(0.0, 1.0)
         return Mapped(cx, cy, targetWidth, targetHeight)
+    }
+
+    /** One recorded segment's encoded canvas and how long it ran (paused spans excluded). */
+    data class SegmentCanvas(
+        val width: Int,
+        val height: Int,
+        val activeDurationMs: Long,
+    )
+
+    /**
+     * The joined take's canvas: the encoded dimensions with the greatest
+     * total *active recorded duration* across usable segments. Portrait
+     * start followed by 30 s of landscape gameplay therefore joins to the
+     * landscape canvas (the brief portrait lead-in is fitted into it),
+     * while a mostly-portrait take keeps the portrait canvas. Segments at
+     * identical dimensions form one group; duration ties keep the earliest
+     * group's canvas (the take-start orientation) for stability. Returns
+     * null when no segment has a usable size.
+     */
+    fun dominantCanvas(segments: List<SegmentCanvas>): Pair<Int, Int>? {
+        val totals = LinkedHashMap<Pair<Int, Int>, Long>()
+        for (segment in segments) {
+            if (segment.width <= 0 || segment.height <= 0) continue
+            val key = segment.width to segment.height
+            totals[key] = (totals[key] ?: 0L) + segment.activeDurationMs.coerceAtLeast(0L)
+        }
+        var best: Pair<Int, Int>? = null
+        var bestDurationMs = -1L
+        for ((canvas, durationMs) in totals) {
+            // Strictly greater wins: a tie keeps the earliest group.
+            if (durationMs > bestDurationMs) {
+                best = canvas
+                bestDurationMs = durationMs
+            }
+        }
+        return best
+    }
+
+    /**
+     * Remaps a tap recorded in a segment-local normalized frame
+     * ([sourceWidth] x [sourceHeight]) onto the final joined canvas
+     * ([canvasWidth] x [canvasHeight]) with the same aspect-preserving fit
+     * the pixels went through: dominant-orientation segments are identity,
+     * a minority portrait segment inside a landscape canvas lands in the
+     * pillarboxed centre band, and a minority landscape segment inside a
+     * portrait canvas lands in the letterboxed band. Target sizes scale
+     * with the same fit.
+     */
+    fun remapNormalized(
+        cx: Double,
+        cy: Double,
+        targetWidth: Double,
+        targetHeight: Double,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        canvasWidth: Int,
+        canvasHeight: Int,
+    ): Mapped {
+        if (sourceWidth <= 0 || sourceHeight <= 0 || canvasWidth <= 0 || canvasHeight <= 0) {
+            return Mapped(cx.coerceIn(0.0, 1.0), cy.coerceIn(0.0, 1.0), targetWidth, targetHeight)
+        }
+        val fit = fit(sourceWidth, sourceHeight, canvasWidth, canvasHeight)
+        return Mapped(
+            cx = (fit.offsetX + cx * fit.scaleX).coerceIn(0.0, 1.0),
+            cy = (fit.offsetY + cy * fit.scaleY).coerceIn(0.0, 1.0),
+            targetWidth = (targetWidth * fit.scaleX).coerceIn(0.0, 1.0),
+            targetHeight = (targetHeight * fit.scaleY).coerceIn(0.0, 1.0),
+        )
+    }
+
+    /**
+     * Index of the segment a joined-timeline sample belongs to, from the
+     * segments' joined start/end times (ms). A sample before the first
+     * start (encoder pre-roll) belongs to the first segment; a sample in
+     * the gap between segments (an orientation transition — paused spans
+     * carry no samples) belongs to the following segment, whose local
+     * frame it was recorded in; a sample after the last end belongs to the
+     * last segment. Returns -1 when there are no segments.
+     */
+    fun segmentIndexForTime(
+        timeMs: Long,
+        segmentStartsMs: List<Long>,
+        segmentEndsMs: List<Long>,
+    ): Int {
+        if (segmentStartsMs.isEmpty()) return -1
+        for (index in segmentStartsMs.indices) {
+            if (timeMs < segmentStartsMs[index]) return index
+            val endMs = segmentEndsMs.getOrElse(index) { Long.MAX_VALUE }
+            if (timeMs < endMs) return index
+        }
+        return segmentStartsMs.lastIndex
+    }
+
+    /** One recorded camera part: its raw size, MP4 orientation hint and active duration. */
+    data class CameraSegmentCanvas(
+        val width: Int,
+        val height: Int,
+        val orientationHintDegrees: Int,
+        val activeDurationMs: Long,
+    )
+
+    /** The camera canvas every part is normalized onto at join time. */
+    data class DominantCameraCanvas(
+        val width: Int,
+        val height: Int,
+        val orientationHintDegrees: Int,
+    )
+
+    /**
+     * The joined webcam track's canvas: the raw size + orientation hint
+     * with the greatest total *active recorded duration* across camera
+     * parts — the camera analogue of [dominantCanvas] for the screen
+     * track. Size and hint group together: a part recorded after a
+     * mid-take rotation carries different raw content under a different
+     * hint, so it must not outvote (or be muxed under) the dominant
+     * hint. Ties keep the earliest group. Returns null when no part has
+     * a usable size.
+     */
+    fun dominantCameraCanvas(parts: List<CameraSegmentCanvas>): DominantCameraCanvas? {
+        val totals = LinkedHashMap<Triple<Int, Int, Int>, Long>()
+        for (part in parts) {
+            if (part.width <= 0 || part.height <= 0) continue
+            val key = Triple(part.width, part.height, part.orientationHintDegrees)
+            totals[key] = (totals[key] ?: 0L) + part.activeDurationMs.coerceAtLeast(0L)
+        }
+        var best: Triple<Int, Int, Int>? = null
+        var bestDurationMs = -1L
+        for ((canvas, durationMs) in totals) {
+            // Strictly greater wins: a tie keeps the earliest group.
+            if (durationMs > bestDurationMs) {
+                best = canvas
+                bestDurationMs = durationMs
+            }
+        }
+        return best?.let { DominantCameraCanvas(it.first, it.second, it.third) }
     }
 
     /**
@@ -273,12 +412,16 @@ object TouchTelemetry {
     private var screenHeight = 1
 
     /**
-     * Locked capture size: the raw display dimensions (whose aspect is the
-     * encoded frame's aspect) at take start. Set once per take by
-     * [setScreenSize] via the capture service and never changed by a
-     * rotation — the muxer's video track dimensions cannot change, so tap
-     * centres are fitted into this frame by [CaptureGeometry] instead of
-     * being renormalized against the swapped display size.
+     * Locked capture size for the *current segment*: the raw display
+     * dimensions (whose aspect is the segment's encoded frame aspect).
+     * Set by [setScreenSize] via the capture service at take start and
+     * again at every orientation segment boundary, so a tap inside a
+     * landscape segment is normalized 1:1 against that segment's full
+     * landscape frame instead of being squeezed into a letterbox strip of
+     * the take-start frame. The capture service remaps segment-local
+     * samples onto the final joined canvas at stop ([CaptureGeometry]).
+     * A rotation with no segment boundary (the service notifies one on
+     * every orientation change) still fits through [CaptureGeometry].
      */
     private var lockedCaptureWidth = 1
     private var lockedCaptureHeight = 1
@@ -306,11 +449,15 @@ object TouchTelemetry {
     }
 
     /**
-     * Locks capture geometry for a take: [width] x [height] is the raw
-     * display size (and aspect) the capture service encoded, in the
-     * orientation the take started in. Called through the telemetry provider
-     * at capture start only — a mid-take rotation must go through
-     * [setCurrentDisplaySize], which leaves this lock alone.
+     * Locks capture geometry for the segment that is about to record:
+     * [width] x [height] is the raw display size (and aspect) the capture
+     * service encodes this segment at. Called through the telemetry
+     * provider at capture start and at every orientation segment boundary
+     * (and on a resume into a rotated display), so each segment's taps
+     * normalize against their own full frame. Rotation *detection* itself
+     * still goes through [setCurrentDisplaySize], which leaves this lock
+     * alone — only a segment boundary moves it, because only then does
+     * the encoded frame change with it.
      */
     fun setScreenSize(width: Int, height: Int) = synchronized(lock) {
         if (width > 0 && height > 0) {
@@ -619,10 +766,13 @@ object TouchTelemetry {
                 at
             }
             // Bounds are in the current (possibly rotated) display space;
-            // the renderer addresses taps in the locked capture frame, so a
-            // landscape tap during a portrait take is fitted into that frame
-            // (letterboxed) instead of being renormalized against swapped
-            // dimensions, which clamped the far half of the screen to 1.0.
+            // the renderer addresses taps in the exporting segment's frame,
+            // so bounds fit into the current segment's locked size. Between
+            // an orientation change and its segment boundary that is still
+            // the previous segment's frame (the fit letterboxes instead of
+            // renormalizing against swapped dimensions, which would clamp
+            // the far half of the screen to 1.0); the boundary re-locks to
+            // the new segment and later taps map 1:1 into it.
             val mapped = CaptureGeometry.mapPoint(
                 centerXpx = rect.exactCenterX().toDouble(),
                 centerYpx = rect.exactCenterY().toDouble(),
@@ -791,6 +941,19 @@ class TelemetryAccessibilityService : AccessibilityService() {
 
     private val boundsRect = Rect()
     private val handler = Handler(Looper.getMainLooper())
+
+    // Real-display size cache for [currentDisplaySizePx]: the maximum
+    // window metrics go through the window manager, and accessibility
+    // events can arrive hundreds of times a second during a take, so the
+    // per-event path reuses a reading for a few hundred ms (rotation is
+    // still tracked promptly, and taps in between are fitted into the
+    // locked capture frame regardless). Segment boundaries force a
+    // fresh reading.
+    @Volatile
+    private var cachedDisplaySizePx: Pair<Int, Int>? = null
+
+    @Volatile
+    private var cachedDisplaySizeAtUptimeMs = 0L
     private var clickSnapshots: List<ClickSnapshot> = emptyList()
     @Volatile
     private var clickCacheGeneration = 0
@@ -995,12 +1158,63 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun publishConnection() {
+    /**
+     * The *real* display size in px, matching
+     * `ScreenCaptureService.displayMetrics()`: `maximumWindowMetrics`
+     * bounds on API 30+, then the default display's real metrics, then
+     * `resources.displayMetrics` last. `resources.displayMetrics` follows
+     * this service's window on API 30+ and can report a window size
+     * instead of the display accessibility bounds live in, which made
+     * rotation tracking compare apples to oranges.
+     */
+    private fun currentDisplaySizePx(forceRefresh: Boolean = false): Pair<Int, Int> {
+        val cached = cachedDisplaySizePx
+        val nowMs = SystemClock.uptimeMillis()
+        if (!forceRefresh && cached != null &&
+            nowMs - cachedDisplaySizeAtUptimeMs < DISPLAY_SIZE_CACHE_MS
+        ) {
+            return cached
+        }
+        val size = queryRealDisplaySizePx()
+        cachedDisplaySizePx = size
+        cachedDisplaySizeAtUptimeMs = nowMs
+        return size
+    }
+
+    private fun queryRealDisplaySizePx(): Pair<Int, Int> {
+        val bounds = try {
+            val wm = getSystemService(WindowManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                wm?.maximumWindowMetrics?.bounds
+            } else {
+                null
+            }
+        } catch (error: Throwable) {
+            Log.w("TelemetryService", "maximumWindowMetrics unavailable", error)
+            null
+        }
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            return bounds.width() to bounds.height()
+        }
+        val real = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val display: Display? = getSystemService(DisplayManager::class.java)
+            ?.getDisplay(Display.DEFAULT_DISPLAY)
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(real)
+        if (real.widthPixels > 0 && real.heightPixels > 0) {
+            return real.widthPixels to real.heightPixels
+        }
         val metrics = resources.displayMetrics
+        return metrics.widthPixels to metrics.heightPixels
+    }
+
+    private fun publishConnection() {
+        val displaySize = currentDisplaySizePx(forceRefresh = true)
         // Current size only: connecting is not a take, and must never clobber
         // a capture lock an in-flight session already holds. The capture
         // service locks geometry via setScreenSize at take start.
-        TouchTelemetry.setCurrentDisplaySize(metrics.widthPixels, metrics.heightPixels)
+        TouchTelemetry.setCurrentDisplaySize(displaySize.first, displaySize.second)
         TouchTelemetry.attach(handler)
         TelemetryConnection.markConnected(this)
         // Warm the launcher-label cache now, on a background thread, so the
@@ -1015,7 +1229,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
         // are relative to the first encoded frame. Connecting here used to open
         // a session so the spike could observe taps; that now produces a
         // timeline that no video is aligned to.
-        Log.i("TelemetryService", "connected, screen ${metrics.widthPixels}x${metrics.heightPixels}")
+        Log.i("TelemetryService", "connected, screen ${displaySize.first}x${displaySize.second}")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -1057,12 +1271,12 @@ class TelemetryAccessibilityService : AccessibilityService() {
             // Rebuild the visible controls if recording resumed or the system
             // rebound us while an app was already open on a static screen.
             if (active != null) {
-                val metrics = resources.displayMetrics
+                val displaySize = currentDisplaySizePx(forceRefresh = true)
                 // Current size, not a new lock: a segment start (e.g. after a
                 // pause during which the device rotated) must keep the take's
                 // locked capture geometry. Bounds caches were just cleared
                 // above for the segment change.
-                TouchTelemetry.setCurrentDisplaySize(metrics.widthPixels, metrics.heightPixels)
+                TouchTelemetry.setCurrentDisplaySize(displaySize.first, displaySize.second)
                 scheduleClickCacheRefresh()
                 if (!beatRunning) {
                     beatRunning = true
@@ -1084,16 +1298,19 @@ class TelemetryAccessibilityService : AccessibilityService() {
         if (active == null) return
         TouchTelemetry.countSignal("events")
         // Rotation changes the space every bound below is read in. Track the
-        // current size on every event (a field read) rather than only on
-        // window-state changes: apps that handle configuration changes
-        // themselves may never emit one. The locked capture size is
-        // untouched — normalization fits current bounds into it — and
-        // bounds cached in the previous orientation are stale.
-        val metrics = resources.displayMetrics
-        if (TouchTelemetry.setCurrentDisplaySize(metrics.widthPixels, metrics.heightPixels)) {
+        // current size on every event rather than only on window-state
+        // changes: apps that handle configuration changes themselves may
+        // never emit one. The locked capture size is untouched —
+        // normalization fits current bounds into it — and bounds cached in
+        // the previous orientation are stale. The size comes from the
+        // real-display metrics (see [currentDisplaySizePx]), cached for a
+        // few hundred ms because events can arrive far faster than the
+        // display can rotate.
+        val displaySize = currentDisplaySizePx()
+        if (TouchTelemetry.setCurrentDisplaySize(displaySize.first, displaySize.second)) {
             Log.i(
                 "TelemetryService",
-                "display size now ${metrics.widthPixels}x${metrics.heightPixels}; dropped cached bounds",
+                "display size now ${displaySize.first}x${displaySize.second}; dropped cached bounds",
             )
             clearClickCache()
             clearHome()
@@ -2386,6 +2603,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val DOCK_SPLASH_TIMEOUT_MS = 3500L
         private const val SUBSCRIPTION_WATCH_MS = 1_000L
         private const val SUBSCRIPTION_WATCH_IDLE_MS = 5_000L
+        private const val DISPLAY_SIZE_CACHE_MS = 250L
         private const val RECOVERY_RETRY_MS = 3_000L
         private const val BEAT_MS = 1_000L
         private const val STALL_THRESHOLD_MS = 2_500L

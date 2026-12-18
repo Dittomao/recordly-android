@@ -50,10 +50,16 @@ treating the API level as the gate.
 - The Android bridge mirrors local storage mutations in app-private preferences
   and seeds missing keys before React starts on a new loopback port. Values over
   256 Ki characters or writes beyond 2 Mi characters total stay session-local.
-- A running activity can claim a native fallback stop once. Capture keeps its
-  initial dimensions and fits rotated display taps into the captured frame.
-  Incompatible camera segments are excluded during joins. Verify rotation
-  on a device before relying on uninterrupted webcam coverage.
+- A running activity can claim a native fallback stop once. On rotation,
+  capture resizes the existing virtual display and starts a new segment.
+  When two encoders are available, the replacement starts before the old
+  surface detaches. The new video drain starts before microphone setup.
+  Pause and Stop collect each segment's audio and camera results in order.
+  Devices with one available encoder switch sequentially.
+  The orientation with the most recorded time determines the final canvas.
+  Minority segments fit inside it with bars to preserve their aspect ratio.
+  Tap coordinates use the same fit. Check mixed-orientation takes on the
+  intended hardware before relying on continuous camera coverage.
 - A foreground service, bounded wake lock and raised renderer priority protect
   active exports. Keep the app open. Back and the progress card ask before
   stopping during rendering. After publishing starts, Back waits for the save
@@ -181,9 +187,14 @@ treating the API level as the gate.
   Island pop, then hands off to the real Sileo pill in the same frame at
   identical geometry. It arrives **compact**: tapping the 40 px pill opens the
   body on the recorder's critically damped Sileo spring (`bounce: 0`, so it
-  expands once and stops with no horizontal or vertical wobble). Both the
-  `svg` filter box and fixed-dimensions `WebView` keep full expanded size
-  from the first frame, and `[data-sileo-content]` is height-clipped
+  expands once and stops with no horizontal or vertical wobble). The setup
+  WebView fills the inset-padded activity host with 12 dp top and bottom
+  margins. Its height follows window changes independently of the spring.
+  On short screens, the options scroll above **New recording** and **Cancel**.
+  The packaged recorder check exercises both actions at 336×420 and 374×280
+  with the camera, live preview and Tap focus warning visible. The Nord 5
+  still needs a check with the native camera bubble over the setup.
+  The SVG filter box stays at expanded size and `[data-sileo-content]` is height-clipped
   (`overflow: hidden`) on the same body spring so controls reveal strictly
   inside the opaque `#181818` card. 20 s without pointer or keyboard activity
   folds it back, and an unexpanded pill auto-dismisses after 10 s with a
@@ -196,26 +207,32 @@ treating the API level as the gate.
   leftover setup. The setup uses the same **Record** control as Home, with
   **Mic**, **Camera** (off by default) and **Screen**. Home's press starts the overlay while its own reveal
   is still running, but the press itself never expands the pill.
-  Start removes the overlay before Android's screen-sharing consent, so the
-  captured frames are clean. The foreground notification owns **Pause** and
+  Start removes the setup before Android's screen-sharing consent. The foreground notification owns **Pause** and
   **Stop**; a stopped take opens in the editor natively. Without overlay
   permission the existing HUD is used, with a short explanation.
-  The overlay is **not** kept on screen during capture: a visible `FLAG_SECURE`
-  overlay left a black pill-shaped cutout in the raw MP4 on the API 37
-  emulator, and an ordinary overlay is recorded. Removing it before the first
-  frame is the only verified way to keep both the setup usable and the footage
-  clean. With **Camera** on, the front camera shows as a draggable bubble in
-  the setup (its centre persists). The preview SurfaceTexture arrives already
+  With **Camera** on, the setup shows a draggable preview. Its centre persists.
+  **Keep camera visible while recording** defaults to off. Turning it on keeps
+  the live preview over other apps and omits the separate editable track.
+  Full-display capture includes visible overlays. Single-app sharing or an
+  app that suppresses overlays may omit the camera from the video. Keep the
+  option off for a separately adjustable camera track. The setup refreshes
+  all switches after permission results and preference changes. The preview SurfaceTexture arrives already
   display-oriented from the camera HAL, so the client only undoes the
   TextureView stretch, cover-crops to the shaped bubble and applies the
   selfie mirror; adding the sensor rotation on top put faces on their side on
-  both the API 37 emulator and the Nord 5. The camera records to a separate
+  both the API 37 emulator and the Nord 5. By default the camera records to a separate
   sibling track, `<take>-webcam.mp4`, segment-for-segment with the screen
-  capture. Its frames are raw landscape and unmirrored, so the recorder
-  writes an MP4 orientation hint (90 for the Nord 5's 270 front sensor in
-  portrait) and the pause/resume join re-applies it. The bubble window hides
-  before the first camera segment configures, and the Camera2 session
-  excludes the torn-down preview surface while a track is active; without
+  capture. The recorder requests sensor-aligned frames when rotate-and-crop
+  can be disabled. The MP4 hint describes the clockwise turn for the
+  unmirrored track. For a portrait Nord 5 with a 270° front sensor, the
+  hint is 270° (ffprobe reports +90°). The pause/resume join preserves the
+  hint for matching segments, and the editor fills the bubble with a
+  proportional crop. Older takes retain their stored orientation metadata.
+  A fresh Nord 5 take on 2026-12-18 produced an 18.87 s H.264 camera track
+  with a +90-degree display matrix in ffprobe. The editor decoded that track
+  at 720x1280 and reported the overlay ready with proportional cropping.
+  The bubble window hides before the first camera segment configures, and
+  Camera2 excludes the torn-down preview surface while the track is active. Without
   that ordering Camera2 threw `Surface was abandoned` and the take had no
   camera file. The join also waits for MediaRecorder's final `moov` atom
   before copying, since `stop()` can return a few milliseconds early. A
@@ -275,9 +292,13 @@ treating the API level as the gate.
   and annotation controls have their own gestures. Existing captions remain
   editable. Android omits automatic caption generation and desktop motion
   presets. Automatically adding zooms to new takes remains a user setting.
-  MP4 export shows the native HD (emulator) or FHD (phone) recipe at 60 fps
-  with Quality encoding. GIF controls remain separate. The progress card
-  keeps Open export available until dismissal. On API 37, the split four-second
+  Dragging and resizing the webcam uses local transforms during each gesture.
+  The editor saves the layout on release. MP4 defaults to HD on the emulator
+  or FHD on a phone at 60 fps with Quality encoding. Choose HD or FHD,
+  24/30/60 fps, and Fast/Balanced/Quality in Export. Choices live in editor
+  preferences. GIF controls remain separate. The button stays busy until
+  the export settles. Back requests confirmation while rendering and waits
+  during publication. On API 37, the split four-second
   fixture exported 240 H.264 frames at 576 × 1280 and 60 fps with AAC audio.
   Back opened the stop confirmation, a second Back dismissed it, and Back
   after completion dismissed the card while leaving the editor open.
