@@ -42193,6 +42193,47 @@ index c48516ed..a2071e2c 100644
 -	return `The ${normalizedExtension.toUpperCase()} export could not be saved through the temp-file streaming path, and Recordly will not fall back to the legacy in-memory path for MP4 exports. Please retry the export.`;
 +	return `The ${normalizedExtension.toUpperCase()} export could not be saved through the temp-file streaming path, and ${appDisplayName} will not fall back to the legacy in-memory path for MP4 exports. Please retry the export.`;
  }
+diff --git a/src/lib/exporter/forwardFrameSource.ts b/src/lib/exporter/forwardFrameSource.ts
+index bd1afde7..439d0442 100644
+--- a/src/lib/exporter/forwardFrameSource.ts
++++ b/src/lib/exporter/forwardFrameSource.ts
+@@ -9,6 +9,8 @@ const DEFAULT_MAX_PENDING_FRAMES = 32;
+ export interface ForwardFrameSourceMetadata {
+ 	width: number;
+ 	height: number;
++	/** Display rotation from the container (degrees, demuxer convention); 0 when absent. */
++	rotation?: number;
+ 	duration: number;
+ 	mediaStartTime?: number;
+ 	streamStartTime?: number;
+@@ -85,6 +87,7 @@ export class ForwardFrameSource {
+ 		this.metadata = {
+ 			width: videoStream?.width || 0,
+ 			height: videoStream?.height || 0,
++			rotation: videoStream?.rotation || 0,
+ 			duration: mediaInfo.duration,
+ 			mediaStartTime,
+ 			streamStartTime,
+@@ -279,6 +282,9 @@ export class ForwardFrameSource {
+ 				);
+ 				return new VideoFrame(this.heldFrame, {
+ 					timestamp: this.heldFrame.timestamp,
++					...(this.heldFrame.duration != null
++						? { duration: this.heldFrame.duration }
++						: {}),
+ 				});
+ 			}
+ 
+@@ -297,6 +303,9 @@ export class ForwardFrameSource {
+ 				this.pendingFrames.unshift(nextFrame);
+ 				return new VideoFrame(this.heldFrame, {
+ 					timestamp: this.heldFrame.timestamp,
++					...(this.heldFrame.duration != null
++						? { duration: this.heldFrame.duration }
++						: {}),
+ 				});
+ 			}
+ 
 diff --git a/src/lib/exporter/gifExporterConfig.ts b/src/lib/exporter/gifExporterConfig.ts
 index 4078de49..d0a41613 100644
 --- a/src/lib/exporter/gifExporterConfig.ts
@@ -43419,6 +43460,352 @@ index 80b6a07e..963a943b 100644
  }
  
  export interface VideoDecodeFailureContext {
+diff --git a/src/lib/exporter/webcamFrameSource.test.ts b/src/lib/exporter/webcamFrameSource.test.ts
+new file mode 100644
+index 00000000..df92fe42
+--- /dev/null
++++ b/src/lib/exporter/webcamFrameSource.test.ts
+@@ -0,0 +1,214 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const { initializeMock, getFrameAtTimeMock, metadataMock, frameMock } = vi.hoisted(() => ({
++	initializeMock: vi.fn(),
++	getFrameAtTimeMock: vi.fn(),
++	metadataMock: { current: { width: 1280, height: 720, rotation: 0, duration: 5 } },
++	frameMock: { current: null as unknown },
++}));
++
++vi.mock("./forwardFrameSource", () => ({
++	ForwardFrameSource: class {
++		cancel = vi.fn();
++		destroy = vi.fn(async () => undefined);
++		getFrameAtTime = getFrameAtTimeMock;
++		initialize = initializeMock;
++	},
++}));
++
++interface MockCanvasContext {
++	drawImage: ReturnType<typeof vi.fn>;
++	rotate: ReturnType<typeof vi.fn>;
++	translate: ReturnType<typeof vi.fn>;
++}
++
++class MockVideoFrame {
++	static instances: MockVideoFrame[] = [];
++	source: unknown;
++	init: { timestamp?: number; duration?: number } | undefined;
++	rotation = 0;
++	codedWidth = 720;
++	codedHeight = 1280;
++	displayWidth = 720;
++	displayHeight = 1280;
++	close = vi.fn();
++
++	constructor(source: unknown, init?: { timestamp?: number; duration?: number }) {
++		this.source = source;
++		this.init = init;
++		MockVideoFrame.instances.push(this);
++	}
++}
++
++function makeDecodedFrame(overrides: Record<string, unknown> = {}) {
++	return {
++		codedWidth: 1280,
++		codedHeight: 720,
++		displayWidth: 1280,
++		displayHeight: 720,
++		timestamp: 42,
++		duration: 16_667,
++		close: vi.fn(),
++		...overrides,
++	};
++}
++
++describe("WebcamFrameSource rotation normalization", () => {
++	let canvases: Array<{ width: number; height: number; context: MockCanvasContext }>;
++	let createImageBitmapMock: ReturnType<typeof vi.fn>;
++
++	beforeEach(() => {
++		vi.clearAllMocks();
++		MockVideoFrame.instances = [];
++		metadataMock.current = { width: 1280, height: 720, rotation: 0, duration: 5 };
++		frameMock.current = makeDecodedFrame();
++		initializeMock.mockImplementation(async () => metadataMock.current);
++		getFrameAtTimeMock.mockImplementation(async () => frameMock.current);
++		canvases = [];
++		createImageBitmapMock = vi.fn(async (canvas: unknown) => ({
++			source: canvas,
++			close: vi.fn(),
++		}));
++
++		Object.assign(globalThis, {
++			VideoFrame: MockVideoFrame,
++			createImageBitmap: createImageBitmapMock,
++			document: {
++				createElement: vi.fn((tag: string) => {
++					if (tag !== "canvas") {
++						throw new Error(`Unexpected element requested in test: ${tag}`);
++					}
++					const context: MockCanvasContext = {
++						drawImage: vi.fn(),
++						rotate: vi.fn(),
++						translate: vi.fn(),
++					};
++					const canvas = { width: 0, height: 0, context, getContext: () => context };
++					canvases.push(canvas);
++					return canvas;
++				}),
++			},
++		});
++	});
++
++	it("passes frames through when the container has no rotation", async () => {
++		const { WebcamFrameSource } = await import("./webcamFrameSource");
++		const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++		await source.initialize();
++
++		const frame = await source.getFrameAtTime(0.5);
++
++		expect(frame).toBe(frameMock.current);
++		expect(canvases).toHaveLength(0);
++	});
++
++	it("passes frames through when the browser already applied the rotation", async () => {
++		// Chrome/WebView 138+: the frame carries the demuxer rotation and its
++		// display dimensions are already swapped.
++		metadataMock.current = { width: 1280, height: 720, rotation: 270, duration: 5 };
++		frameMock.current = makeDecodedFrame({
++			displayWidth: 720,
++			displayHeight: 1280,
++			rotation: 270,
++		});
++		const { WebcamFrameSource } = await import("./webcamFrameSource");
++		const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++		await source.initialize();
++
++		const frame = await source.getFrameAtTime(0.5);
++
++		expect(frame).toBe(frameMock.current);
++		expect(canvases).toHaveLength(0);
++	});
++
++	it("bakes a clockwise 270 degree rotation when an older WebView ignored it", async () => {
++		metadataMock.current = { width: 1280, height: 720, rotation: 270, duration: 5 };
++		const decoded = makeDecodedFrame();
++		frameMock.current = decoded;
++		const { WebcamFrameSource } = await import("./webcamFrameSource");
++		const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++		await source.initialize();
++
++		const frame = await source.getFrameAtTime(0.5);
++
++		expect(frame).toBeInstanceOf(MockVideoFrame);
++		expect(frame).not.toBe(decoded);
++		expect(canvases).toHaveLength(1);
++		expect(canvases[0]).toMatchObject({ width: 720, height: 1280 });
++		expect(canvases[0].context.translate).toHaveBeenCalledWith(360, 640);
++		expect(canvases[0].context.rotate).toHaveBeenCalledWith((270 * Math.PI) / 180);
++		expect(canvases[0].context.drawImage).toHaveBeenCalledWith(decoded, -640, -360, 1280, 720);
++		expect((decoded.close as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(1);
++		expect(MockVideoFrame.instances[0].init).toEqual({ timestamp: 42, duration: 16_667 });
++		const bitmap = await createImageBitmapMock.mock.results[0].value;
++		expect(bitmap.close).toHaveBeenCalledTimes(1);
++	});
++
++	it("bakes a clockwise 90 degree rotation without swapping dimensions for 180", async () => {
++		metadataMock.current = { width: 1280, height: 720, rotation: 180, duration: 5 };
++		frameMock.current = makeDecodedFrame();
++		const { WebcamFrameSource } = await import("./webcamFrameSource");
++		const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++		await source.initialize();
++
++		await source.getFrameAtTime(0.5);
++
++		expect(canvases[0]).toMatchObject({ width: 1280, height: 720 });
++		expect(canvases[0].context.rotate).toHaveBeenCalledWith(Math.PI);
++	});
++
++	it("normalizes a negative container rotation to the equivalent clockwise turn", async () => {
++		metadataMock.current = { width: 1280, height: 720, rotation: -90, duration: 5 };
++		frameMock.current = makeDecodedFrame();
++		const { WebcamFrameSource } = await import("./webcamFrameSource");
++		const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++		await source.initialize();
++
++		await source.getFrameAtTime(0.5);
++
++		expect(canvases[0]).toMatchObject({ width: 720, height: 1280 });
++		expect(canvases[0].context.rotate).toHaveBeenCalledWith((270 * Math.PI) / 180);
++	});
++
++	it("closes the ImageBitmap when VideoFrame construction fails", async () => {
++		metadataMock.current = { width: 1280, height: 720, rotation: 90, duration: 5 };
++		const decoded = makeDecodedFrame();
++		frameMock.current = decoded;
++		const bitmap = { close: vi.fn() };
++		createImageBitmapMock.mockResolvedValueOnce(bitmap);
++		class ThrowingVideoFrame {
++			constructor() {
++				throw new Error("frame construction failed");
++			}
++		}
++		Object.assign(globalThis, { VideoFrame: ThrowingVideoFrame });
++		try {
++			const { WebcamFrameSource } = await import("./webcamFrameSource");
++			const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++			await source.initialize();
++
++			const frame = await source.getFrameAtTime(0.5);
++
++			expect(frame).toBe(decoded);
++			expect(decoded.close).not.toHaveBeenCalled();
++			expect(bitmap.close).toHaveBeenCalledTimes(1);
++		} finally {
++			Object.assign(globalThis, { VideoFrame: MockVideoFrame });
++		}
++	});
++
++	it("keeps the decoded frame when baking fails", async () => {
++		metadataMock.current = { width: 1280, height: 720, rotation: 90, duration: 5 };
++		const decoded = makeDecodedFrame();
++		frameMock.current = decoded;
++		createImageBitmapMock.mockRejectedValueOnce(new Error("bitmap failed"));
++		const { WebcamFrameSource } = await import("./webcamFrameSource");
++		const source = new WebcamFrameSource("file:///tmp/webcam.mp4", false);
++		await source.initialize();
++
++		const frame = await source.getFrameAtTime(0.5);
++
++		expect(frame).toBe(decoded);
++		expect(decoded.close).not.toHaveBeenCalled();
++	});
++});
+diff --git a/src/lib/exporter/webcamFrameSource.ts b/src/lib/exporter/webcamFrameSource.ts
+index de46e070..66f8c32e 100644
+--- a/src/lib/exporter/webcamFrameSource.ts
++++ b/src/lib/exporter/webcamFrameSource.ts
+@@ -1,11 +1,18 @@
+ import { getEffectiveVideoStreamDurationSeconds } from "@/lib/mediaTiming";
+ import { ForwardFrameSource } from "./forwardFrameSource";
+ 
++/** Modulo-normalizes to [0, 360) and snaps to a quarter turn, like WebCodecs rotation. */
++function normalizeDegrees(value: number): number {
++	const normalized = ((value % 360) + 360) % 360;
++	return (Math.round(normalized / 90) * 90) % 360;
++}
++
+ /** Restarts the forward decoder when an uploaded webcam reaches a new loop. */
+ export class WebcamFrameSource {
+ 	private source = new ForwardFrameSource();
+ 	private lastTime = 0;
+ 	private cancelled = false;
++	private rotation = 0;
+ 	duration: number | undefined;
+ 
+ 	constructor(
+@@ -15,9 +22,83 @@ export class WebcamFrameSource {
+ 
+ 	async initialize(): Promise<void> {
+ 		const metadata = await this.source.initialize(this.url);
++		this.rotation = metadata.rotation ?? 0;
+ 		this.duration = getEffectiveVideoStreamDurationSeconds(metadata);
+ 	}
+ 
++	/**
++	 * Orientation is normally applied by the browser: WebDemuxer passes the
++	 * container rotation in the VideoDecoderConfig, and Chrome/WebView 138+
++	 * expose it on the decoded VideoFrame (whose display dimensions swap and
++	 * whose canvas draws come out upright). Older WebViews ignore the config
++	 * field, leaving rotation 0 with coded dimensions, so every downstream
++	 * consumer of displayWidth/displayHeight would lay the frame out sideways.
++	 * Bake the missing rotation in here -- the one seam every webcam draw path
++	 * (staging canvas, frame cache, motion-blur composite) passes through --
++	 * and pass frames through untouched when the browser already applied it.
++	 */
++	private async normalizeFrameRotation(frame: VideoFrame | null): Promise<VideoFrame | null> {
++		if (!frame) {
++			return frame;
++		}
++		const expected = normalizeDegrees(this.rotation);
++		if (expected === 0) {
++			return frame;
++		}
++		const frameRotation = normalizeDegrees(frame.rotation ?? 0);
++		if (frameRotation === expected) {
++			return frame;
++		}
++
++		let normalized: VideoFrame;
++		try {
++			const swap = expected % 180 !== 0;
++			const targetWidth = swap ? frame.codedHeight : frame.codedWidth;
++			const targetHeight = swap ? frame.codedWidth : frame.codedHeight;
++			const canvas = document.createElement("canvas");
++			canvas.width = targetWidth;
++			canvas.height = targetHeight;
++			const context = canvas.getContext("2d");
++			if (!context) {
++				return frame;
++			}
++			context.translate(targetWidth / 2, targetHeight / 2);
++			context.rotate(((expected - frameRotation) * Math.PI) / 180);
++			context.drawImage(
++				frame,
++				-frame.displayWidth / 2,
++				-frame.displayHeight / 2,
++				frame.displayWidth,
++				frame.displayHeight,
++			);
++			const init: VideoFrameInit = {
++				timestamp: frame.timestamp,
++				...(frame.duration != null ? { duration: frame.duration } : {}),
++			};
++			if (typeof createImageBitmap === "function") {
++				const bitmap = await createImageBitmap(canvas);
++				try {
++					normalized = new VideoFrame(bitmap, init);
++				} finally {
++					try {
++						bitmap.close();
++					} catch {
++						// The new frame owns its copy; a close failure must not
++						// discard it (the outer catch would leak it).
++					}
++				}
++			} else {
++				normalized = new VideoFrame(canvas, init);
++			}
++		} catch {
++			// Never break an export for orientation: keep the decoded frame as-is.
++			// Nothing has been closed yet, so the caller still owns `frame`.
++			return frame;
++		}
++		frame.close();
++		return normalized;
++	}
++
+ 	async getFrameAtTime(time: number): Promise<VideoFrame | null> {
+ 		if (this.loop && time + 0.001 < this.lastTime) {
+ 			const previous = this.source;
+@@ -34,7 +115,8 @@ export class WebcamFrameSource {
+ 		}
+ 		if (this.cancelled) return null;
+ 		this.lastTime = time;
+-		return this.source.getFrameAtTime(time);
++		const frame = await this.source.getFrameAtTime(time);
++		return this.normalizeFrameRotation(frame);
+ 	}
+ 
+ 	cancel(): void {
+@@ -43,7 +125,7 @@ export class WebcamFrameSource {
+ 	}
+ 
+ 	async destroy(): Promise<void> {
+-		this.cancel();
++		this.cancelled = true;
+ 		await this.source.destroy();
+ 	}
+ }
 diff --git a/src/lib/feedback/diagnostics.test.ts b/src/lib/feedback/diagnostics.test.ts
 index 1bc3ed6c..65dbafe5 100644
 --- a/src/lib/feedback/diagnostics.test.ts
