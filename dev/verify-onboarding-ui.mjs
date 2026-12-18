@@ -202,7 +202,7 @@ try {
 			const home = page.locator(".cut-dashboard");
 			await home.getByRole("button", { name: "Settings", exact: true }).tap();
 			const settings = page.getByRole("dialog", { name: "Settings", exact: true });
-			await settings.getByRole("tab", { name: "Dev", exact: true }).tap();
+			await settings.getByRole("tab", { name: "Recording", exact: true }).tap();
 			await settings.getByRole("button", { name: "Take the tour", exact: true }).tap();
 			await tour.waitFor();
 			assert.equal(await tour.locator(".cut-onboarding-count").textContent(), "1 / 5");

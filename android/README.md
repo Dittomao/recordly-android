@@ -56,7 +56,13 @@ treating the API level as the gate.
   on a device before relying on uninterrupted webcam coverage.
 - A foreground service, bounded wake lock and raised renderer priority protect
   active exports. Keep the app open. Back and the progress card ask before
-  stopping. Android library deletion is permanent and requires confirmation.
+  stopping during rendering. After publishing starts, Back waits for the save
+  result. If saving fails, close the card and reopen Export to use Save Again
+  without rendering twice. Starting a new export replaces the pending copy.
+  The pending copy is available in the current editor session only. The
+  session requests protection during rendering, optimization and save retries.
+  The bridge forwards those changes in order, independently of card visibility.
+  Android library deletion is permanent and requires confirmation.
 - Idle capture cleanup checks scratch directories older than two hours.
   Library cleanup and throttled startup sweeps check unreferenced import
   scratch files and wallpapers older than an hour, skipping unreadable projects.
@@ -242,7 +248,7 @@ treating the API level as the gate.
   Look opens on Frame. The frame settings use the Bencho Wake slider in one
   column: Padding and Corner radius first, then Shadow and Blur. Each row
   shows its current value; the bars rise with drag speed and settle back.
-  Wallpapers have their own Background tab. All five Look tabs fit at 360 px
+  Wallpapers have their own Background tab. The Frame, Background and Webcam tabs fit at 360 px
   and wider, and the panel fades at the bottom when more settings are below.
   Tapping the empty Zoom lane scrubs; **Zoom → Add zoom** creates a manual block.
   Dragging the playhead or ruler seeks with a finger. The playhead preserves
@@ -256,6 +262,25 @@ treating the API level as the gate.
   compact Export label leaves room for the project name while keeping its
   touch target, and the title truncates as one line at 360 px.
   Aspect ratio and Crop sit at the start of the preview toolbar.
+  The magnifier zooms the timeline around the playhead. The navigation slider
+  seeks across the entire take while magnified. Minus zooms back out. Trims
+  preserve the visible span where possible. Selecting a clip and opening
+  Settings allows merging with compatible neighbors and placing a temporary
+  marker. Adding at the same time selects the existing marker. Drag it to move
+  it or tap Remove marker. Zoom stays available during selection. Switching
+  tools clears the selection. The slider follows a requested seek while the
+  video decoder catches up.
+  Select a zoom or audio block to reach its delete button in the inspector
+  header. In Manual mode, pause and drag the preview to set focus. The webcam
+  and annotation controls have their own gestures. Existing captions remain
+  editable. Android omits automatic caption generation and desktop motion
+  presets. Automatically adding zooms to new takes remains a user setting.
+  MP4 export shows the native HD (emulator) or FHD (phone) recipe at 60 fps
+  with Quality encoding. GIF controls remain separate. The progress card
+  keeps Open export available until dismissal. On API 37, the split four-second
+  fixture exported 240 H.264 frames at 576 × 1280 and 60 fps with AAC audio.
+  Back opened the stop confirmation, a second Back dismissed it, and Back
+  after completion dismissed the card while leaving the editor open.
   Android Back walks the active flow instead of leaving: it dismisses an open
   menu or dialog, closes the current crop, aspect, rename or export overlay,
   inline tool panel or Settings sheet, or cancels a Home rename/search/
@@ -301,7 +326,7 @@ treating the API level as the gate.
   still stay on the phone until export/share — creating an account does not
   upload them. It stores completion in app settings, uses the same light and
   dark Cut Room palette, and can be replayed from
-  **Settings → Dev → Take the tour**.
+  **Settings → Recording → Take the tour**.
 - Firebase (Android only): the native side owns auth and analytics because
   the renderer's loopback origin changes per launch. Kotlin initializes
   Firebase manually from public client identifiers in

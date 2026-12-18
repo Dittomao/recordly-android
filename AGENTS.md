@@ -359,6 +359,20 @@ deferred setup. Library deletion is permanent. Keep the progress card Back
 confirmation and the hidden Android cursor switch. Live rotation and fallback
 stop handoff still need dedicated device checks.
 
+## Touch editor handoff (2026-12-18)
+
+- Cut Room renders TouchTimelineControls in the tool row. Preserve ruler
+  scrubbing, timeline magnification through trims and the native motion
+  contract. Use existing clip merge and region deletion commands.
+- PlaybackView owns manual focus hit testing. Child controls handle their own
+  pointers. MP4 settings follow TouchPresentation via touchMp4Settings.
+  Keep the Android progress card and Settings → Recording → Take the tour.
+- The export session owns foreground protection through `setExportInProgress`.
+  The card's active flag is for Back navigation. Keep Save Again available
+  after dismissal and test with `node dev/verify-cut-room-ui.mjs --save-recovery`.
+- Run both packaged UI verifiers in docs/COMMANDS.md after renderer changes.
+  Refresh Graphify with `graphify update .` and check changed symbols via MCP.
+
 ## Open work and known limits
 
 - **The in-take HUD is visible in full-display recordings.** During the

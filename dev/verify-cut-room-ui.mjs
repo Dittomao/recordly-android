@@ -30,6 +30,7 @@ api.listProjectFiles = async () => ({ success: true, entries: projects });
 api.listRecordings = async () => ({ success: true, value: [raw] });
 api.showRecordingHud = async () => { window.__cutRoomTest.record++; return { success: true }; };
 api.getAccessibilityPermissionStatus = async () => ({ success: true, trusted: true, enabled: true, connected: true, prompted: false });
+api.openAudioFilePicker = async () => ({ success: true, path: media });
 api.openVideoFilePicker = async () => {
 	window.__cutRoomTest.picker++;
 	return { success: true, path: media };
@@ -104,6 +105,56 @@ async function verifyPlayheadTracking(page, editor, screen, ruler) {
 	} finally {
 		await cdp.detach();
 	}
+}
+
+// Use real WebCodecs rendering with a controlled failure at publication.
+async function verifySaveRecovery(page, editor, back) {
+	await page.evaluate(() => {
+		const api = window.electronAPI;
+		const state = window.__cutRoomTest;
+		state.activity = [];
+		state.streams = 0;
+		state.saved = [];
+		api.setExportInProgress = (active) => state.activity.push(active);
+		api.openExportStream = async () => ({
+			success: true, streamId: String(++state.streams), tempPath: "/tmp/video.mp4",
+		});
+		api.writeExportStreamChunk = async () => ({ success: true });
+		api.closeExportStream = async () => ({ success: true, tempPath: "/tmp/video.mp4" });
+		api.finalizeExportedVideo = async ({ tempPath }) => {
+			state.saved.push(tempPath);
+			if (state.saved.length === 1) return { success: false, message: "Disk full" };
+			return new Promise((resolve) => {
+				state.finishSave = () => resolve({ success: true, path: "/Movies/video.mp4" });
+			});
+		};
+	});
+	const open = editor.getByRole("button", { name: "Export", exact: true });
+	const card = page.locator(".cut-export-card");
+	const saveAgain = page.getByRole("button", { name: "Save Again" });
+	await open.tap();
+	await page.getByRole("button", { name: "Export Video" }).tap();
+	await card.locator("[data-export-error-details]").waitFor({ timeout: 90000 });
+	assert.match(await card.innerText(), /Disk full/);
+	await saveAgain.waitFor();
+	assert(await back());
+	await card.waitFor({ state: "detached" });
+	await open.tap();
+	await saveAgain.tap();
+	await card.getByText("Saving…").waitFor();
+	assert(await back());
+	await page.evaluate(() => window.__cutRoomTest.finishSave());
+	await card.getByText("Open export").waitFor();
+	await page.waitForFunction(() => window.__cutRoomTest.activity.at(-1) === false);
+	const result = await page.evaluate(() => {
+		const { streams, saved, activity } = window.__cutRoomTest;
+		return { streams, saved, activity };
+	});
+	assert.deepEqual(result, { streams: 1, saved: ["/tmp/video.mp4", "/tmp/video.mp4"], activity: [true, false, true, false] });
+	assert(await back());
+	await card.waitFor({ state: "detached" });
+	await open.waitFor();
+	console.log("Export recovery passed", result);
 }
 
 async function watchOverlays(page) {
@@ -200,6 +251,8 @@ try {
 			assert.equal(await settings.locator(".app-settings-body").evaluate((node) => getComputedStyle(node).paddingInlineStart), "16px");
 			await settings.getByRole("tab", { name: "Motion", exact: true }).tap();
 			await settings.locator('[role="tabpanel"][data-settings-section="motion"]').waitFor();
+			assert.equal(await settings.getByRole("tab", { name: "Dev", exact: true }).count(), 0);
+			assert.equal(await settings.getByText(/Connect neighboring zooms|Cinematic/).count(), 0);
 			await settings.getByRole("tab", { name: "General", exact: true }).tap();
 			await page.screenshot({ path: join(out, `settings-${width}.png`), animations: "disabled" });
 			await settings.getByRole("button", { name: "Close", exact: true }).tap();
@@ -304,6 +357,9 @@ try {
 				const root = document.querySelector(".cut-editor");
 				return Boolean(root) && root.getAnimations().every((animation) => animation.playState !== "running");
 			});
+			if (width === 360 && process.argv.includes("--save-recovery")) {
+				await verifySaveRecovery(page, editor, back);
+			}
 			const zoom = editor.locator('[data-timeline-row="row-zoom"]');
 			assert.equal(await screen.locator(".cut-track-label").textContent(), "Screen");
 			assert.equal(await zoom.locator(".cut-track-label").textContent(), "Zoom");
@@ -467,6 +523,57 @@ try {
 			if (width === 360) await verifyPlayheadTracking(page, editor, screen, scrub);
 			await editor.getByRole("button", { name: "Undo", exact: true }).tap();
 			await screen.locator('[data-timeline-item][data-variant="clip"]').nth(1).waitFor({ state: "detached" });
+			if (width === 360) {
+				await page.touchscreen.tap(scrub.x + scrub.width * 0.55, scrub.y + 14);
+				await editor.getByRole("button", { name: "Split here" }).tap();
+				const clips = screen.locator('[data-timeline-item][data-variant="clip"]');
+				await clips.nth(1).waitFor();
+				await clips.first().tap();
+				await editor.getByRole("button", { name: "Settings", exact: true }).tap();
+				await editor.getByRole("button", { name: "Merge with next" }).tap();
+				await clips.nth(1).waitFor({ state: "detached" });
+				await editor.getByRole("button", { name: "Settings", exact: true }).tap();
+				await editor.getByRole("button", { name: "Add temporary marker" }).tap();
+				const marker = editor.locator("[data-timeline-marker]");
+				await marker.waitFor();
+				const removeMarker = editor.getByRole("button", { name: "Remove marker" });
+				await removeMarker.waitFor();
+				await editor.getByRole("button", { name: "Settings", exact: true }).tap();
+				await editor.getByRole("button", { name: "Add temporary marker" }).tap();
+				await removeMarker.waitFor();
+				assert.equal(await marker.count(), 1, "Adding at the same position reselects the marker");
+				await editor.getByRole("button", { name: "Zoom timeline in" }).tap();
+				const slider = editor.getByRole("slider", { name: "Navigate timeline" });
+				await withinViewport(page, slider, "Navigation with a selected marker");
+				assert((await slider.boundingBox()).width >= 44);
+				await withinViewport(page, removeMarker, "Remove marker while zoomed");
+				await editor.getByRole("button", { name: "Zoom timeline out" }).tap();
+				await editor.getByRole("button", { name: "Zoom", exact: true }).tap();
+				await removeMarker.waitFor({ state: "detached" });
+				await editor.getByRole("button", { name: "Trim", exact: true }).tap();
+				const initial = await marker.boundingBox();
+				const cdp = await page.context().newCDPSession(page);
+				await dragTouch(cdp, initial.x + initial.width / 2, initial.y + initial.height / 2, initial.x + 70);
+				await cdp.detach();
+				assert((await marker.boundingBox()).x > initial.x + 20, "Touch must move the marker");
+				await editor.getByRole("button", { name: "Remove marker" }).tap();
+				await marker.waitFor({ state: "detached" });
+			}
+			const magnify = editor.getByRole("button", { name: "Zoom timeline in" });
+			const navigate = editor.getByRole("slider", { name: "Navigate timeline" });
+			await magnify.tap();
+			await withinViewport(page, navigate, "Timeline navigation");
+			const navBox = await navigate.boundingBox();
+			assert(navBox.width >= 44 && navBox.height >= 44);
+			await page.screenshot({ path: join(out, `timeline-${width}.png`) });
+			await page.touchscreen.tap(navBox.x + navBox.width * 0.85, navBox.y + navBox.height / 2);
+			await page.waitForFunction(() => {
+				const slider = document.querySelector(".cut-timeline-controls input");
+				return slider.valueAsNumber > Number(slider.max) * 0.65;
+			});
+			await editor.getByTestId("timeline-playhead").waitFor();
+			await editor.getByRole("button", { name: "Zoom timeline out" }).tap();
+			await navigate.waitFor({ state: "detached" });
 			const zoomLane = await zoom.locator(".cut-track-body").boundingBox();
 			assert(zoomLane);
 			const beforeLaneTap = await time.textContent();
@@ -499,7 +606,25 @@ try {
 			};
 			await editor.getByRole("button", { name: "Settings", exact: true }).tap();
 			const zoomPanel = await checkInlinePanel("Zoom");
-			await zoomPanel.getByRole("button", { name: "Close", exact: true }).tap();
+			assert.equal(await zoomPanel.getByText(/Classic Animation|Cinematic|Presets/).count(), 0);
+			await zoomPanel.getByText("Manual", { exact: true }).tap();
+			const overlay = preview.locator("[data-preview-overlay]");
+			await overlay.waitFor();
+			assert.equal(await overlay.evaluate((node) => getComputedStyle(node).touchAction), "none");
+			const focus = overlay.locator(":scope > div").first();
+			const beforeFocus = await focus.boundingBox();
+			const frameBox = await overlay.boundingBox();
+			const session = await page.context().newCDPSession(page);
+			await dragTouch(session, frameBox.x + frameBox.width / 2, frameBox.y + frameBox.height / 2,
+				frameBox.x + frameBox.width * 0.8, frameBox.y + frameBox.height * 0.8);
+			await session.detach();
+			const afterFocus = await focus.boundingBox();
+			assert(beforeFocus && afterFocus && (afterFocus.x > beforeFocus.x + 2 || afterFocus.y > beforeFocus.y + 2),
+				"Dragging a manual focus must move the focus rectangle");
+			await zoomPanel.getByRole("button", { name: "Delete zoom" }).tap();
+			await zoomBlock.waitFor({ state: "detached" });
+			await editor.getByRole("button", { name: "Undo", exact: true }).tap();
+			await zoomBlock.waitFor();
 			await editor.getByTestId("timeline-scroll").waitFor();
 			await editor.getByRole("button", { name: "Clips", exact: true }).tap();
 			const clips = await checkInlinePanel("Clips");
@@ -602,6 +727,12 @@ try {
 			await editor.getByTestId("timeline-scroll").waitFor();
 			await editor.getByRole("button", { name: "Audio", exact: true }).tap();
 			assert.equal(await volume.inputValue(), "0.5");
+			await audio.getByRole("button", { name: "Add audio" }).tap();
+			const audioBlock = editor.locator('[data-timeline-item][data-variant="audio"]').first();
+			await audioBlock.waitFor();
+			await editor.getByRole("button", { name: "Audio settings" }).tap();
+			await audio.getByRole("button", { name: "Delete audio" }).tap();
+			await audioBlock.waitFor({ state: "detached" });
 			await editor.getByRole("button", { name: "Trim", exact: true }).tap();
 			await audio.waitFor({ state: "hidden" });
 			await editor.getByTestId("timeline-scroll").waitFor();
@@ -622,6 +753,8 @@ try {
 			assert.notEqual(await menu.evaluate((node) => getComputedStyle(node).backgroundColor), "rgba(0, 0, 0, 0)",
 				"Export menu must have an opaque surface");
 			await withinViewport(page, page.getByRole("button", { name: "Export Video" }), "Export Video");
+			assert.match(await menu.locator("[data-touch-mp4]").innerText(), /FHD.*60 fps.*Quality/s);
+			assert.doesNotMatch(await menu.innerText(), /4K|QHD|Custom|Advanced/);
 			const exportText = await page.evaluate(() => document.body.innerText);
 			assert(!exportText.includes("Upgrade"), "Export settings must not offer an Upgrade option");
 			assert(!exportText.includes("for commercial use"), "Export settings must not upsell commercial use");

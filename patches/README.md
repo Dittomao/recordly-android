@@ -28,6 +28,9 @@ The Android build runs the upstream Recordly renderer from
   while the timer is shown.
 - TapSwoop first-run tour with optional sign-in, deferred permission setup,
   live state, theme and reduced-motion support, and replay from Settings
+- Touch timeline zoom, full-take navigation, merge and temporary markers,
+  fixed inspector delete actions, manual focus gestures, Android motion
+  controls, the native MP4 recipe, export stop confirmation and retryable saves
 - Android-only app display name, without changing desktop releases
 - Live Tap focus connection state in Home, the floating recorder, onboarding
   and Settings (reports `enabled`/`connected`, with one-tap Fix/Turn on)

@@ -430,60 +430,6 @@
 		return true;
 	};
 
-	// Tier 1.4: mirror `[data-export-active='true']` into the native
-	// keep-alive (`setExportActive` → foreground service + renderer
-	// priority), so GIF/non-stream exports are protected even though no
-	// export stream session exists. Stream exports also report natively;
-	// either source holds protection up. Changes only — backing off to the
-	// DOM is the renderer's toggle, this just forwards it.
-	var lastExportActive = null;
-	function exportActiveNow() {
-		try { return Boolean(document.querySelector("[data-export-active='true']")); }
-		catch (_) { return false; }
-	}
-	function syncExportActive() {
-		if (typeof host.setExportActive !== "function") return;
-		var active = exportActiveNow();
-		if (active === lastExportActive) return;
-		lastExportActive = active;
-		try { host.setExportActive(active); } catch (_) {}
-	}
-	window.__recordlySyncExportActive = syncExportActive;
-	if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
-		var exportCheckPending = false;
-		function nodeHasExport(node) {
-			if (!node || node.nodeType !== 1) return false;
-			try {
-				if (node.matches && node.matches("[data-export-active='true']")) return true;
-				return Boolean(node.querySelector && node.querySelector("[data-export-active='true']"));
-			} catch (_) { return false; }
-		}
-		function watchExportActive() {
-			if (!document.body) return;
-			new MutationObserver(function (records) {
-				if (exportCheckPending) return;
-				for (var record of records) {
-					var relevant =
-						(record.type === "attributes" && record.attributeName === "data-export-active") ||
-						(record.type === "childList" &&
-							(Array.prototype.some.call(record.addedNodes, nodeHasExport) ||
-								Array.prototype.some.call(record.removedNodes, nodeHasExport)));
-					if (!relevant) continue;
-					exportCheckPending = true;
-					requestAnimationFrame(function () {
-						exportCheckPending = false;
-						syncExportActive();
-					});
-					break;
-				}
-			}).observe(document.body, { childList: true, subtree: true,
-				attributes: true, attributeFilter: ["data-export-active"] });
-			syncExportActive();
-		}
-		if (document.body) watchExportActive();
-		else document.addEventListener("DOMContentLoaded", watchExportActive, { once: true });
-	}
-
 	// Android can only show the launcher during a swipe if our callback is
 	// already disabled at gesture start. Watch navigation changes, not video
 	// frames, slider styles or the editor playhead.
@@ -575,6 +521,13 @@
 
 	window.__recordlyNative = {
 		invoke: function (id, method, argsJson) {
+			// Serialize the session's lifecycle transitions on the JS bridge thread.
+			// The general worker pool can finish a quick stop before its start.
+			if (method === "setExportInProgress" && typeof host.setExportActive === "function") {
+				host.setExportActive(JSON.parse(argsJson)[0] === true);
+				window.__recordlyNativeResolve(String(id), '{"success":true}');
+				return;
+			}
 			host.invoke(String(id), String(method), String(argsJson));
 		},
 		getSync: function (method, argsJson) {

@@ -119,7 +119,7 @@ test('a malformed web-storage snapshot does not break mirroring', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Tier 1.4 — Back during an active export, and export-active mirroring
+// Tier 1.4 — Back during an active export, and session protection
 // ---------------------------------------------------------------------------
 
 class FakeKeyboardEvent {
@@ -239,21 +239,13 @@ test('Back with no export active and nothing open still falls through', () => {
     assert.equal(window.__recordlyDismissCutRoomOverlay(), false);
 });
 
-test('export-active DOM changes are mirrored to the host exactly once per change', () => {
-    const exportNode = new FakeElement('export');
-    const { observers, bySelector, exportCalls } = backHarness({ exportNode });
-    assert.deepEqual(exportCalls, [true]);
-    assert.equal(observers.length, 1);
-
-    // Unrelated attribute churn does not re-report.
-    observers[0].callback([{ type: 'attributes', attributeName: 'class' }]);
-    assert.deepEqual(exportCalls, [true]);
-
-    bySelector["[data-export-active='true']"] = [];
-    observers[0].callback([{ type: 'attributes', attributeName: 'data-export-active' }]);
+test('only session transitions control the export service, in order, even with a mounted card', () => {
+    const { window, exportCalls } = backHarness({ exportNode: new FakeElement('export') });
+    const results = [];
+    window.__recordlyNativeResolve = (id, payload) => results.push([id, JSON.parse(payload).success]);
+    assert.deepEqual(exportCalls, []);
+    window.__recordlyNative.invoke('1', 'setExportInProgress', '[true]');
+    window.__recordlyNative.invoke('2', 'setExportInProgress', '[false]');
     assert.deepEqual(exportCalls, [true, false]);
-
-    // Repeating the same state is not forwarded again.
-    observers[0].callback([{ type: 'attributes', attributeName: 'data-export-active' }]);
-    assert.deepEqual(exportCalls, [true, false]);
+    assert.deepEqual(results, [['1', true], ['2', true]]);
 });

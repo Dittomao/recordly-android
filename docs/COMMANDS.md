@@ -59,11 +59,12 @@ cd recordly-upstream; .\node_modules\.bin\tsc --noEmit
 `node dev/verify-cut-room-ui.mjs` checks the built Android renderer in Chrome
 at 360, 390 and 430 px, using fixture media. It covers Home, library switching
 and search, recording/import calls, project opening, playback, ruler and empty
-Zoom-lane scrubbing, split/undo, explicit Add zoom, inline editing panels, and
-export controls. Tool panels must replace only the timeline and its actions;
-the tests verify an undimmed, playable preview, live padding and wallpaper edits,
+Zoom-lane scrubbing, split/undo, compatible clip merge, temporary markers,
+timeline magnification and navigation, manual focus drag, zoom and audio
+deletion, inline editing panels, and the Android MP4 summary. Tool panels
+replace only the timeline and its actions. The tests verify an undimmed, playable preview, live padding and wallpaper edits,
 and the stacked Wake sliders, with Padding and Corner radius visible on opening
-Look. All five Look tabs must
+Look. All Android Look tabs must
 fit at 360 px, and Advanced must reveal the padding-link switch without scrolling.
 The editor header must fit one 44 px row without shrinking
 Back, rename, or Export. It uses real touch events to check ruler and crop dragging
@@ -72,11 +73,17 @@ timeline endpoints. It also checks a 320×390 viewport and the Android Back adap
 for nested crop, aspect ratio, rename, and export. Desktop Electron uses
 the upstream layout.
 
+Add `--save-recovery` to the Cut Room verifier to render an MP4 in Chrome at
+360 px and simulate a full disk during publication. The check dismisses the
+error via Back, reopens Export, retries the same temp file, and verifies that
+Back during saving cannot cancel publication. It also checks the renderer
+requests foreground protection only during the two active operations.
+
 `node dev/verify-onboarding-ui.mjs` runs the packaged renderer against the
 first-run tour at 360, 390 and 430 px. It checks every page, the required
 microphone and Tap focus setup (Start recording stays disabled until both are
 ready), the disabled Explore/Start gate, no Skip or Escape dismissal,
-completion, one-time persistence, Settings replay, Back, reduced motion and
+completion, one-time persistence, replay from Settings → Recording, Back, reduced motion and
 dark mode.
 
 `node dev/verify-cut-room-chrome.mjs` checks a running debug app with `ffmpeg`

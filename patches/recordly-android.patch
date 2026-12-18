@@ -1003,7 +1003,7 @@ index 00000000..1131c248
 +  );
 +}
 diff --git a/src/components/auth/RecordingPermissionsSettings.tsx b/src/components/auth/RecordingPermissionsSettings.tsx
-index a1620b05..5cdc2b21 100644
+index a1620b05..604dbe43 100644
 --- a/src/components/auth/RecordingPermissionsSettings.tsx
 +++ b/src/components/auth/RecordingPermissionsSettings.tsx
 @@ -4,10 +4,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
@@ -1147,6 +1147,15 @@ index a1620b05..5cdc2b21 100644
  												<WarningCircle aria-hidden size={15} />
  											) : null}
  											{statusLabel(id, status)}
+@@ -347,7 +378,7 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+ 			)}
+ 			{onReview && (
+ 				<Button variant="secondary" size="sm" className="self-start" onClick={onReview}>
+-					{t("settings.permissions.reviewSetup", "Review permission setup")}
++					{androidDisplayName ? t("editing.takeTheTour", "Take the tour") : t("settings.permissions.reviewSetup", "Review permission setup")}
+ 				</Button>
+ 			)}
+ 		</div>
 diff --git a/src/components/auth/RecordlyAccountMenu.tsx b/src/components/auth/RecordlyAccountMenu.tsx
 index 67be43f1..3bdfb93b 100644
 --- a/src/components/auth/RecordlyAccountMenu.tsx
@@ -17362,6 +17371,76 @@ index 00000000..8953dfb0
 +		</motion.button>
 +	);
 +}
+diff --git a/src/components/video-editor/AnnotationOverlay.tsx b/src/components/video-editor/AnnotationOverlay.tsx
+index bc7c7565..4f1eaa5c 100644
+--- a/src/components/video-editor/AnnotationOverlay.tsx
++++ b/src/components/video-editor/AnnotationOverlay.tsx
+@@ -1,3 +1,4 @@
++import { isTouchHost } from "./touchZoomPolicy";
+ import { getSquircleCssRadius } from "@/lib/geometry/squircle";
+ import { useScopedT } from "@/contexts/I18nContext";
+ import { type CSSProperties, useEffect, useRef, useState } from "react";
+@@ -80,6 +81,7 @@ export function AnnotationOverlay({
+ 
+ 	const isDraggingRef = useRef(false);
+ 	const dragOriginRef = useRef({ x, y });
++	const editOnTap = useRef(false);
+ 	const rndRef = useRef<Rnd>(null);
+ 	const textInputRef = useRef<HTMLTextAreaElement>(null);
+ 	const [textDraft, setTextDraft] = useState<string | null>(null);
+@@ -294,12 +296,14 @@ export function AnnotationOverlay({
+ 			disableDragging={isEditing}
+ 			cancel="textarea"
+ 			data-annotation-id={annotation.id}
++			data-large-resize={width >= 72 && height >= 72 || undefined}
+ 			position={{ x, y }}
+ 			size={{ width, height }}
+ 			minWidth={Math.max(1, safeRecordingRect.width * sceneTransform.scale * 0.01)}
+ 			minHeight={Math.max(1, safeRecordingRect.height * sceneTransform.scale * 0.01)}
+ 			scale={interactionScale}
+ 			onDragStart={(_event, data) => {
++				editOnTap.current = isSelected && isTouchHost();
+ 				dragOriginRef.current = { x: data.x, y: data.y };
+ 				onClick(annotation.id);
+ 				isDraggingRef.current = true;
+@@ -308,6 +312,7 @@ export function AnnotationOverlay({
+ 				const origin = dragOriginRef.current;
+ 				if (Math.hypot(d.x - origin.x, d.y - origin.y) * interactionScale < 2) {
+ 					rndRef.current?.updatePosition(origin);
++					if (editOnTap.current) beginTextEdit();
+ 				} else {
+ 					const next = screenRectToRecordingPercent({ x: d.x, y: d.y, width, height });
+ 					onPositionChange(annotation.id, next.position);
+diff --git a/src/components/video-editor/CropControl.tsx b/src/components/video-editor/CropControl.tsx
+index 06db4887..36f46d63 100644
+--- a/src/components/video-editor/CropControl.tsx
++++ b/src/components/video-editor/CropControl.tsx
+@@ -1,3 +1,4 @@
++import { isTouchHost } from "./touchZoomPolicy";
+ import { useScopedT } from "@/contexts/I18nContext";
+ import { useEffect, useId, useRef, type PointerEvent } from "react";
+ import { dragCrop, type CropHandle } from "./cropGeometry";
+@@ -18,6 +19,9 @@ export function CropControl({
+ 	lockedRatio = null,
+ }: CropControlProps) {
+ 	const te = useScopedT("editing");
++	// Leave a draggable center even for a very small crop.
++	const hit = isTouchHost() ? "min(44px, 40%)" : "20px";
++	const edge = "calc(100% - " + hit + ")";
+ 	const canvasRef = useRef<HTMLCanvasElement>(null);
+ 	const containerRef = useRef<HTMLDivElement>(null);
+ 	const drag = useRef<{
+@@ -187,8 +191,8 @@ export function CropControl({
+ 						style={{
+ 							left: handle.includes("w") ? 0 : handle.includes("e") ? "100%" : "50%",
+ 							top: handle.includes("n") ? 0 : handle.includes("s") ? "100%" : "50%",
+-							width: handle === "n" || handle === "s" ? "calc(100% - 20px)" : 20,
+-							height: handle === "e" || handle === "w" ? "calc(100% - 20px)" : 20,
++							width: handle === "n" || handle === "s" ? edge : hit,
++							height: handle === "e" || handle === "w" ? edge : hit,
+ 							transform: "translate(-50%, -50%)",
+ 							cursor: `${handle}-resize`,
+ 						}}
 diff --git a/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx b/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx
 index 1561418f..ac10e49c 100644
 --- a/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx
@@ -17377,14 +17456,16 @@ index 1561418f..ac10e49c 100644
  	expect(basic).not.toContain("NVIDIA CUDA");
  	if (format === "mp4") {
 diff --git a/src/components/video-editor/ExportSettingsMenu.tsx b/src/components/video-editor/ExportSettingsMenu.tsx
-index 58d2d56c..d6e1b01e 100644
+index 58d2d56c..bb711209 100644
 --- a/src/components/video-editor/ExportSettingsMenu.tsx
 +++ b/src/components/video-editor/ExportSettingsMenu.tsx
-@@ -1,9 +1,9 @@
+@@ -1,9 +1,11 @@
  import { Card, Description, Input, Label } from "@heroui/react";
  import { useOptionalBilling } from "@/components/billing/BillingProvider";
  import { canExportCaptionFiles } from "@/components/billing/captionFileAccess";
 -import { PlusBadge } from "@/components/billing/PlusBadge";
++import { isTouchHost } from "./touchZoomPolicy";
++import { touchMp4Settings } from "./exportPreferences";
 +import { GlassActionButton } from "@/components/liquid-glass/glass-action-button";
  import { Button } from "@/components/ui/button";
 -import { DownloadSimple as Download, FilmSlate as Film, Image } from "@/components/ui/icons";
@@ -17392,7 +17473,7 @@ index 58d2d56c..d6e1b01e 100644
  import { Switch } from "@/components/ui/switch";
  import { useScopedT } from "@/contexts/I18nContext";
  import type {
-@@ -52,13 +52,27 @@ interface ExportSettingsMenuProps {
+@@ -52,13 +54,27 @@ interface ExportSettingsMenuProps {
  	onGifLoopChange?: (loop: boolean) => void;
  	gifSizePreset: GifSizePreset;
  	onGifSizePresetChange?: (preset: GifSizePreset) => void;
@@ -17421,7 +17502,7 @@ index 58d2d56c..d6e1b01e 100644
  export function ExportSettingsMenu({
  	advancedExportSettings = false,
  	onAdvancedExportSettingsChange,
-@@ -89,13 +103,24 @@ export function ExportSettingsMenu({
+@@ -89,17 +105,31 @@ export function ExportSettingsMenu({
  	gifSizePreset,
  	onGifSizePresetChange,
  	onExport,
@@ -17447,14 +17528,39 @@ index 58d2d56c..d6e1b01e 100644
  	const billing = useOptionalBilling();
  	const captionFilesAvailable = canExportCaptionFiles(billing);
  	const isLegacyModel = exportPipelineModel === "legacy";
-@@ -300,24 +325,19 @@ export function ExportSettingsMenu({
++	const touchMp4 = isTouchHost() ? touchMp4Settings(exportQuality) : null;
++	const dimensions = touchMp4 && mp4OutputDimensions?.[touchMp4.exportQuality];
+ 	const invalidCustom =
++		!touchMp4 &&
+ 		exportFormat === "mp4" &&
+ 		exportQuality === "custom" &&
+ 		!isValidCustomExportResolution(customExportResolution);
+@@ -162,7 +192,17 @@ export function ExportSettingsMenu({
+ 						]}
+ 					/>
+ 				)}
+-				{exportFormat === "mp4" ? (
++				{exportFormat === "mp4" && touchMp4 ? (
++					<div className="flex flex-wrap items-center justify-between gap-2 text-sm" data-touch-mp4>
++						<strong>
++							{touchMp4.exportQuality === "hd" ? "HD" : "FHD"}
++							{dimensions && <> · {dimensions.width} × {dimensions.height}</>}
++						</strong>
++						<span className="text-muted-foreground">
++							{touchMp4.mp4FrameRate} fps · {tSettings("export.encoding.quality", "Quality")}
++						</span>
++					</div>
++				) : exportFormat === "mp4" ? (
+ 					<>
+ 						<ExportChoices
+ 							label={tSettings("export.resolutionTitle", "Resolution")}
+@@ -300,34 +340,6 @@ export function ExportSettingsMenu({
  								)}
  							</>
  						)}
 -						{showCaptionSidecarOption && (
-+						{showCaptionSidecarOption && captionFilesAvailable && (
- 							<div>
- 								<Switch
+-							<div>
+-								<Switch
 -									checked={captionFilesAvailable && includeCaptionSidecar}
 -									onCheckedChange={(enabled) => {
 -										if (enabled && !captionFilesAvailable) {
@@ -17463,21 +17569,57 @@ index 58d2d56c..d6e1b01e 100644
 -										}
 -										onIncludeCaptionSidecarChange?.(enabled);
 -									}}
-+									checked={includeCaptionSidecar}
-+									onCheckedChange={(enabled) =>
-+										onIncludeCaptionSidecarChange?.(enabled)
-+									}
- 								>
- 									<Label>
- 										{tSettings(
- 											"export.captionSidecar.title",
- 											"Export captions file",
- 										)}
+-								>
+-									<Label>
+-										{tSettings(
+-											"export.captionSidecar.title",
+-											"Export captions file",
+-										)}
 -										<PlusBadge className="ml-2" />
- 									</Label>
- 								</Switch>
- 								<Description>
-@@ -376,34 +396,90 @@ export function ExportSettingsMenu({
+-									</Label>
+-								</Switch>
+-								<Description>
+-									{tSettings(
+-										"export.captionSidecar.hint",
+-										"Save .srt and .vtt files next to your exported video.",
+-									)}
+-								</Description>
+-							</div>
+-						)}
+ 					</>
+ 				) : (
+ 					<>
+@@ -358,6 +370,29 @@ export function ExportSettingsMenu({
+ 						</Switch>
+ 					</>
+ 				)}
++				{exportFormat === "mp4" && showCaptionSidecarOption && captionFilesAvailable && (
++					<div>
++						<Switch
++							checked={includeCaptionSidecar}
++							onCheckedChange={(enabled) =>
++								onIncludeCaptionSidecarChange?.(enabled)
++							}
++						>
++							<Label>
++								{tSettings(
++									"export.captionSidecar.title",
++									"Export captions file",
++								)}
++							</Label>
++						</Switch>
++						<Description>
++							{tSettings(
++								"export.captionSidecar.hint",
++								"Save .srt and .vtt files next to your exported video.",
++							)}
++						</Description>
++					</div>
++				)}
+ 				{exportFormat === "gif" && (
+ 					<div className="space-y-1 border-t border-foreground/10 pt-3">
+ 						<GifOptimizeSizeCheckbox
+@@ -376,34 +411,95 @@ export function ExportSettingsMenu({
  						)}
  					</div>
  				)}
@@ -17499,6 +17641,11 @@ index 58d2d56c..d6e1b01e 100644
  			{!hideAction && (
  				<Card.Footer className="export-settings-footer">
 -					<Button
++					{cutRoom && hasPendingExportSave && (
++						<p className="text-center text-xs text-muted-foreground">
++							{tSettings("export.replacePending", "Starting a new export replaces the unsaved copy.")}
++						</p>
++					)}
 +					<GlassActionButton
 +						resetKey={exportResetKey}
  						size="lg"
@@ -17588,7 +17735,7 @@ index 58d2d56c..d6e1b01e 100644
  			)}
  		</Card>
 diff --git a/src/components/video-editor/SettingsPanel.tsx b/src/components/video-editor/SettingsPanel.tsx
-index bc2a5404..3bb1133d 100644
+index bc2a5404..f4b96291 100644
 --- a/src/components/video-editor/SettingsPanel.tsx
 +++ b/src/components/video-editor/SettingsPanel.tsx
 @@ -1,5 +1,5 @@
@@ -17598,7 +17745,15 @@ index bc2a5404..3bb1133d 100644
  import {
  	Accordion,
  	AccordionContent,
-@@ -61,15 +61,26 @@ export function SettingsPanel(input: SettingsPanelProps) {
+@@ -9,6 +9,7 @@ import {
+ import { Palette } from "@/components/ui/icons";
+ import { AnnotationSettingsPanel } from "@/components/video-editor/AnnotationSettingsPanel";
+ import { loadEditorPreferences } from "@/components/video-editor/editorPreferences";
++import { isTouchHost } from "./touchZoomPolicy";
+ import { CaptionGenerationSettings } from "@/components/video-editor/settings/CaptionGenerationSettings";
+ import { WebcamSettings } from "@/components/video-editor/settings/WebcamSettings";
+ import type { EditorEffectSection } from "@/components/video-editor/types";
+@@ -61,15 +62,26 @@ export function SettingsPanel(input: SettingsPanelProps) {
  	} = props;
  	const { tSettings } = useSettingsTranslations();
  	const isBackgroundPanel = panelMode === "background";
@@ -17626,7 +17781,7 @@ index bc2a5404..3bb1133d 100644
  			activeEffectSection.startsWith("ext:"),
  	);
  	const frame = useFrameSettings(
-@@ -177,8 +188,8 @@ export function SettingsPanel(input: SettingsPanelProps) {
+@@ -177,8 +189,8 @@ export function SettingsPanel(input: SettingsPanelProps) {
  	}
  	const sceneSectionContent = (
  		<div className="space-y-5">
@@ -17637,7 +17792,7 @@ index bc2a5404..3bb1133d 100644
  			{advanced && (
  				<Accordion>
  					<AccordionItem id="crop-details">
-@@ -195,6 +206,8 @@ export function SettingsPanel(input: SettingsPanelProps) {
+@@ -195,6 +207,8 @@ export function SettingsPanel(input: SettingsPanelProps) {
  	);
  	const effectSectionContent = (() => {
  		switch (activeEffectSection) {
@@ -17646,7 +17801,15 @@ index bc2a5404..3bb1133d 100644
  			case "settings":
  				return (
  					<AppSettings
-@@ -255,6 +268,8 @@ export function SettingsPanel(input: SettingsPanelProps) {
+@@ -226,6 +240,7 @@ export function SettingsPanel(input: SettingsPanelProps) {
+ 					/>
+ 				);
+ 			case "captions":
++				if (isTouchHost()) return null;
+ 				return (
+ 					<CaptionGenerationSettings
+ 						advanced={advanced}
+@@ -255,12 +270,19 @@ export function SettingsPanel(input: SettingsPanelProps) {
  						webcamPreviewPlaying={webcamPreviewPlaying}
  						onWebcamChange={onWebcamChange}
  						onUploadWebcam={onUploadWebcam}
@@ -17655,6 +17818,17 @@ index bc2a5404..3bb1133d 100644
  					/>
  				);
  			default:
+ 				return sceneSectionContent;
+ 		}
+ 	})();
++	// These Cut Room inspectors already have a scroll area and a fixed
++	// delete action in their header. Avoid a second action below the fold.
++	if (isCutRoom && ["clip", "zoom", "audio"].includes(activeEffectSection)) {
++		return <div data-settings-content>{effectSectionContent}</div>;
++	}
+ 	return (
+ 		<SettingsPanelShell
+ 			{...pickSettingsProps(props, settingsPanelShellKeys)}
 diff --git a/src/components/video-editor/SettingsSections.tsx b/src/components/video-editor/SettingsSections.tsx
 index 117af100..049b9bf7 100644
 --- a/src/components/video-editor/SettingsSections.tsx
@@ -17752,6 +17926,47 @@ index 117af100..049b9bf7 100644
  	return (
  		<div hidden={!visible} className="settings-category space-y-6">
  			{children}
+diff --git a/src/components/video-editor/VideoPlayback.tsx b/src/components/video-editor/VideoPlayback.tsx
+index a3624a30..eb61b38f 100644
+--- a/src/components/video-editor/VideoPlayback.tsx
++++ b/src/components/video-editor/VideoPlayback.tsx
+@@ -25,7 +25,8 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>((props, r
+ 	const captions = usePlaybackCaptions({ ...input, ...state });
+ 	const webcamLayout = usePlaybackWebcamLayout({ ...input, ...state });
+ 	const layout = usePlaybackLayout({ ...input, ...state, ...webcamLayout });
+-	const controls = usePlaybackControls({ ...input, ...state, ...layout, ...captions });
++	const canDragFocus = !input.isPlaying && layout.selectedZoom?.mode === "manual";
++	const controls = usePlaybackControls({ ...input, ...state, ...layout, ...captions, canDragFocus });
+ 	usePlaybackMediaEffects({ ...input, ...state });
+ 	usePlaybackOptionEffects({ ...input, ...state });
+ 	usePlaybackLayoutEffects({ ...input, ...state, ...layout });
+@@ -49,6 +50,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>((props, r
+ 			{...controls}
+ 			{...webcamSync}
+ 			{...wallpaper}
++			canDragFocus={canDragFocus}
+ 		/>
+ 	);
+ });
+diff --git a/src/components/video-editor/WebcamCropControl.tsx b/src/components/video-editor/WebcamCropControl.tsx
+index cdea4681..b0fc2b0f 100644
+--- a/src/components/video-editor/WebcamCropControl.tsx
++++ b/src/components/video-editor/WebcamCropControl.tsx
+@@ -1,3 +1,4 @@
++import { isTouchHost } from "./touchZoomPolicy";
+ import { Surface } from "@heroui/react";
+ import { useCallback, useEffect, useId, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+@@ -480,7 +481,8 @@ export function WebcamCropControl({
+ 						aria-label={te(`webcamCrop${handle.handle}`)}
+ 						aria-describedby={`${maskId}-dimensions`}
+ 						className={cn(
+-							"absolute z-10 !size-7 !min-w-0 !scale-100 !rounded-none !border-0 !bg-transparent !p-0",
++							isTouchHost() ? "!size-11" : "!size-7",
++							"absolute z-10 !min-w-0 !scale-100 !rounded-none !border-0 !bg-transparent !p-0",
+ 							handle.className,
+ 							handle.cursorClassName,
+ 						)}
 diff --git a/src/components/video-editor/clipSplit.ts b/src/components/video-editor/clipSplit.ts
 index 1ff2ebb6..378bd655 100644
 --- a/src/components/video-editor/clipSplit.ts
@@ -18913,7 +19128,7 @@ index b8bcaa7c..98c9f70a 100644
 +	line-height: 1.35;
 +}
 diff --git a/src/components/video-editor/dashboard/DashboardSettings.tsx b/src/components/video-editor/dashboard/DashboardSettings.tsx
-index dee8ddcc..6690fb09 100644
+index dee8ddcc..d13b6a78 100644
 --- a/src/components/video-editor/dashboard/DashboardSettings.tsx
 +++ b/src/components/video-editor/dashboard/DashboardSettings.tsx
 @@ -2,12 +2,13 @@ import { LocalizedError } from "@/components/feedback/LocalizedError";
@@ -18987,7 +19202,7 @@ index dee8ddcc..6690fb09 100644
  					<SettingsSidebarFooter onAccount={() => select("account")} />
  				)}
  				initialCategory={
-@@ -145,14 +145,23 @@ export function DashboardSettings({
+@@ -145,14 +145,22 @@ export function DashboardSettings({
  							? "recording"
  							: initialCategory
  				}
@@ -19005,7 +19220,6 @@ index dee8ddcc..6690fb09 100644
 +								"general",
 +								"recording",
 +								"motion",
-+								...(import.meta.env.DEV ? ["developer" as const] : []),
 +							]
 +						: [
 +								"general",
@@ -19019,7 +19233,7 @@ index dee8ddcc..6690fb09 100644
  			>
  				<SettingsCategory category="general">
  					<header className="dashboard-settings-group">
-@@ -258,8 +267,8 @@ export function DashboardSettings({
+@@ -258,8 +266,8 @@ export function DashboardSettings({
  									"Controls stay visible on your desktop but are excluded from the video while recording. When idle, they may appear in other screen captures.",
  								)}
  							>
@@ -19030,7 +19244,7 @@ index dee8ddcc..6690fb09 100644
  										"settings.appPreferences.hideControls",
  										"Hide recording controls from captured video",
  									)}
-@@ -301,7 +310,10 @@ export function DashboardSettings({
+@@ -301,7 +309,10 @@ export function DashboardSettings({
  					)}
  				</SettingsCategory>
  				<SettingsCategory category="general">
@@ -19042,7 +19256,7 @@ index dee8ddcc..6690fb09 100644
  						<h2>{t("settings.appPreferences.storage", "Storage")}</h2>
  						<p>
  							{t(
-@@ -310,7 +322,7 @@ export function DashboardSettings({
+@@ -310,7 +321,7 @@ export function DashboardSettings({
  							)}
  						</p>
  					</header>
@@ -19051,7 +19265,7 @@ index dee8ddcc..6690fb09 100644
  						<div className="settings-item">
  							<SettingsRow
  								title={t(
-@@ -428,7 +440,7 @@ export function DashboardSettings({
+@@ -428,7 +439,7 @@ export function DashboardSettings({
  							{status("projects")}
  						</div>
  					</div>
@@ -19060,7 +19274,7 @@ index dee8ddcc..6690fb09 100644
  						<Button
  							size="sm"
  							variant="secondary"
-@@ -439,7 +451,7 @@ export function DashboardSettings({
+@@ -439,7 +450,7 @@ export function DashboardSettings({
  					)}
  				</SettingsCategory>
  				<SettingsCategory category="general">
@@ -20144,47 +20358,65 @@ index dfdb8ee8..a68fe6bf 100644
  				recordSmokeProgress(progress);
  				setExportProgress(progress);
 diff --git a/src/components/video-editor/export/useExportDialogActions.history.test.ts b/src/components/video-editor/export/useExportDialogActions.history.test.ts
-index c7cdf1d7..71248e92 100644
+index c7cdf1d7..42058bc4 100644
 --- a/src/components/video-editor/export/useExportDialogActions.history.test.ts
 +++ b/src/components/video-editor/export/useExportDialogActions.history.test.ts
-@@ -6,7 +6,7 @@ vi.mock("@/components/ui/toast", () => ({
- 	toast: { info: vi.fn(), error: vi.fn(), warning: vi.fn() },
- }));
- vi.mock("@/lib/feedback/exportDiagnostics", () => ({ recordExportDiagnostic: vi.fn() }));
--import { useExportDialogActions } from "./useExportDialogActions";
-+import { notifyNativeExportActive, useExportDialogActions } from "./useExportDialogActions";
- import { toast } from "@/components/ui/toast";
+@@ -11,6 +11,9 @@ import { toast } from "@/components/ui/toast";
  function setup(finalize: () => Promise<unknown>, fileName = "fake.mp4") {
  	const original = { projectId: "original", sourcePath: "/r/original.mp4" };
-@@ -118,3 +118,90 @@ it.each(
+ 	const session = {
++		retrySaveRef: { current: false },
++		setIsRetryingSave: vi.fn(),
++		hasPendingExportSave: true,
+ 		pendingExportSaveRef: { current: { tempFilePath: `/tmp/${fileName}`, fileName } },
+ 		exportIdentityRef: { current: original },
+ 		setHasPendingExportSave: vi.fn(),
+@@ -21,6 +24,7 @@ function setup(finalize: () => Promise<unknown>, fileName = "fake.mp4") {
+ 	vi.stubGlobal("window", { electronAPI: { finalizeExportedVideo: finalize } });
+ 	const saved = vi.fn();
+ 	const actions = useExportDialogActions({
++		videoPath: "/recording.mp4",
+ 		session,
+ 		recordSuccessfulExport: saved,
+ 	} as unknown as Parameters<typeof useExportDialogActions>[0]);
+@@ -118,3 +122,100 @@ it.each(
  		expect(toast.warning).not.toHaveBeenCalled();
  	}
  });
 +
-+it("notifyNativeExportActive forwards to the Android host when present", () => {
-+	const setExportActive = vi.fn();
-+	vi.stubGlobal("window", { __recordlyHost: { setExportActive } });
-+	notifyNativeExportActive(true);
-+	notifyNativeExportActive(false);
-+	expect(setExportActive.mock.calls).toEqual([[true], [false]]);
++it("dismiss and reopen keep the unsaved video and original error", () => {
++	const { session, actions } = setup(async () => ({}));
++	const file = session.pendingExportSaveRef.current;
++	actions.handleExportDropdownClose();
++	actions.handleOpenExportDropdown();
++	expect(session.setShowExportDropdown.mock.calls).toEqual([[false], [true]]);
++	expect(session.pendingExportSaveRef.current).toBe(file);
++	expect(session.setExportError).not.toHaveBeenCalled();
 +});
 +
-+it("notifyNativeExportActive is a no-op without a host and swallows host errors", () => {
-+	vi.stubGlobal("window", {});
-+	expect(() => notifyNativeExportActive(true)).not.toThrow();
-+	vi.stubGlobal("window", {
-+		__recordlyHost: {
-+			setExportActive: () => {
-+				throw new Error("host gone");
-+			},
-+		},
-+	});
-+	expect(() => notifyNativeExportActive(true)).not.toThrow();
++it("serializes Save Again and unlocks after a rejected finalize", async () => {
++	const finalize = vi.fn().mockRejectedValueOnce(new Error("disk full"))
++		.mockResolvedValueOnce({ success: true, path: "/out.mp4" });
++	const { actions, session, saved } = setup(finalize);
++	await Promise.all([actions.handleRetrySaveExport(), actions.handleRetrySaveExport()]);
++	expect(finalize).toHaveBeenCalledTimes(1);
++	expect(session.setExportError).toHaveBeenCalledWith("disk full");
++	expect(session.pendingExportSaveRef.current).not.toBeNull();
++	await actions.handleRetrySaveExport();
++	expect(saved).toHaveBeenCalledTimes(1);
++	expect(session.setIsRetryingSave.mock.calls).toEqual([[true], [false], [true], [false]]);
 +});
 +
-+it("confirmed cancel releases native export protection", () => {
-+	const setExportActive = vi.fn();
-+	vi.stubGlobal("window", { __recordlyHost: { setExportActive } });
++it("does not cancel a save already publishing to Android", () => {
++	vi.stubGlobal("window", { __recordlyHost: {} });
++	const cancel = vi.fn();
++	const session = { isExporting: true, exportProgress: { phase: "saving" }, exporterRef: { current: { cancel } } };
++	const actions = useExportDialogActions({ session } as unknown as Parameters<typeof useExportDialogActions>[0]);
++	actions.handleCancelExport();
++	expect(cancel).not.toHaveBeenCalled();
++});
++
++it("confirmed cancel ends the active session", () => {
 +	const cancel = vi.fn();
 +	const session = {
 +		isExporting: true,
@@ -20205,14 +20437,15 @@ index c7cdf1d7..71248e92 100644
 +	actions.handleCancelExport();
 +	expect(cancel).toHaveBeenCalledTimes(1);
 +	expect(session.cancelledExportRunIdRef.current).toBe(7);
-+	expect(setExportActive.mock.calls).toEqual([[false]]);
++	expect(session.setIsExporting).toHaveBeenCalledWith(false);
++	expect(session.setIsOptimizingGif).toHaveBeenCalledWith(false);
 +});
 +
-+it("starting an export holds then releases native export protection", async () => {
-+	const setExportActive = vi.fn();
-+	vi.stubGlobal("window", { __recordlyHost: { setExportActive } });
++it("starting a new export waits for any in-flight save", () => {
++	const retrySaveRef = { current: true };
 +	const handleExport = vi.fn(async () => "/out/take.mp4");
 +	const session = {
++		retrySaveRef,
 +		setExportError: vi.fn(),
 +		setExportedFilePath: vi.fn(),
 +		setShowExportDropdown: vi.fn(),
@@ -20242,38 +20475,21 @@ index c7cdf1d7..71248e92 100644
 +		recordSuccessfulExport: vi.fn(),
 +	} as unknown as Parameters<typeof useExportDialogActions>[0]);
 +	actions.handleStartExportFromDropdown();
++	expect(handleExport).not.toHaveBeenCalled();
++	retrySaveRef.current = false;
++	actions.handleStartExportFromDropdown();
 +	expect(handleExport).toHaveBeenCalledTimes(1);
-+	expect(setExportActive.mock.calls).toEqual([[true]]);
-+	await new Promise((resolve) => setTimeout(resolve, 0));
-+	expect(setExportActive.mock.calls).toEqual([[true], [false]]);
 +});
 diff --git a/src/components/video-editor/export/useExportDialogActions.ts b/src/components/video-editor/export/useExportDialogActions.ts
-index b1fea567..bfcbaca4 100644
+index b1fea567..38600fec 100644
 --- a/src/components/video-editor/export/useExportDialogActions.ts
 +++ b/src/components/video-editor/export/useExportDialogActions.ts
-@@ -15,6 +15,21 @@ import { showCaptionSidecarWarning } from "./exportRunnerSupport";
- type ExportSession = ReturnType<typeof useExportSession>;
- type ExportSettingsState = ReturnType<typeof useExportSettings>;
- 
-+/** Best-effort native foreground protection for exports that never stream through the bridge (GIF, share). */
-+export function notifyNativeExportActive(active: boolean) {
-+	try {
-+		if (typeof window === "undefined") return;
-+		const host = (
-+			window as unknown as {
-+				__recordlyHost?: { setExportActive?: (active: boolean) => void };
-+			}
-+		).__recordlyHost;
-+		host?.setExportActive?.(active);
-+	} catch {
-+		// Hosts without export protection must not fail the export itself.
-+	}
-+}
-+
- type UseExportDialogActionsInput = {
- 	videoPath: string | null;
- 	videoPlaybackRef: RefObject<VideoPlaybackRef | null>;
-@@ -49,13 +64,9 @@ export function useExportDialogActions({
+@@ -1,3 +1,4 @@
++import { isTouchHost } from "../touchZoomPolicy";
+ import type { LibraryExportIdentity } from "../dashboard/libraryExportHistory";
+ import { translate } from "@/i18n/runtime";
+ import { type RefObject, useCallback } from "react";
+@@ -49,13 +50,9 @@ export function useExportDialogActions({
  		}
  
  		if (session.hasPendingExportSave) {
@@ -20289,38 +20505,32 @@ index b1fea567..bfcbaca4 100644
  			return;
  		}
  		session.setShowExportDropdown(true);
-@@ -111,14 +122,24 @@ export function useExportDialogActions({
+@@ -106,6 +103,7 @@ export function useExportDialogActions({
+ 	);
+ 
+ 	const handleStartExportFromDropdown = useCallback(() => {
++		if (session.retrySaveRef.current) return;
+ 		const resolvedSettings = resolveCurrentSettings();
+ 		if (!resolvedSettings) return;
  		session.setExportError(null);
- 		session.setExportedFilePath(undefined);
- 		session.setShowExportDropdown(false);
--		void handleExport(resolvedSettings, { destination: "download" });
-+		notifyNativeExportActive(true);
-+		void handleExport(resolvedSettings, { destination: "download" }).finally(() =>
-+			notifyNativeExportActive(false),
-+		);
+@@ -115,6 +113,7 @@ export function useExportDialogActions({
  	}, [resolveCurrentSettings, session, handleExport]);
  
  	const prepareExportForShare = useCallback(async () => {
++		if (session.retrySaveRef.current) return;
  		const resolvedSettings = resolveCurrentSettings("mp4");
  		if (!resolvedSettings) return undefined;
  		session.setExportError(null);
--		return handleExport(resolveShareExportSettings(resolvedSettings), { destination: "share" });
-+		notifyNativeExportActive(true);
-+		try {
-+			return await handleExport(resolveShareExportSettings(resolvedSettings), {
-+				destination: "share",
-+			});
-+		} finally {
-+			notifyNativeExportActive(false);
-+		}
+@@ -122,7 +121,7 @@ export function useExportDialogActions({
  	}, [resolveCurrentSettings, session, handleExport]);
  
  	const handleCancelExport = useCallback(() => {
-@@ -135,14 +156,19 @@ export function useExportDialogActions({
- 		session.setExportProgress(null);
- 		session.setExportError(null);
- 		session.setExportedFilePath(undefined);
-+		notifyNativeExportActive(false);
+-		if (!session.isExporting) return;
++		if (!session.isExporting || (isTouchHost() && session.exportProgress?.phase === "saving")) return;
+ 		session.cancelledExportRunIdRef.current = session.exportRunIdRef.current;
+ 		session.exportRunIdRef.current += 1;
+ 		session.exporterRef.current?.cancel();
+@@ -138,14 +137,18 @@ export function useExportDialogActions({
  	}, [session]);
  
  	const handleExportDropdownClose = useCallback(() => {
@@ -20339,9 +20549,38 @@ index b1fea567..bfcbaca4 100644
 -		session.setExportedFilePath(undefined);
  	}, [session]);
  
- 	const handleRetrySaveExport = useCallback(async () => {
+-	const handleRetrySaveExport = useCallback(async () => {
++	const retryPendingSave = useCallback(async () => {
+ 		const pendingSave = session.pendingExportSaveRef.current;
+ 		if (!pendingSave) return;
+ 		const exportIdentity = { ...session.exportIdentityRef?.current };
+@@ -209,6 +212,24 @@ export function useExportDialogActions({
+ 		toast.error(errorMessage);
+ 	}, [session, recordSuccessfulExport, billing]);
+ 
++	const handleRetrySaveExport = useCallback(async () => {
++		// Guard the same tick as well as subsequent renders. Finalize moves the temp file.
++		if (!session.pendingExportSaveRef.current || session.retrySaveRef.current) return;
++		session.retrySaveRef.current = true;
++		session.setIsRetryingSave(true);
++		try {
++			await retryPendingSave();
++		} catch (error) {
++			const message = error instanceof Error ? error.message : String(error);
++			recordExportDiagnostic("save-failed", { error: message });
++			session.setExportError(message);
++			toast.error(message);
++		} finally {
++			session.retrySaveRef.current = false;
++			session.setIsRetryingSave(false);
++		}
++	}, [session, retryPendingSave]);
++
+ 	const revealExportedFile = useCallback(async () => {
+ 		if (!session.exportedFilePath) return;
+ 		try {
 diff --git a/src/components/video-editor/export/useExportDimensions.ts b/src/components/video-editor/export/useExportDimensions.ts
-index 5b4b43a5..fbf66694 100644
+index 5b4b43a5..057bb429 100644
 --- a/src/components/video-editor/export/useExportDimensions.ts
 +++ b/src/components/video-editor/export/useExportDimensions.ts
 @@ -57,10 +57,16 @@ export function useExportDimensions({
@@ -20399,7 +20638,21 @@ index 5b4b43a5..fbf66694 100644
  				quality,
  				customExportResolution,
  			);
-@@ -187,7 +199,7 @@ export function useExportDimensions({
+@@ -177,6 +189,13 @@ export function useExportDimensions({
+ 				);
+ 			}
+ 			if (quality !== "source" && result.capped) {
++				if (android) {
++					throw new Error(translate(
++						"notifications.androidResolutionUnsupported",
++						"This device cannot encode {{width}} × {{height}} at {{fps}} FPS. Try a GIF export instead.",
++						{ width: target.width, height: target.height, fps: frameRate },
++					));
++				}
+ 				throw new Error(
+ 					translate(
+ 						"notifications.resolutionUnsupported",
+@@ -187,7 +206,7 @@ export function useExportDimensions({
  			}
  			return result;
  		},
@@ -20408,6 +20661,72 @@ index 5b4b43a5..fbf66694 100644
  	);
  
  	const sourceProbeRef = useRef(ensureSupportedSourceDimensions);
+diff --git a/src/components/video-editor/export/useExportSession.ts b/src/components/video-editor/export/useExportSession.ts
+index 46fbb17a..6a375d14 100644
+--- a/src/components/video-editor/export/useExportSession.ts
++++ b/src/components/video-editor/export/useExportSession.ts
+@@ -3,6 +3,7 @@ import type { GifOptimizationSummary } from "@/lib/exporter/gifOptimization";
+ import { type SetStateAction, useCallback, useEffect, useRef, useState } from "react";
+ import type { ExportProgress } from "@/lib/exporter";
+ import { resolveExportProgressUpdate, resolveSavingExportProgress } from "../exportProgressState";
++import { isTouchHost } from "../touchZoomPolicy";
+ import type { PendingExportSave } from "./exportPersistence";
+ 
+ export type CancelableExporter = { cancel(): void };
+@@ -30,15 +31,18 @@ export function useExportSession() {
+ 	const [suggestedFileName, setSuggestedFileName] = useState<string>();
+ 	const [exportedFilePath, setExportedFilePath] = useState<string>();
+ 	const [hasPendingExportSave, setHasPendingExportSave] = useState(false);
++	const retrySaveRef = useRef(false);
++	const [isRetryingSave, setIsRetryingSave] = useState(false);
+ 	const exporterRef = useRef<CancelableExporter | null>(null);
+ 	const exportRunIdRef = useRef(0);
+ 	const cancelledExportRunIdRef = useRef<number | null>(null);
+ 	const pendingExportSaveRef = useRef<PendingExportSave | null>(null);
++	// A dismissed save error still owns its temp file, but needs no Android wake lock.
++	const active = isExporting || isOptimizingGif || isRetryingSave ||
++		(hasPendingExportSave && !isTouchHost());
+ 	useEffect(() => {
+-		window.electronAPI?.setExportInProgress?.(
+-			isExporting || isOptimizingGif || hasPendingExportSave,
+-		);
+-	}, [isExporting, isOptimizingGif, hasPendingExportSave]);
++		window.electronAPI?.setExportInProgress?.(active);
++	}, [active]);
+ 	useEffect(() => () => window.electronAPI?.setExportInProgress?.(false), []);
+ 
+ 	const clearPendingExportSave = useCallback(() => {
+@@ -82,6 +86,9 @@ export function useExportSession() {
+ 		exportRunIdRef,
+ 		cancelledExportRunIdRef,
+ 		pendingExportSaveRef,
++		retrySaveRef,
++		isRetryingSave,
++		setIsRetryingSave,
+ 		clearPendingExportSave,
+ 		markExportAsSaving,
+ 	};
+diff --git a/src/components/video-editor/export/useExportSettings.ts b/src/components/video-editor/export/useExportSettings.ts
+index 0d8ff74f..ea74acce 100644
+--- a/src/components/video-editor/export/useExportSettings.ts
++++ b/src/components/video-editor/export/useExportSettings.ts
+@@ -11,7 +11,8 @@ import type {
+ } from "@/lib/exporter";
+ import { projectCaptionCues } from "../captionTimeline";
+ import { saveEditorPreferences, type EditorPreferences } from "../editorPreferences";
+-import { DEFAULT_MP4_EXPORT_FRAME_RATE } from "../exportPreferences";
++import { isTouchHost } from "../touchZoomPolicy";
++import { DEFAULT_MP4_EXPORT_FRAME_RATE, touchMp4Settings } from "../exportPreferences";
+ import type { CaptionCue, ClipRegion } from "../types";
+ 
+ export function useExportSettings(
+@@ -124,5 +125,6 @@ export function useExportSettings(
+ 		gifSizePreset,
+ 		setGifSizePreset,
+ 		captionSidecarCues,
++		...(isTouchHost() ? touchMp4Settings(preferences.exportQuality) : {}),
+ 	};
+ }
 diff --git a/src/components/video-editor/exportDimensions.test.ts b/src/components/video-editor/exportDimensions.test.ts
 index 30070109..8ea0f378 100644
 --- a/src/components/video-editor/exportDimensions.test.ts
@@ -20440,6 +20759,61 @@ index 30070109..8ea0f378 100644
  	it("does not restart source probing for custom edits while explicit validation uses the latest size", async () => {
  		const input = sourceInput();
  		hooks.render(() => useExportDimensions(input));
+diff --git a/src/components/video-editor/exportPreferences.ts b/src/components/video-editor/exportPreferences.ts
+index 51c07c19..8c1b3c66 100644
+--- a/src/components/video-editor/exportPreferences.ts
++++ b/src/components/video-editor/exportPreferences.ts
+@@ -29,6 +29,17 @@ export interface ExportPreferences {
+ 
+ export const DEFAULT_MP4_EXPORT_FRAME_RATE: ExportMp4FrameRate = 30;
+ 
++// TouchPresentation supplies HD on the emulator and FHD on phones.
++// Keep both the displayed recipe and the live encoder on that same policy.
++export function touchMp4Settings(quality: ExportQuality) {
++	return {
++		advancedExportSettings: true,
++		exportQuality: quality === "hd" ? "hd" : "medium",
++		exportEncodingMode: "quality",
++		mp4FrameRate: 60,
++	} as const;
++}
++
+ export function normalizeExportEncodingMode(value: unknown): ExportEncodingMode {
+ 	if (value === "fast" || value === "balanced" || value === "quality") {
+ 		return value;
+diff --git a/src/components/video-editor/exportStartSettings.test.ts b/src/components/video-editor/exportStartSettings.test.ts
+index e2d83b3d..dd24ab60 100644
+--- a/src/components/video-editor/exportStartSettings.test.ts
++++ b/src/components/video-editor/exportStartSettings.test.ts
+@@ -1,4 +1,5 @@
+ import { describe, expect, it } from "vitest";
++import { touchMp4Settings } from "./exportPreferences";
+ import { resolveExportStartSettings, resolveShareExportSettings } from "./exportStartSettings";
+ 
+ const baseOptions = {
+@@ -17,6 +18,22 @@ const baseOptions = {
+ };
+ 
+ describe("resolveExportStartSettings", () => {
++	it.each(["hd", "medium", "high", "custom", "source"] as const)(
++		"uses the native touch recipe for %s without changing the GIF path",
++		(quality) => {
++			const settings = { ...baseOptions, ...touchMp4Settings(quality) };
++			expect(resolveExportStartSettings(settings)).toMatchObject({
++				format: "mp4",
++				quality: quality === "hd" ? "hd" : "medium",
++				encodingMode: "quality",
++				mp4FrameRate: 60,
++			});
++			expect(resolveExportStartSettings({ ...settings, exportFormat: "gif" })).toEqual(
++				resolveExportStartSettings({ ...baseOptions, exportFormat: "gif" }),
++			);
++		},
++	);
++
+ 	it("preserves MP4 dropdown settings", () => {
+ 		expect(resolveExportStartSettings(baseOptions)).toEqual({
+ 			format: "mp4",
 diff --git a/src/components/video-editor/hooks/useAutoApplyZooms.test.ts b/src/components/video-editor/hooks/useAutoApplyZooms.test.ts
 index 45d81e2f..cee37f72 100644
 --- a/src/components/video-editor/hooks/useAutoApplyZooms.test.ts
@@ -20742,10 +21116,10 @@ index 1f729762..feb722b5 100644
  									{(["native", "16:10", "10:16"] as const).map((next) =>
 diff --git a/src/components/video-editor/layout/CutRoom.css b/src/components/video-editor/layout/CutRoom.css
 new file mode 100644
-index 00000000..b05cff84
+index 00000000..a5616f62
 --- /dev/null
 +++ b/src/components/video-editor/layout/CutRoom.css
-@@ -0,0 +1,2326 @@
+@@ -0,0 +1,2345 @@
 +/* Android workbench chrome. The preview canvas and project look are not themed here. */
 +.cut-room {
 +	--cut-ground: #e7eef0;
@@ -21840,12 +22214,19 @@ index 00000000..b05cff84
 +	.cut-editor:not([data-cropping]) .cut-editor-workspace { min-height: 410px; }
 +}
 +.cut-editor .cut-format-tools {
-+	height: 36px;
++	height: 44px;
 +	justify-content: flex-start;
 +	gap: 6px;
 +	padding-inline: 4px;
 +}
-+.cut-editor .cut-format-tools button { min-height: 32px; }
++.cut-editor .cut-format-tools button { min-height: 44px; }
++.cut-editor [data-testid="playhead-cap"] { width: 44px; height: 36px; }
++.cut-editor [data-large-resize] [data-annotation-resize]::after {
++	content: "";
++	position: absolute;
++	inset: -16px;
++	touch-action: none;
++}
 +.cut-editor .cut-preview-mat {
 +	padding: 6px;
 +	overflow: hidden;
@@ -22142,7 +22523,19 @@ index 00000000..b05cff84
 +	border-radius: 4px;
 +	background: var(--cut-inset);
 +}
-+.cut-tool-detail > div { flex: 1; min-width: 0; }
++.cut-tool-summary { flex: 1; min-width: 0; }
++.cut-timeline-controls { display: flex; align-items: center; }
++.cut-tool-detail:has(.cut-timeline-controls input) .cut-tool-summary { display: none; }
++/* Make room for marker deletion without squeezing the scrubber or hiding Settings. */
++.cut-tool-detail:has([data-remove-marker]):has(input) .cut-tool-action:last-child { display: none; }
++.cut-timeline-controls:has(input) { flex: 1; min-width: 0; }
++.cut-timeline-controls input {
++	flex: 1;
++	min-width: 0;
++	height: 44px;
++	accent-color: var(--cut-ink);
++	touch-action: none;
++}
 +.cut-tool-detail h2 { font-size: 13px; font-weight: 800; line-height: 16px; }
 +.cut-tool-detail p {
 +	display: -webkit-box;
@@ -23074,19 +23467,20 @@ index 00000000..b05cff84
 +}
 diff --git a/src/components/video-editor/layout/CutRoomEditorTools.tsx b/src/components/video-editor/layout/CutRoomEditorTools.tsx
 new file mode 100644
-index 00000000..8adcdd35
+index 00000000..04ae2b14
 --- /dev/null
 +++ b/src/components/video-editor/layout/CutRoomEditorTools.tsx
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,322 @@
 +import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 +import { Button } from "@/components/ui/button";
 +import { trackEvent } from "@/lib/analytics";
-+import { FilmStrip, FrameCorners, MagnifyingGlassPlus, Plus, Scissors, SpeakerHigh, X } from "@/components/ui/icons";
++import { FilmStrip, FrameCorners, MagnifyingGlassPlus, Plus, Scissors, SpeakerHigh, Trash, X } from "@/components/ui/icons";
 +import { useI18n } from "@/contexts/I18nContext";
 +import { formatPlaybackTime } from "../playbackTime";
 +import { SettingsPanel } from "../SettingsPanel";
++import { TimelineControlsSlot } from "../timeline/TouchTimelineControls";
 +import type { TimelineEditorHandle } from "../timeline/TimelineEditor";
-+import type { EditorEffectSection } from "../types";
++import { sortClipRegions, type ClipRegion, type EditorEffectSection } from "../types";
 +import { androidDisplayName } from "@/lib/appDisplayName";
 +
 +type Tool = "trim" | "zoom" | "look" | "audio" | "clips";
@@ -23095,6 +23489,9 @@ index 00000000..8adcdd35
 +	/** Stable identity of the open project/source; changing it resets panel state. */
 +	editorIdentity: string;
 +	canSplit: boolean;
++	clipRegions: ClipRegion[];
++	canMergeClips: (ids: string[]) => boolean;
++	onMergeClips: (ids: string[]) => void;
 +	isCropping: boolean;
 +	timelinePanel: ReactNode;
 +	timelineRef: RefObject<TimelineEditorHandle | null>;
@@ -23109,6 +23506,7 @@ index 00000000..8adcdd35
 +};
 +
 +export function CutRoomEditorTools({
++	clipRegions, canMergeClips, onMergeClips,
 +	duration, editorIdentity, canSplit, isCropping, timelinePanel, timelineRef, settings, clearSelection, clipsOpen, setClipsOpen,
 +	clips, nextAudioTrack, previewVolume, setPreviewVolume,
 +}: Props) {
@@ -23129,6 +23527,7 @@ index 00000000..8adcdd35
 +	const scrollRef = useRef<HTMLDivElement>(null);
 +	const railRef = useRef<HTMLElement>(null);
 +	const panelId = useId();
++	const [controlsSlot, setControlsSlot] = useState<HTMLDivElement | null>(null);
 +	const selectedTool: Tool | undefined = settings.selectedZoomId ? "zoom"
 +		: settings.selectedAudioId ? "audio"
 +		: settings.selectedAnnotationId || settings.selectedCaptionId ? "look"
@@ -23170,8 +23569,14 @@ index 00000000..8adcdd35
 +	] as const;
 +	const labels = Object.fromEntries(tools.map(({ id, label }) => [id, label])) as Record<Tool, string>;
 +	const ready = duration > 0;
-+	const deleteBlocked = !settings.selectedClipId;
++	const { selectedZoomId, selectedAudioId, onZoomDelete, onAudioDelete } = settings;
++	const deleteRegion = effectiveInspector === "zoom" && selectedZoomId && onZoomDelete
++		? { label: t("settings.zoom.deleteZoom", "Delete Zoom"), apply: () => onZoomDelete(selectedZoomId) }
++		: effectiveInspector === "audio" && selectedAudioId && onAudioDelete
++			? { label: t("settings.audio.deleteRegion", "Delete Audio"), apply: () => onAudioDelete(selectedAudioId) }
++			: null;
 +	const openInspector = (section: EditorEffectSection) => {
++		timelineRef.current?.clearMarkerSelection?.();
 +		setAdvanced(false);
 +		setInspector(section);
 +		setClipsOpen(false);
@@ -23186,7 +23591,11 @@ index 00000000..8adcdd35
 +		setClipsOpen(true);
 +	};
 +	const addAudio = () => void timelineRef.current?.addAudio(nextAudioTrack);
-+	const lookEntrySection = settings.selectedCaptionId && !androidDisplayName ? "caption" : "frame";
++	const lookEntrySection = settings.selectedCaptionId ? "caption" : "frame";
++	const neighbors = effectiveInspector === "clip" && settings.selectedClipId
++		? sortClipRegions(clipRegions)
++		: [];
++	const clipIndex = neighbors.findIndex((clip) => clip.id === settings.selectedClipId);
 +	const summary = ({
 +		trim: ready
 +			? t("ui.cutRoom.clipDuration", "Screen clip · {{time}}", { time: formatPlaybackTime(duration) })
@@ -23199,7 +23608,7 @@ index 00000000..8adcdd35
 +	const action = {
 +		trim: { label: t("ui.cutRoom.splitHere", "Split here"), apply: () => timelineRef.current?.splitClip() },
 +		zoom: { label: t("ui.cutRoom.addZoom", "Add zoom"), apply: () => timelineRef.current?.addZoom() },
-+		look: { label: t("ui.cutRoom.editLook", "Edit look"), apply: () => openInspector(lookEntrySection) },
++		look: { label: settings.selectedCaptionId ? t("ui.cutRoom.editCaption", "Edit caption") : t("ui.cutRoom.editLook", "Edit look"), apply: () => openInspector(lookEntrySection) },
 +		audio: { label: t("ui.cutRoom.editAudio", "Audio settings"), apply: () => openInspector("audio") },
 +		clips: { label: t("ui.cutRoom.addClip", "Add clip"), apply: openClips },
 +	}[active];
@@ -23218,12 +23627,15 @@ index 00000000..8adcdd35
 +		<div className="cut-editor-tools">
 +			<div className="cut-edit-dock">
 +				<div className="cut-edit-timeline" inert={Boolean(visiblePanel)}>
-+					{timelinePanel}
-+					<section key={active} className="cut-tool-detail" aria-label={labels[active]}>
-+						<div>
++					<TimelineControlsSlot.Provider value={controlsSlot}>
++						{timelinePanel}
++					</TimelineControlsSlot.Provider>
++					<section className="cut-tool-detail" aria-label={labels[active]}>
++						<div className="cut-tool-summary">
 +							<h2>{labels[active]}</h2>
 +							<p>{summary}</p>
 +						</div>
++						<div className="cut-timeline-controls" ref={setControlsSlot} />
 +						{(active === "zoom" || (active === "trim" && settings.selectedClipId)) && (
 +							<Button variant="ghost" className="cut-tool-action" disabled={!ready}
 +								onPress={() => openInspector(active === "zoom" ? "zoom" : "clip")}>
@@ -23248,7 +23660,7 @@ index 00000000..8adcdd35
 +					>
 +						<header className="cut-inspector-header">
 +							<h2 id={`${panelId}-heading`}>{labels[visiblePanel]}</h2>
-+							{(effectiveInspector !== "scene" && (lookSection || effectiveInspector === "zoom")) && (
++							{(effectiveInspector !== "scene" && lookSection) && (
 +								<Button variant="ghost" aria-pressed={advanced} onPress={() => setAdvanced(!advanced)}>
 +									{t("ui.advanced", "Advanced")}
 +								</Button>
@@ -23262,7 +23674,17 @@ index 00000000..8adcdd35
 +									<Plus aria-hidden="true" />
 +								</Button>
 +							)}
-+							{effectiveInspector === "clip" && !deleteBlocked && (
++							{deleteRegion && (
++								<Button variant="ghost" size="icon" className="cut-icon-button"
++									aria-label={deleteRegion.label} title={deleteRegion.label}
++									onPress={() => {
++										deleteRegion.apply();
++										closePanel(true);
++									}}>
++									<Trash aria-hidden="true" />
++								</Button>
++							)}
++							{effectiveInspector === "clip" && settings.selectedClipId && (
 +								<Button variant="ghost" className="cut-tool-action"
 +									onPress={() => {
 +										timelineRef.current?.deleteSelectedClip?.();
@@ -23294,6 +23716,36 @@ index 00000000..8adcdd35
 +							data-scroll-shadow-mode="auto" ref={scrollRef}>
 +							{visiblePanel === "clips" ? clips : effectiveInspector !== null && (
 +								<>
++									{effectiveInspector === "clip" && (
++										<Button variant="ghost" className="cut-inspector-suggest" onPress={() => {
++											timelineRef.current?.addKeyframe?.();
++											closePanel(true);
++										}}>{t("ui.cutRoom.addMarker", "Add temporary marker")}</Button>
++									)}
++									{clipIndex >= 0 && [-1, 1].map((offset) => {
++										const neighbor = neighbors[clipIndex + offset];
++										if (!neighbor) return null;
++										const pair = [neighbors[clipIndex].id, neighbor.id];
++										if (!canMergeClips(pair)) {
++											return (
++												<p key={neighbor.id} className="text-xs text-muted-foreground">
++													{offset < 0 ? t("ui.cutRoom.mergePrevious", "Merge with previous")
++														: t("ui.cutRoom.mergeNext", "Merge with next")}
++													{" — "}{t("ui.cutRoom.mergeUnavailable", "Requires continuous footage with matching speed and audio settings.")}
++												</p>
++											);
++										}
++										return (
++											<Button key={neighbor.id} variant="ghost" className="cut-inspector-suggest"
++												onPress={() => {
++													onMergeClips(pair);
++													closePanel(true);
++												}}>
++												{offset < 0 ? t("ui.cutRoom.mergePrevious", "Merge with previous")
++													: t("ui.cutRoom.mergeNext", "Merge with next")}
++											</Button>
++										);
++									})}
 +									{effectiveInspector === "zoom" && (
 +										<Button variant="ghost" className="cut-inspector-suggest" onPress={() => {
 +											timelineRef.current?.suggestZooms();
@@ -23321,6 +23773,7 @@ index 00000000..8adcdd35
 +						aria-controls={visiblePanel === id ? panelId : undefined}
 +						disabled={!ready}
 +						onPress={() => {
++							timelineRef.current?.clearMarkerSelection?.();
 +							if (visiblePanel === id) {
 +								closePanel(true);
 +								return;
@@ -23341,7 +23794,7 @@ index 00000000..8adcdd35
 +	);
 +}
 diff --git a/src/components/video-editor/layout/EditorExportCard.css b/src/components/video-editor/layout/EditorExportCard.css
-index a573cd7f..a1ac2200 100644
+index a573cd7f..a911d1f3 100644
 --- a/src/components/video-editor/layout/EditorExportCard.css
 +++ b/src/components/video-editor/layout/EditorExportCard.css
 @@ -11,7 +11,7 @@
@@ -23353,12 +23806,26 @@ index a573cd7f..a1ac2200 100644
  	color: var(--foreground);
  	box-shadow: 0 8px 28px rgb(0 0 0 / 16%);
  	overflow: visible;
+@@ -64,6 +64,13 @@
+ 	transition: opacity 140ms ease-out;
+ }
+ 
++.cut-export-card .editor-export-card-close::after {
++	content: "";
++	position: absolute;
++	inset: -11px;
++	border-radius: 50%;
++}
++
+ @media (hover: hover) and (pointer: fine) {
+ 	.editor-export-card:not(:hover):not(:focus-within) .editor-export-card-close {
+ 		opacity: 0;
 diff --git a/src/components/video-editor/layout/EditorExportCard.test.tsx b/src/components/video-editor/layout/EditorExportCard.test.tsx
 new file mode 100644
-index 00000000..c62b1710
+index 00000000..2c699bfe
 --- /dev/null
 +++ b/src/components/video-editor/layout/EditorExportCard.test.tsx
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,149 @@
 +import type { ReactNode } from "react";
 +import { renderToStaticMarkup } from "react-dom/server";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -23454,6 +23921,18 @@ index 00000000..c62b1710
 +		expect(html).not.toContain("Keep TapSwoop open until export finishes.");
 +	});
 +
++	it.each([true, false])("locks the Android card during publication (retry=%s)", (retry) => {
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		const props = cardProps({ isExporting: !retry, isRetryingSave: retry,
++			hasPendingExportSave: retry, exportError: retry ? "disk full" : null });
++		props.status.isExportSaving = !retry;
++		const html = renderToStaticMarkup(<EditorExportCard {...props} />);
++		expect(html).toContain('data-export-active="true"');
++		expect(html).not.toContain("data-export-cancel");
++		expect(html).not.toContain("Save Again");
++		expect(html).not.toContain("Export complete");
++	});
++
 +	it("removes the active marker once exporting ends", () => {
 +		vi.stubGlobal("window", { __recordlyHost: {} });
 +		const html = renderToStaticMarkup(
@@ -23497,7 +23976,7 @@ index 00000000..c62b1710
 +	});
 +});
 diff --git a/src/components/video-editor/layout/EditorExportCard.tsx b/src/components/video-editor/layout/EditorExportCard.tsx
-index fe1facbc..9dec825c 100644
+index fe1facbc..86587f37 100644
 --- a/src/components/video-editor/layout/EditorExportCard.tsx
 +++ b/src/components/video-editor/layout/EditorExportCard.tsx
 @@ -1,3 +1,5 @@
@@ -23506,11 +23985,7 @@ index fe1facbc..9dec825c 100644
  import { ExportErrorReportButton } from "@/components/feedback/ExportErrorReportButton";
  import { Button } from "@/components/ui/button";
  import { toast } from "@/components/ui/toast";
-@@ -6,12 +8,69 @@ import { copyTextToClipboard } from "@/lib/clipboard";
- import type { ExportFormat } from "@/lib/exporter";
- import { ExportProgressIndicator } from "../export/ExportProgressIndicator";
- import { getExportFileName } from "../export/exportFileName";
-+import { notifyNativeExportActive } from "../export/useExportDialogActions";
+@@ -9,9 +11,65 @@ import { getExportFileName } from "../export/exportFileName";
  import type { useExportSession } from "../export/useExportSession";
  import type { useExportStatusViewModel } from "../export/useExportStatusViewModel";
  import { GifOptimizationResult } from "../GifOptimizationResult";
@@ -23576,7 +24051,7 @@ index fe1facbc..9dec825c 100644
  	t: ReturnType<typeof useI18n>["t"];
  	session: ReturnType<typeof useExportSession>;
  	status: ReturnType<typeof useExportStatusViewModel>;
-@@ -25,6 +84,7 @@ type Props = {
+@@ -25,6 +83,7 @@ type Props = {
  };
  
  export function EditorExportCard({
@@ -23584,7 +24059,7 @@ index fe1facbc..9dec825c 100644
  	t,
  	session,
  	status,
-@@ -36,9 +96,42 @@ export function EditorExportCard({
+@@ -36,9 +95,36 @@ export function EditorExportCard({
  	onRetrySave,
  	onRevealFile,
  }: Props) {
@@ -23601,19 +24076,13 @@ index fe1facbc..9dec825c 100644
  	const { exportDisplayProgress, exportPhaseLabel, exportHeadlines } = status;
 +	const touchHost = isTouchHost();
 +	const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
-+	const exportActiveForHost = isExporting || isOptimizingGif;
++	const saving = touchHost && (session.isRetryingSave || (isExporting && status.isExportSaving));
 +	useEffect(() => {
-+		if (!isTouchHost()) return;
-+		notifyNativeExportActive(exportActiveForHost);
-+		return () => {
-+			if (exportActiveForHost) notifyNativeExportActive(false);
-+		};
-+	}, [exportActiveForHost]);
-+	useEffect(() => {
-+		if (!isExporting) setCancelConfirmOpen(false);
-+	}, [isExporting]);
++		if (!isExporting || saving) setCancelConfirmOpen(false);
++	}, [isExporting, saving]);
 +	const handleCloseRequest = () => {
-+		const action = resolveExportCloseAction(isExporting, isTouchHost());
++		if (saving) return;
++		const action = resolveExportCloseAction(isExporting, touchHost);
 +		if (action === "confirm-cancel") {
 +			setCancelConfirmOpen(true);
 +		} else if (action === "cancel") {
@@ -23629,7 +24098,7 @@ index fe1facbc..9dec825c 100644
  	const label = t("editor.exportStatus.exporting", "Exporting");
  	const closeLabel = isExporting
  		? t("common.actions.cancel", "Cancel")
-@@ -50,24 +143,37 @@ export function EditorExportCard({
+@@ -50,24 +136,39 @@ export function EditorExportCard({
  	const titleSuffix = fileName.match(/(?: \d+)?\.(?:mp4|gif)$/i)?.[0];
  
  	return (
@@ -23659,17 +24128,19 @@ index fe1facbc..9dec825c 100644
 +				format={format}
 +				thumbnail={thumbnail}
 +				closeLabel={closeLabel}
-+				onClose={handleCloseRequest}
-+				autoDismiss={!isExporting && !exportError && Boolean(exportedFilePath)}
++				onClose={saving ? undefined : handleCloseRequest}
++				autoDismiss={!touchHost && !isExporting && !exportError && Boolean(exportedFilePath)}
 +				cutRoom={cutRoom}
-+				exportActive={isExporting}
++				exportActive={isExporting || isOptimizingGif || session.isRetryingSave}
 +			>
-+				{isExporting ? (
++				{session.isRetryingSave ? (
++					<p role="status">{t("editor.exportStatus.saving", "Saving…")}</p>
++				) : isExporting ? (
 +					<>
 +						<ExportProgressIndicator
 +							label={label}
 +							phase={exportPhaseLabel}
-+							headlines={exportHeadlines}
++							headlines={touchHost ? undefined : exportHeadlines}
 +							value={exportDisplayProgress}
 +						/>
 +						{touchHost && (
@@ -23685,7 +24156,7 @@ index fe1facbc..9dec825c 100644
  				<>
  					<p role="status" className="text-xs font-medium text-danger">
  						{t("editor.exportStatus.issue", "Export issue")}
-@@ -129,10 +235,23 @@ export function EditorExportCard({
+@@ -129,10 +230,23 @@ export function EditorExportCard({
  						className="self-start p-0"
  						onClick={onRevealFile}
  					>
@@ -23695,7 +24166,7 @@ index fe1facbc..9dec825c 100644
  				</>
 +				)}
 +			</ExportActivityCard>
-+			{cancelConfirmOpen && isExporting && (
++			{cancelConfirmOpen && isExporting && !saving && (
 +				<ExportCancelConfirmDialog
 +					message={t(
 +						"editor.exportStatus.stopExportMessage",
@@ -23769,7 +24240,7 @@ index 16d07366..feb27fef 100644
 +	gap: 16px;
  }
 diff --git a/src/components/video-editor/layout/EditorExportMenu.tsx b/src/components/video-editor/layout/EditorExportMenu.tsx
-index 3fda6849..df4f34ab 100644
+index 3fda6849..ad34631e 100644
 --- a/src/components/video-editor/layout/EditorExportMenu.tsx
 +++ b/src/components/video-editor/layout/EditorExportMenu.tsx
 @@ -19,6 +19,7 @@ import { EditorExportCard } from "./EditorExportCard";
@@ -23780,7 +24251,7 @@ index 3fda6849..df4f34ab 100644
  	projectRevision?: string;
  	projectPath?: string | null;
  	projectSourcePath?: string | null;
-@@ -51,13 +52,23 @@ export function EditorExportMenu(props: Props) {
+@@ -51,13 +52,24 @@ export function EditorExportMenu(props: Props) {
  	const { t: uiText } = useUiLocale();
  	const shareLinkLabel = uiText("ui.createShareLink");
  	const saveToDeviceLabel = uiText("ui.saveToDevice", "Save to device");
@@ -23789,6 +24260,7 @@ index 3fda6849..df4f34ab 100644
  		props.exportSettings;
 +	const destination = props.cutRoom ? "local" : publishDestination;
 +	const exportLabel = props.cutRoom ? uiText("ui.cutRoom.export", "Export") : uiText("ui.publish");
++	const [pendingDismissed, setPendingDismissed] = useState(false);
  	const [shareBusy, setShareBusy] = useState(false);
  	const [hasStartedShare, setHasStartedShare] = useState(false);
  	const [shareActivity, setShareActivity] = useState(false);
@@ -23805,15 +24277,23 @@ index 3fda6849..df4f34ab 100644
  	const { videoPlaybackRef } = props;
  	const {
  		isExporting,
-@@ -104,8 +115,66 @@ export function EditorExportMenu(props: Props) {
+@@ -102,10 +114,73 @@ export function EditorExportMenu(props: Props) {
+ 		[captureThumbnail, setShowExportDropdown],
+ 	);
  	const dismissShareActivity = useCallback(() => setShareActivity(false), []);
- 	const localExportInProgress = destination === "local" && isExporting;
+-	const localExportInProgress = destination === "local" && isExporting;
++	// After dismissal the Export menu offers both Save Again and a fresh export.
++	useEffect(() => {
++		if (!hasPendingExportSave) setPendingDismissed(false);
++	}, [hasPendingExportSave]);
++	const localExportInProgress = destination === "local" && (isExporting || props.exportSession.isRetryingSave);
  	const showLocalExportCard =
 -		destination === "local" && (isExporting || Boolean(exportError || exportedFilePath));
 -	const publishMenuOpen = showExportDropdown && !showLocalExportCard && !shareBusy;
 +		destination === "local" &&
 +		!glassExportActive &&
-+		(isExporting || Boolean(exportError || exportedFilePath || hasPendingExportSave));
++		(isExporting || props.exportSession.isRetryingSave ||
++			(!(hasPendingExportSave && pendingDismissed) && Boolean(exportError || exportedFilePath || hasPendingExportSave)));
 +	const publishMenuOpen =
 +		(showExportDropdown || glassExportActive) && !showLocalExportCard && !shareBusy;
 +
@@ -23874,7 +24354,7 @@ index 3fda6849..df4f34ab 100644
  	const reducedMotion = useReducedMotion();
  	const handledShareRequest = useRef(0);
  	const contentRef = useRef<HTMLDivElement>(null);
-@@ -123,7 +192,7 @@ export function EditorExportMenu(props: Props) {
+@@ -123,7 +198,7 @@ export function EditorExportMenu(props: Props) {
  		return () => observer.disconnect();
  	}, [publishMenuOpen]);
  	useEffect(() => {
@@ -23883,7 +24363,7 @@ index 3fda6849..df4f34ab 100644
  			handledShareRequest.current = props.shareRequestNonce;
  			if (isExporting || shareBusy) return;
  			setDestination("link");
-@@ -131,6 +200,7 @@ export function EditorExportMenu(props: Props) {
+@@ -131,6 +206,7 @@ export function EditorExportMenu(props: Props) {
  		}
  	}, [
  		props.shareRequestNonce,
@@ -23891,7 +24371,7 @@ index 3fda6849..df4f34ab 100644
  		props.handleOpenExportDropdown,
  		setDestination,
  		isExporting,
-@@ -151,7 +221,6 @@ export function EditorExportMenu(props: Props) {
+@@ -151,7 +227,6 @@ export function EditorExportMenu(props: Props) {
  		handleExportDropdownClose,
  		handleCancelExport,
  		handleRetrySaveExport,
@@ -23899,15 +24379,17 @@ index 3fda6849..df4f34ab 100644
  		revealExportedFile,
  	} = props;
  	const {
-@@ -209,10 +278,19 @@ export function EditorExportMenu(props: Props) {
+@@ -209,10 +284,29 @@ export function EditorExportMenu(props: Props) {
  			includeCaptionSidecar={includeCaptionSidecar}
  			onIncludeCaptionSidecarChange={setIncludeCaptionSidecar}
  			mp4OutputDimensions={mp4OutputDimensions}
 -			onExport={() => {
--				captureThumbnail();
++			onExport={props.cutRoom ? () => {
++				// Use the progress card with Back/Cancel confirmation on Android.
+ 				captureThumbnail();
 -				handleStartExportFromDropdown();
--			}}
-+			onExport={handleGlassExportAction}
++				props.handleStartExportFromDropdown();
++			} : handleGlassExportAction}
 +			exportResetKey={glassResetKey}
 +			isExporting={localExportInProgress}
 +			exportProgressPercent={exportStatus.exportDisplayProgress}
@@ -23917,13 +24399,19 @@ index 3fda6849..df4f34ab 100644
 +			hasPendingExportSave={hasPendingExportSave}
 +			onCancelExport={handleGlassCancelExport}
 +			onRevealExport={revealExportedFile}
-+			onRetrySaveExport={handleRetrySaveExport}
++			onRetrySaveExport={() => {
++				if (props.cutRoom) {
++					setPendingDismissed(false);
++					setShowExportDropdown(false);
++				}
++				handleRetrySaveExport();
+ 			}}
 +			onResetExport={handleGlassResetExport}
 +			cutRoom={props.cutRoom}
  			hideHeading
  			hideAction={destination === "link"}
  			linkMode={destination === "link"}
-@@ -228,30 +306,38 @@ export function EditorExportMenu(props: Props) {
+@@ -228,30 +322,38 @@ export function EditorExportMenu(props: Props) {
  					if (shareBusy || localExportInProgress) return;
  					if (open) {
  						dismissShareActivity();
@@ -23972,7 +24460,7 @@ index 3fda6849..df4f34ab 100644
  				>
  					<motion.div
  						initial={false}
-@@ -266,7 +352,7 @@ export function EditorExportMenu(props: Props) {
+@@ -266,7 +368,7 @@ export function EditorExportMenu(props: Props) {
  							{(!isExporting || destination === "link") && (
  								<div className="p-5 space-y-3">
  									<h2 className="text-sm font-semibold">
@@ -23981,7 +24469,7 @@ index 3fda6849..df4f34ab 100644
  									</h2>
  									<TagGroup
  										aria-label={uiText("ui.publishDestination")}
-@@ -284,7 +370,7 @@ export function EditorExportMenu(props: Props) {
+@@ -284,7 +386,7 @@ export function EditorExportMenu(props: Props) {
  										}}
  									>
  										<TagGroup.List className="flex gap-2">
@@ -23990,7 +24478,7 @@ index 3fda6849..df4f34ab 100644
  												id="link"
  												textValue={shareLinkLabel}
  												isDisabled={isExporting || shareBusy}
-@@ -302,12 +388,14 @@ export function EditorExportMenu(props: Props) {
+@@ -302,12 +404,14 @@ export function EditorExportMenu(props: Props) {
  														{shareLinkLabel}
  													</>
  												)}
@@ -24007,7 +24495,7 @@ index 3fda6849..df4f34ab 100644
  											>
  												{({ isHovered, isDisabled }) => (
  													<>
-@@ -370,6 +458,7 @@ export function EditorExportMenu(props: Props) {
+@@ -370,6 +474,7 @@ export function EditorExportMenu(props: Props) {
  			)}
  			{showLocalExportCard && (
  				<EditorExportCard
@@ -24015,6 +24503,18 @@ index 3fda6849..df4f34ab 100644
  					t={t}
  					session={exportSession}
  					status={exportStatus}
+@@ -377,7 +482,10 @@ export function EditorExportMenu(props: Props) {
+ 					projectTitle={props.projectTitle}
+ 					thumbnail={thumbnail}
+ 					onCancel={handleCancelExport}
+-					onDismiss={handleExportDropdownClose}
++					onDismiss={() => {
++						if (props.cutRoom && hasPendingExportSave) setPendingDismissed(true);
++						handleExportDropdownClose();
++					}}
+ 					onRetrySave={handleRetrySaveExport}
+ 					onRevealFile={revealExportedFile}
+ 				/>
 diff --git a/src/components/video-editor/layout/EditorHeader.tsx b/src/components/video-editor/layout/EditorHeader.tsx
 index 91ebe38a..4139c8d2 100644
 --- a/src/components/video-editor/layout/EditorHeader.tsx
@@ -24284,7 +24784,7 @@ index 37ea8253..66662edc 100644
  	);
  }
 diff --git a/src/components/video-editor/layout/EditorShell.tsx b/src/components/video-editor/layout/EditorShell.tsx
-index d2145ba5..0c523209 100644
+index d2145ba5..df03dff7 100644
 --- a/src/components/video-editor/layout/EditorShell.tsx
 +++ b/src/components/video-editor/layout/EditorShell.tsx
 @@ -5,7 +5,9 @@ import { OnboardingController } from "@/components/auth/OnboardingController";
@@ -24516,7 +25016,7 @@ index d2145ba5..0c523209 100644
  								t={t}
  								videoPath={project.videoPath}
  								previewVersion={ui.previewVersion}
-@@ -520,31 +616,30 @@ export function EditorShell(props: Props) {
+@@ -520,31 +616,33 @@ export function EditorShell(props: Props) {
  								setError={handlePreviewError}
  							/>
  						</div>
@@ -24532,6 +25032,9 @@ index d2145ba5..0c523209 100644
 +								duration={projection.timelineDuration}
 +								editorIdentity={`${project.currentProjectPath ?? ""}|${project.videoSourcePath ?? ""}`}
 +								canSplit={Boolean(getClipAtSplit(timeline.clipRegions, projection.timelinePlayheadTime * 1000))}
++								clipRegions={timeline.clipRegions}
++								canMergeClips={clipCommands.canMergeClips}
++								onMergeClips={clipCommands.handleClipMerge}
 +								isCropping={ui.showCropModal}
 +								timelinePanel={timelinePanel}
  								timelineRef={ui.timelineRef}
@@ -24570,7 +25073,7 @@ index d2145ba5..0c523209 100644
  					</div>
  					{library.importing && (
  						<div
-@@ -608,7 +703,7 @@ export function EditorShell(props: Props) {
+@@ -608,7 +706,7 @@ export function EditorShell(props: Props) {
  			/>
  			{editorDialogs}
  			{onboarding}
@@ -24881,19 +25384,22 @@ index d3d63fd5..bcb8bb3b 100644
  			autoCaptions={timeline.autoCaptions}
  			autoCaptionSettings={timeline.autoCaptionSettings}
 diff --git a/src/components/video-editor/layout/ExportActivityCard.tsx b/src/components/video-editor/layout/ExportActivityCard.tsx
-index 7b36bd31..e178ff05 100644
+index 7b36bd31..d8769f97 100644
 --- a/src/components/video-editor/layout/ExportActivityCard.tsx
 +++ b/src/components/video-editor/layout/ExportActivityCard.tsx
-@@ -15,6 +15,8 @@ type Props = {
+@@ -13,8 +13,10 @@ type Props = {
+ 	format: ExportFormat;
+ 	thumbnail?: string;
  	closeLabel: string;
- 	onClose: () => void;
+-	onClose: () => void;
++	onClose?: () => void;
  	autoDismiss?: boolean;
 +	cutRoom?: boolean;
 +	exportActive?: boolean;
  	children: ReactNode;
  };
  
-@@ -27,6 +29,8 @@ export function ExportActivityCard({
+@@ -27,11 +29,13 @@ export function ExportActivityCard({
  	closeLabel,
  	onClose,
  	autoDismiss,
@@ -24902,16 +25408,56 @@ index 7b36bd31..e178ff05 100644
  	children,
  }: Props) {
  	const [hovered, setHovered] = useState(false);
-@@ -40,7 +44,8 @@ export function ExportActivityCard({
+ 	const [focused, setFocused] = useState(false);
+-	const close = useEffectEvent(onClose);
++	const close = useEffectEvent(() => onClose?.());
+ 	useEffect(() => {
+ 		if (!autoDismiss || hovered || focused) return;
+ 		const timer = window.setTimeout(() => close(), 10000);
+@@ -40,7 +44,9 @@ export function ExportActivityCard({
  
  	return createPortal(
  		<Card
 -			className="editor-export-card"
 +			className={`editor-export-card${cutRoom ? " cut-room cut-export-card" : ""}`}
++			data-cut-overlay={(cutRoom && !exportActive) || undefined}
 +			data-export-active={exportActive ? "true" : undefined}
  			role="region"
  			aria-label={label}
  			onMouseEnter={() => setHovered(true)}
+@@ -65,17 +71,21 @@ export function ExportActivityCard({
+ 						</>
+ 					)}
+ 				</div>
+-				<Button
+-					type="button"
+-					variant="ghost"
+-					size="icon"
+-					className="editor-export-card-close"
+-					aria-label={closeLabel}
+-					title={closeLabel}
+-					onClick={onClose}
+-				>
+-					<X className="size-3.5" aria-hidden />
+-				</Button>
++				{onClose && (
++					<Button
++						type="button"
++						variant="ghost"
++						size="icon"
++						className="editor-export-card-close"
++						data-export-cancel={exportActive || undefined}
++						data-cut-close={(cutRoom && !exportActive) || undefined}
++						aria-label={closeLabel}
++						title={closeLabel}
++						onClick={onClose}
++					>
++						<X className="size-3.5" aria-hidden />
++					</Button>
++				)}
+ 			</div>
+ 			<div className="editor-export-card-body">
+ 				<p className="flex min-w-0 text-sm font-semibold" title={title}>
 diff --git a/src/components/video-editor/layout/InlineCropEditor.tsx b/src/components/video-editor/layout/InlineCropEditor.tsx
 index 88f2939a..221d7727 100644
 --- a/src/components/video-editor/layout/InlineCropEditor.tsx
@@ -25006,7 +25552,7 @@ index 00000000..60b50812
 +	return active;
 +}
 diff --git a/src/components/video-editor/library/RecordingLibraryPanel.tsx b/src/components/video-editor/library/RecordingLibraryPanel.tsx
-index a40f69c7..f346f4de 100644
+index a40f69c7..54d87d64 100644
 --- a/src/components/video-editor/library/RecordingLibraryPanel.tsx
 +++ b/src/components/video-editor/library/RecordingLibraryPanel.tsx
 @@ -18,8 +18,10 @@ import type { useRecordingLibrary } from "./useRecordingLibrary";
@@ -25043,6 +25589,32 @@ index a40f69c7..f346f4de 100644
  			<div className="px-5 pb-3">
  				<SearchField
  					aria-label={te("searchVideos", "Search videos")}
+@@ -193,7 +196,7 @@ export function RecordingLibraryPanel({
+ 					<div
+ 						key={entry.path}
+ 						data-recording-path={entry.path}
+-						draggable={!library.busy && !library.importing}
++						draggable={!embedded && !library.busy && !library.importing}
+ 						onDragStart={(event) => {
+ 							const paths = library.selected.has(entry.path)
+ 								? library.entries
+@@ -255,7 +258,7 @@ export function RecordingLibraryPanel({
+ 						<Button
+ 							variant="ghost"
+ 							size="icon"
+-							className="size-7 shrink-0"
++							className={embedded ? "cut-icon-button shrink-0" : "size-7 shrink-0"}
+ 							aria-label={te("addRecordingToTimeline", "Add {{name}} to timeline", {
+ 								name: entry.name,
+ 							})}
+@@ -272,6 +275,7 @@ export function RecordingLibraryPanel({
+ 				<span className="flex-1">
+ 					{library.canUndo
+ 						? te("movedToTrash", "Moved to Trash")
++						: embedded ? te("tapToAddRecording", "Tap + to add a recording.")
+ 						: te("dragToTimelineHint", "Drag to the timeline or click + to add.")}
+ 				</span>
+ 				{library.canUndo && (
 diff --git a/src/components/video-editor/library/useRecordingLibrary.ts b/src/components/video-editor/library/useRecordingLibrary.ts
 index 5ca23e1d..656f8c57 100644
 --- a/src/components/video-editor/library/useRecordingLibrary.ts
@@ -28521,7 +29093,7 @@ index 1227f1a7..7b4db863 100644
  			: undefined;
  
 diff --git a/src/components/video-editor/settings/AppSettings.tsx b/src/components/video-editor/settings/AppSettings.tsx
-index 8fa126bb..a869c5a1 100644
+index 8fa126bb..8b7bcf89 100644
 --- a/src/components/video-editor/settings/AppSettings.tsx
 +++ b/src/components/video-editor/settings/AppSettings.tsx
 @@ -4,9 +4,10 @@ import { ApplicationSettings } from "@/components/auth/ApplicationSettings";
@@ -28537,10 +29109,12 @@ index 8fa126bb..a869c5a1 100644
  import { useI18n } from "@/contexts/I18nContext";
  import type { AppLocale } from "@/i18n/config";
  import { SUPPORTED_LOCALES } from "@/i18n/config";
-@@ -71,22 +72,30 @@ export function AppSettings(props: Props) {
+@@ -70,23 +71,31 @@ export function AppSettings(props: Props) {
+ 		setThemePreference,
  	} = props.app;
  	const { locale, setLocale } = useI18n();
- 	const showDevMotionControls = import.meta.env.DEV;
+-	const showDevMotionControls = import.meta.env.DEV;
++	const showDevMotionControls = import.meta.env.DEV && !isTouchHost();
 +	const touchHost = isTouchHost();
 +	// A phone has no taskbar, no desktop updates, no keyboard shortcuts, and no
 +	// usable account flow in this offline build. Keep only settings that apply.
@@ -28611,7 +29185,7 @@ index 8fa126bb..a869c5a1 100644
  							/>
  						</SettingsRow>
  					</section>
-@@ -203,13 +209,15 @@ export function AppSettings(props: Props) {
+@@ -203,48 +209,54 @@ export function AppSettings(props: Props) {
  								"Add zooms on new recordings. Turning this off won't remove existing zooms.",
  							)}
  						>
@@ -28629,26 +29203,77 @@ index 8fa126bb..a869c5a1 100644
 +								}
  							/>
  						</SettingsRow>
- 						<SettingsRow
-@@ -219,13 +227,13 @@ export function AppSettings(props: Props) {
- 								"Smooth consecutive zoom regions into a continuous camera move.",
- 							)}
- 						>
+-						<SettingsRow
+-							title={tSettings("effects.connectZooms", "Connect neighboring zooms")}
+-							description={tSettings(
+-								"effects.connectZoomsDescription",
+-								"Smooth consecutive zoom regions into a continuous camera move.",
+-							)}
+-						>
 -							<Switch
 -								aria-label={tSettings(
-+							<LiquidToggle
-+								label={tSettings(
- 									"effects.connectZooms",
- 									"Connect neighboring zooms",
+-									"effects.connectZooms",
+-									"Connect neighboring zooms",
++						{!touchHost && (
++							<SettingsRow
++								title={tSettings("effects.connectZooms", "Connect neighboring zooms")}
++								description={tSettings(
++									"effects.connectZoomsDescription",
++									"Smooth consecutive zoom regions into a continuous camera move.",
  								)}
- 								checked={connectZooms}
+-								checked={connectZooms}
 -								onCheckedChange={onConnectZoomsChange}
-+								onCheckedChange={(enabled) => onConnectZoomsChange?.(enabled)}
- 							/>
- 						</SettingsRow>
+-							/>
+-						</SettingsRow>
++							>
++								<LiquidToggle
++									label={tSettings(
++										"effects.connectZooms",
++										"Connect neighboring zooms",
++									)}
++									checked={connectZooms}
++									onCheckedChange={(enabled) => onConnectZoomsChange?.(enabled)}
++								/>
++							</SettingsRow>
++						)}
  					</div>
+ 				</section>
+ 
+-				<section className="flex flex-col gap-4">
+-					<p className="text-xs leading-relaxed text-muted">
+-						{tSettings(
+-							"appPreferences.motionPresetScope",
+-							"Applying a preset replaces zoom timing, cursor size, smoothing and click bounce. Preview each movement below.",
+-						)}
+-					</p>
+-					<MotionPresetCards
+-						title={tSettings("effects.motionPresetsTitle", "Presets")}
+-						activePresetId={activeMotionPresetId}
+-						onApply={applyMotionPreset}
+-						tSettings={tSettings}
+-					/>
+-				</section>
++				{!touchHost && (
++					<section className="flex flex-col gap-4">
++						<p className="text-xs leading-relaxed text-muted">
++							{tSettings(
++								"appPreferences.motionPresetScope",
++								"Applying a preset replaces zoom timing, cursor size, smoothing and click bounce. Preview each movement below.",
++							)}
++						</p>
++						<MotionPresetCards
++							title={tSettings("effects.motionPresetsTitle", "Presets")}
++							activePresetId={activeMotionPresetId}
++							onApply={applyMotionPreset}
++							tSettings={tSettings}
++						/>
++					</section>
++				)}
+ 			</SettingsCategory>
+ 			<SettingsCategory category="shortcuts">
+ 				<ShortcutsSettingsSection />
 diff --git a/src/components/video-editor/settings/CursorIdleSettings.test.tsx b/src/components/video-editor/settings/CursorIdleSettings.test.tsx
-index 6f011830..e91115d8 100644
+index 6f011830..fdea2c92 100644
 --- a/src/components/video-editor/settings/CursorIdleSettings.test.tsx
 +++ b/src/components/video-editor/settings/CursorIdleSettings.test.tsx
 @@ -92,6 +92,20 @@ describe("cursor idle controls", () => {
@@ -28662,7 +29287,7 @@ index 6f011830..e91115d8 100644
 +		try {
 +			const markup = render(true);
 +			expect(markup).not.toContain('aria-label="effects.showCursor"');
-+			expect(markup).toContain('aria-label="effects.loopCursor"');
++			expect(markup).not.toContain('aria-label="effects.loopCursor"');
 +		} finally {
 +			vi.unstubAllGlobals();
 +		}
@@ -28673,7 +29298,7 @@ index 6f011830..e91115d8 100644
  	it("keeps arrow previews and other pointer images when one optional pointer fails", async () => {
  		previews.get.mockImplementation(async (style: string, kind = "arrow") => {
 diff --git a/src/components/video-editor/settings/CursorSettings.tsx b/src/components/video-editor/settings/CursorSettings.tsx
-index d2970e08..b376d9d5 100644
+index d2970e08..86907518 100644
 --- a/src/components/video-editor/settings/CursorSettings.tsx
 +++ b/src/components/video-editor/settings/CursorSettings.tsx
 @@ -7,6 +7,7 @@ import {
@@ -28692,33 +29317,15 @@ index d2970e08..b376d9d5 100644
  	const { lastCursorBounceStrength, cursorPreviewUrls, cursorStyleOptions } = props.cursor;
  	const renderCursorChoice = (option: (typeof cursorStyleOptions)[number]) => (
  		<ChoiceItem
-@@ -119,14 +121,18 @@ export function CursorSettings(props: Props) {
+@@ -117,7 +119,7 @@ export function CursorSettings(props: Props) {
+ 	};
+ 	return (
  		<section className="flex flex-col gap-4">
- 			{advanced && (
+-			{advanced && (
++			{advanced && !touchHost && (
  				<div className="flex flex-col gap-3">
--					<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
--						<span>{tSettings("effects.showCursor")}</span>
--						<Switch
--							aria-label={tSettings("effects.showCursor")}
--							checked={showCursor}
--							onCheckedChange={onShowCursorChange}
--						/>
--					</label>
-+					{/* Android shows tap pulses, never a cursor sprite, and coerces
-+						showCursor off on save, so the switch would be inert there. */}
-+					{!touchHost && (
-+						<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-+							<span>{tSettings("effects.showCursor")}</span>
-+							<Switch
-+								aria-label={tSettings("effects.showCursor")}
-+								checked={showCursor}
-+								onCheckedChange={onShowCursorChange}
-+							/>
-+						</label>
-+					)}
  					<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
- 						<span>{tSettings("effects.loopCursor")}</span>
- 						<Switch
+ 						<span>{tSettings("effects.showCursor")}</span>
 diff --git a/src/components/video-editor/settings/DeveloperMotionSettings.tsx b/src/components/video-editor/settings/DeveloperMotionSettings.tsx
 index 54d12c0c..b956c96b 100644
 --- a/src/components/video-editor/settings/DeveloperMotionSettings.tsx
@@ -29596,6 +30203,104 @@ index 771d2fc4..4a06d511 100644
  				{advanced && (
  					<SliderControl
  						label={tSettings("effects.webcamMargin", "Margin")}
+diff --git a/src/components/video-editor/settings/ZoomSettings.tsx b/src/components/video-editor/settings/ZoomSettings.tsx
+index f08b2096..e5c1dc48 100644
+--- a/src/components/video-editor/settings/ZoomSettings.tsx
++++ b/src/components/video-editor/settings/ZoomSettings.tsx
+@@ -4,6 +4,7 @@ import { Switch } from "@/components/ui/switch";
+ import { CURSOR_MOTION_PRESETS } from "@/components/video-editor/cursorMotionPresets";
+ import { DEFAULT_EDITOR_PREFERENCES } from "@/components/video-editor/editorPreferences";
+ import type { ZoomDepth, ZoomMode } from "@/components/video-editor/types";
++import { isTouchHost } from "../touchZoomPolicy";
+ import { SectionLabel } from "./SettingsSectionLabel";
+ import type { ResolvedSettingsPanelProps } from "./settingsPanelDefaults";
+ import { useSettingsTranslations } from "./useSettingsTranslations";
+@@ -54,6 +55,7 @@ export function ZoomSettings(props: Props) {
+ 		onZoomClassicModeChange,
+ 	} = props;
+ 	const { te, tSettings, t, formatNumber } = useSettingsTranslations();
++	const touchHost = isTouchHost();
+ 	const activePreset = Object.values(CURSOR_MOTION_PRESETS).find(
+ 		(preset) =>
+ 			!zoomClassicMode &&
+@@ -75,6 +77,11 @@ export function ZoomSettings(props: Props) {
+ 
+ 	return (
+ 		<section className="flex flex-col gap-4">
++			{touchHost && !selectedZoomId && (
++				<p className="text-sm text-muted-foreground">
++					{tSettings("zoom.selectBlock", "Select a zoom on the timeline to adjust its focus and amount.")}
++				</p>
++			)}
+ 			{selectedZoomId && (
+ 				<>
+ 					<SectionLabel>{tSettings("zoom.mode", "Mode")}</SectionLabel>
+@@ -94,7 +101,7 @@ export function ZoomSettings(props: Props) {
+ 						</ChoiceGroup>
+ 						{selectedZoomMode === "manual" && (
+ 							<p className="mt-1.5 text-xs text-muted-foreground/70">
+-								{tSettings(
++								{touchHost ? tSettings("zoom.touchFocus", "Pause and drag on the preview to set focus.") : tSettings(
+ 									"zoom.modeManualDescription",
+ 									"Set a fixed focus point for this zoom",
+ 								)}
+@@ -116,30 +123,32 @@ export function ZoomSettings(props: Props) {
+ 					</ChoiceGroup>
+ 				</>
+ 			)}
+-			<div className="flex flex-col gap-3">
+-				<SectionLabel>{tSettings("effects.motionPresetsTitle", "Presets")}</SectionLabel>
+-				<ChoiceGroup
+-					aria-label={tSettings("effects.motionPresetsTitle", "Presets")}
+-					value={activePreset?.id ?? ""}
+-					onValueChange={(value) => {
+-						const preset = Object.values(CURSOR_MOTION_PRESETS).find(
+-							(item) => item.id === value,
+-						);
+-						if (!preset) return;
+-						onZoomInDurationMsChange?.(preset.zoomInDurationMs);
+-						onZoomOutDurationMsChange?.(preset.zoomOutDurationMs);
+-						onZoomClassicModeChange?.(false);
+-					}}
+-					className="grid grid-cols-2 gap-2"
+-				>
+-					{Object.values(CURSOR_MOTION_PRESETS).map((preset) => (
+-						<ChoiceItem key={preset.id} value={preset.id}>
+-							{tSettings(`effects.motionPresets.${preset.id}.label`, preset.label)}
+-						</ChoiceItem>
+-					))}
+-				</ChoiceGroup>
+-			</div>
+-			{advanced && (
++			{!touchHost && (
++				<div className="flex flex-col gap-3">
++					<SectionLabel>{tSettings("effects.motionPresetsTitle", "Presets")}</SectionLabel>
++					<ChoiceGroup
++						aria-label={tSettings("effects.motionPresetsTitle", "Presets")}
++						value={activePreset?.id ?? ""}
++						onValueChange={(value) => {
++							const preset = Object.values(CURSOR_MOTION_PRESETS).find(
++								(item) => item.id === value,
++							);
++							if (!preset) return;
++							onZoomInDurationMsChange?.(preset.zoomInDurationMs);
++							onZoomOutDurationMsChange?.(preset.zoomOutDurationMs);
++							onZoomClassicModeChange?.(false);
++						}}
++						className="grid grid-cols-2 gap-2"
++					>
++						{Object.values(CURSOR_MOTION_PRESETS).map((preset) => (
++							<ChoiceItem key={preset.id} value={preset.id}>
++								{tSettings(`effects.motionPresets.${preset.id}.label`, preset.label)}
++							</ChoiceItem>
++						))}
++					</ChoiceGroup>
++				</div>
++			)}
++			{advanced && !touchHost && (
+ 				<>
+ 					<div className="flex items-center justify-between gap-3">
+ 						<SectionLabel>{tSettings("zoom.globalSettings", "Animation")}</SectionLabel>
 diff --git a/src/components/video-editor/settings/settingsPanelProps.ts b/src/components/video-editor/settings/settingsPanelProps.ts
 index 9619d46f..6dee396a 100644
 --- a/src/components/video-editor/settings/settingsPanelProps.ts
@@ -29871,7 +30576,7 @@ index 818b0fcb..6e44eb34 100644
  				onMouseEnter={onMouseEnter}
  				onMouseMove={onMouseMove}
 diff --git a/src/components/video-editor/timeline/TimelineEditor.tsx b/src/components/video-editor/timeline/TimelineEditor.tsx
-index 80dba986..70861ef6 100644
+index 80dba986..e57d7325 100644
 --- a/src/components/video-editor/timeline/TimelineEditor.tsx
 +++ b/src/components/video-editor/timeline/TimelineEditor.tsx
 @@ -9,6 +9,7 @@ import type {
@@ -29882,7 +30587,16 @@ index 80dba986..70861ef6 100644
  import type {
  	AnnotationRegion,
  	AudioRegion,
-@@ -41,7 +42,7 @@ export interface TimelineEditorProps {
+@@ -23,6 +24,8 @@ import type {
+ import { getClipSourceStartMs } from "../types";
+ import KeyframeMarkers from "./components/markers/KeyframeMarkers";
+ import TimelineCanvas from "./components/viewport/TimelineCanvas";
++import { TouchTimelineControls } from "./TouchTimelineControls";
++import { isTouchHost } from "../touchZoomPolicy";
+ import TimelineWrapper from "./components/wrapper/TimelineWrapper";
+ import { calculateTimelineScale } from "./core/time";
+ import type { ClipSequenceSpan } from "./core/timelineTypes";
+@@ -41,7 +44,7 @@ export interface TimelineEditorProps {
  	cursorTelemetry?: CursorTelemetryPoint[];
  	zoomRegions: ZoomRegion[];
  	onZoomAdded: (span: Span) => void;
@@ -29891,14 +30605,139 @@ index 80dba986..70861ef6 100644
  	onZoomSpanChange: (id: string, span: Span) => void;
  	onZoomDelete: (id: string) => void;
  	selectedZoomId: string | null;
-@@ -98,6 +99,7 @@ export interface TimelineEditorHandle {
+@@ -98,6 +101,9 @@ export interface TimelineEditorHandle {
  	addZoom: () => void;
  	suggestZooms: () => void;
  	splitClip: () => void;
 +	deleteSelectedClip?: () => void;
++	addKeyframe?: () => void;
++	clearMarkerSelection?: () => void;
  	addAnnotation: (
  		trackIndex?: number,
  		type?: AnnotationRegion["type"],
+@@ -208,9 +214,12 @@ const TimelineEditor = forwardRef<TimelineEditorHandle, TimelineEditorProps>(
+ 
+ 		const timelineContainerRef = useRef<HTMLDivElement>(null);
+ 		const isTimelineFocusedRef = useRef(false);
+-		const { setRange, clampedRange, handleTimelineWheel } = useTimelineRange({
++		const { setRange, clampedRange, handleTimelineWheel, displayTimeMs, setPendingSeekMs } = useTimelineRange({
+ 			totalMs,
+ 			timelineContainerRef,
++			touch: isTouchHost(),
++			currentTimeMs,
++			videoPath,
+ 		});
+ 
+ 		const [liveSpanPreviewById, setLiveSpanPreviewById] = useState<Record<string, Span>>({});
+@@ -307,6 +316,7 @@ const TimelineEditor = forwardRef<TimelineEditorHandle, TimelineEditorProps>(
+ 			keyframes,
+ 			selectedKeyframeId,
+ 			setSelectedKeyframeId,
++			deleteSelectedKeyframe,
+ 			selectAllBlocksActive,
+ 			setSelectAllBlocksActive,
+ 			handleKeyframeMove,
+@@ -422,6 +432,21 @@ const TimelineEditor = forwardRef<TimelineEditorHandle, TimelineEditorProps>(
+ 
+ 		return (
+ 			<div className="relative flex-1 min-h-0 flex flex-col bg-transparent overflow-hidden">
++				{isTouchHost() && (
++					<TouchTimelineControls
++						range={clampedRange}
++						setRange={setRange}
++						totalMs={totalMs}
++						minimumMs={timelineScale.minVisibleRangeMs}
++						currentTimeMs={displayTimeMs}
++						onSeek={(time) => {
++							setSelectedKeyframeId(null);
++							setPendingSeekMs(Math.round(time * 1000));
++							onSeek?.(time);
++						}}
++						onRemoveMarker={selectedKeyframeId ? deleteSelectedKeyframe : undefined}
++					/>
++				)}
+ 				{selectedClipIds.length > 1 && onClipMerge && (
+ 					<div className="absolute right-3 top-1 z-30 flex items-center gap-2 rounded-lg bg-editor-surface/95 px-2 py-1 text-xs text-muted-foreground">
+ 						<span>
+@@ -517,7 +542,7 @@ const TimelineEditor = forwardRef<TimelineEditorHandle, TimelineEditorProps>(
+ 							videoPath={videoPath}
+ 							items={timelineItems}
+ 							videoDurationMs={totalMs}
+-							currentTimeMs={currentTimeMs}
++							currentTimeMs={displayTimeMs}
+ 							onSeek={onSeek}
+ 							onApplyAutoZooms={
+ 								onZoomSuggested && autoZoomTelemetry.length >= 2
+diff --git a/src/components/video-editor/timeline/TouchTimelineControls.tsx b/src/components/video-editor/timeline/TouchTimelineControls.tsx
+new file mode 100644
+index 00000000..ee3f608e
+--- /dev/null
++++ b/src/components/video-editor/timeline/TouchTimelineControls.tsx
+@@ -0,0 +1,64 @@
++import { createContext, useContext } from "react";
++import { createPortal } from "react-dom";
++import type { Range } from "dnd-timeline";
++import { Button } from "@/components/ui/button";
++import { MagnifyingGlassPlus, MinusIcon, Trash } from "@/components/ui/icons";
++import { useI18n } from "@/contexts/I18nContext";
++import { formatPlaybackTime } from "../playbackTime";
++import { timelineWindow } from "./core/touchRange";
++
++// The Cut Room action row owns the space. The timeline owns the viewport.
++export const TimelineControlsSlot = createContext<HTMLDivElement | null>(null);
++
++export function TouchTimelineControls({
++	range, setRange, totalMs, minimumMs, currentTimeMs, onSeek, onRemoveMarker,
++}: {
++	range: Range;
++	setRange: (next: Range) => void;
++	totalMs: number;
++	minimumMs: number;
++	currentTimeMs: number;
++	onSeek?: (time: number) => void;
++	onRemoveMarker?: () => void;
++}) {
++	const slot = useContext(TimelineControlsSlot);
++	const { t } = useI18n();
++	if (!slot) return null;
++	if (!onRemoveMarker && totalMs <= minimumMs) return null;
++	const span = range.end - range.start;
++	const zoom = (width: number) =>
++		setRange(timelineWindow(totalMs, Math.max(minimumMs, width), currentTimeMs));
++
++	return createPortal(
++		<>
++			{onRemoveMarker && (
++				<Button size="icon" variant="ghost" className="cut-icon-button" data-remove-marker
++					onPress={onRemoveMarker} aria-label={t("ui.cutRoom.removeMarker", "Remove marker")}>
++					<Trash aria-hidden="true" />
++				</Button>
++			)}
++			{span < totalMs && (
++				<>
++					<Button size="icon" variant="ghost" className="cut-icon-button"
++						aria-label={t("ui.cutRoom.zoomTimelineOut", "Zoom timeline out")}
++						onPress={() => zoom(span * 2)}>
++						<MinusIcon aria-hidden="true" />
++					</Button>
++					<input type="range" min={0} max={totalMs} value={currentTimeMs}
++						aria-label={t("ui.cutRoom.navigateTimeline", "Navigate timeline")}
++						aria-valuetext={formatPlaybackTime(currentTimeMs / 1000)}
++						onChange={(event) => {
++							const time = event.target.valueAsNumber;
++							setRange(timelineWindow(totalMs, span, time));
++							onSeek?.(time / 1000);
++						}} />
++				</>
++			)}
++			<Button size="icon" variant="ghost" className="cut-icon-button"
++				aria-label={t("ui.cutRoom.zoomTimelineIn", "Zoom timeline in")}
++				disabled={span <= minimumMs} onPress={() => zoom(span / 2)}>
++				<MagnifyingGlassPlus aria-hidden="true" />
++			</Button>
++		</>, slot,
++	);
++}
 diff --git a/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx b/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx
 index 82469ff4..cce2e0ab 100644
 --- a/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx
@@ -29981,6 +30820,128 @@ index 4b100eb3..f0cf54ab 100644
  		video.addEventListener(event, ready, { once: true });
  		video.addEventListener("error", failed, { once: true });
  		signal.addEventListener("abort", failed, { once: true });
+diff --git a/src/components/video-editor/timeline/components/markers/KeyframeMarkers.tsx b/src/components/video-editor/timeline/components/markers/KeyframeMarkers.tsx
+index 37728a2a..a13aaf80 100644
+--- a/src/components/video-editor/timeline/components/markers/KeyframeMarkers.tsx
++++ b/src/components/video-editor/timeline/components/markers/KeyframeMarkers.tsx
+@@ -1,7 +1,8 @@
++import { isTouchHost } from "../../../touchZoomPolicy";
+ import { useTimelinePresentation } from "../../core/TimelinePresentation";
+ import { getPlayheadDisplayTime, getTimeAtClipSeam } from "../../core/clipPresentation";
+ import { useTimelineContext } from "dnd-timeline";
+-import React, { useEffect, useState } from "react";
++import React, { useState } from "react";
+ 
+ interface Keyframe {
+ 	id: string;
+@@ -27,51 +28,23 @@ const KeyframeMarkers: React.FC<KeyframeMarkersProps> = ({
+ }) => {
+ 	const { sidebarWidth, range, valueToPixels, pixelsToValue } = useTimelineContext();
+ 	const { clips } = useTimelinePresentation();
+-	const [draggingKeyframeId, setDraggingKeyframeId] = useState<string | null>(null);
++	const [drag, setDrag] = useState<{ id: string; pointerId: number } | null>(null);
++	const draggingKeyframeId = drag?.id;
++	const touch = isTouchHost();
+ 
+-	useEffect(() => {
+-		if (!draggingKeyframeId) return;
+-
+-		const handleMouseMove = (e: MouseEvent) => {
+-			if (!timelineRef.current) return;
+-
+-			const rect = timelineRef.current.getBoundingClientRect();
+-			const clickX = e.clientX - rect.left - sidebarWidth;
+-			const relativeMs = pixelsToValue(clickX);
+-			const absoluteMs = Math.max(0, Math.min(range.start + relativeMs, videoDurationMs));
+-
+-			// Update the keyframe position in real-time
+-			onKeyframeMove(draggingKeyframeId, getTimeAtClipSeam(absoluteMs, clips));
+-		};
+-
+-		const handleMouseUp = () => {
+-			setDraggingKeyframeId(null);
+-			document.body.style.cursor = "";
+-		};
+-
+-		window.addEventListener("mousemove", handleMouseMove);
+-		window.addEventListener("mouseup", handleMouseUp);
+-		document.body.style.cursor = "ew-resize";
+-
+-		return () => {
+-			window.removeEventListener("mousemove", handleMouseMove);
+-			window.removeEventListener("mouseup", handleMouseUp);
+-			document.body.style.cursor = "";
+-		};
+-	}, [
+-		clips,
+-		draggingKeyframeId,
+-		onKeyframeMove,
+-		timelineRef,
+-		sidebarWidth,
+-		range.start,
+-		videoDurationMs,
+-		pixelsToValue,
+-	]);
++	const move = (event: React.PointerEvent<HTMLDivElement>) => {
++		if (!drag || event.pointerId !== drag.pointerId || !timelineRef.current) return;
++		const rect = timelineRef.current.getBoundingClientRect();
++		const relativeMs = pixelsToValue(event.clientX - rect.left - sidebarWidth);
++		const absoluteMs = Math.max(0, Math.min(range.start + relativeMs, videoDurationMs));
++		onKeyframeMove(drag.id, getTimeAtClipSeam(absoluteMs, clips));
++	};
+ 
+ 	return (
+ 		<>
+ 			{keyframes.map((kf) => {
++				// Keep the capture target mounted if a drag crosses the viewport edge.
++				if (kf.id !== draggingKeyframeId && (kf.time < range.start || kf.time > range.end)) return null;
+ 				const offset = valueToPixels(getPlayheadDisplayTime(kf.time, clips) - range.start);
+ 				const isSelected = kf.id === selectedKeyframeId;
+ 				const isDragging = kf.id === draggingKeyframeId;
+@@ -81,30 +54,37 @@ const KeyframeMarkers: React.FC<KeyframeMarkersProps> = ({
+ 						key={kf.id}
+ 						className={`absolute top-8 cursor-grab active:cursor-grabbing ${isSelected ? "ring-2 ring-[#2563EB]" : ""}`}
+ 						style={{
+-							left: `${sidebarWidth + offset - 8}px`,
+-							zIndex: isDragging ? 50 : 40,
++							left: sidebarWidth + offset - (touch ? 22 : 8),
++							...(touch && { width: 44, height: 32, top: 18, display: "grid", placeItems: "center", touchAction: "none" }),
++							zIndex: touch ? 51 : isDragging ? 50 : 40,
+ 							transition: isDragging ? "none" : "left 0.1s ease-out",
+ 						}}
+-						onMouseDown={(e) => {
++						data-timeline-marker
++						onClick={(e) => e.stopPropagation()}
++						onPointerMove={move}
++						onLostPointerCapture={() => setDrag(null)}
++						onPointerDown={(e) => {
++							if (!e.isPrimary) return;
+ 							e.stopPropagation();
+ 							setSelectedKeyframeId(kf.id);
+ 							if (e.button !== 0) {
+ 								return;
+ 							}
+-							setDraggingKeyframeId(kf.id);
++							e.currentTarget.setPointerCapture(e.pointerId);
++							setDrag({ id: kf.id, pointerId: e.pointerId });
+ 						}}
+ 						onContextMenu={(e) => {
+ 							e.preventDefault();
+ 							e.stopPropagation();
+ 							setSelectedKeyframeId(kf.id);
+ 						}}
+-						title={`Keyframe @ ${Math.round(kf.time)}ms (drag to move, Delete/Backspace to remove)`}
++						title={touch ? "Drag marker" : `Keyframe @ ${Math.round(kf.time)}ms (drag to move, Delete/Backspace to remove)`}
+ 					>
+ 						<div
+ 							style={{
+ 								width: "10px",
+ 								height: "10px",
+-								background: "#ffe100ff",
++								background: touch ? "var(--cut-ink)" : "#ffe100ff",
+ 								transform: "rotate(45deg)",
+ 								border: "none",
+ 								opacity: isSelected ? 1 : 0.6,
 diff --git a/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx b/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx
 index 3d1a97c0..38669b58 100644
 --- a/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx
@@ -30211,7 +31172,7 @@ index 3d1a97c0..38669b58 100644
  				</button>
  			</div>
 diff --git a/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx b/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx
-index d85dca25..0a573904 100644
+index d85dca25..9886240c 100644
 --- a/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx
 +++ b/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx
 @@ -1,10 +1,15 @@
@@ -30336,7 +31297,7 @@ index d85dca25..0a573904 100644
 +		if (!androidDisplayName) return [];
 +		const visibleMs = range.end - range.start;
 +		if (!(visibleMs > 0)) return [];
-+		const desiredStep = Math.max(1000, visibleMs / 5);
++		const desiredStep = Math.max(100, visibleMs / 4);
 +		const magnitude = 10 ** Math.floor(Math.log10(desiredStep));
 +		const step = ([1, 2, 5, 10].find((n) => n * magnitude >= desiredStep) ?? 10) * magnitude;
 +		const end = Math.min(range.end, videoDurationMs);
@@ -30410,7 +31371,7 @@ index d85dca25..0a573904 100644
 +						{rulerTicks.map((tick) => (
 +							<span key={tick} className="cut-time-tick"
 +								style={{ [sideProperty]: sidebarWidth + valueToPixels(tick - range.start) }}>
-+								<span>{formatPlaybackTime(tick / 1000).split(".")[0]}</span>
++								<span>{range.end - range.start < 4000 ? formatPlaybackTime(tick / 1000) : formatPlaybackTime(tick / 1000).split(".")[0]}</span>
 +							</span>
 +						))}
 +					</>
@@ -30517,6 +31478,56 @@ index 66e718a2..1bee18d7 100644
  					isEmpty={rowItems.length === 0}
  					hint={index === 0 ? hintAudio : undefined}
  				>
+diff --git a/src/components/video-editor/timeline/core/touchRange.test.ts b/src/components/video-editor/timeline/core/touchRange.test.ts
+new file mode 100644
+index 00000000..4e0a0487
+--- /dev/null
++++ b/src/components/video-editor/timeline/core/touchRange.test.ts
+@@ -0,0 +1,24 @@
++import { describe, expect, it } from "vitest";
++import { resizeTimelineWindow, timelineWindow } from "./touchRange";
++
++describe("touch timeline viewport", () => {
++	it("centers on the playhead and keeps the same span at either edge", () => {
++		expect(timelineWindow(180000, 6000, 85000)).toEqual({ start: 82000, end: 88000 });
++		expect(timelineWindow(180000, 6000, 250)).toEqual({ start: 0, end: 6000 });
++		expect(timelineWindow(180000, 6000, 180000)).toEqual({ start: 174000, end: 180000 });
++	});
++	it("keeps the whole take visible after an append in fit view", () => {
++		expect(resizeTimelineWindow({ start: 0, end: 8000 }, 8000, 12000))
++			.toEqual({ start: 0, end: 12000 });
++	});
++	it("retains magnification after trimming without leaving a blank tail", () => {
++		const window = { start: 15000, end: 20000 };
++		expect(resizeTimelineWindow(window, 20000, 19000)).toEqual({ start: 14000, end: 19000 });
++		expect(resizeTimelineWindow(window, 20000, 2500)).toEqual({ start: 0, end: 2500 });
++		expect(resizeTimelineWindow(window, 20000, 28000)).toEqual(window);
++	});
++	it("rounds sub-millisecond edges without losing the full span", () => {
++		expect(timelineWindow(10001, 5000.5, 9999)).toEqual({ start: 5000, end: 10001 });
++		expect(timelineWindow(199, 300, 100)).toEqual({ start: 0, end: 199 });
++	});
++});
+diff --git a/src/components/video-editor/timeline/core/touchRange.ts b/src/components/video-editor/timeline/core/touchRange.ts
+new file mode 100644
+index 00000000..0be5296b
+--- /dev/null
++++ b/src/components/video-editor/timeline/core/touchRange.ts
+@@ -0,0 +1,14 @@
++import type { Range } from "dnd-timeline";
++
++export function timelineWindow(totalMs: number, span: number, center: number): Range {
++	const width = Math.min(totalMs, Math.max(1, Math.round(span)));
++	const start = Math.max(0, Math.min(totalMs - width, Math.round(center - width / 2)));
++	return { start, end: start + width };
++}
++
++// Keep full-view timelines fitted and preserve magnification through trims.
++export function resizeTimelineWindow(range: Range, oldTotal: number, total: number): Range {
++	const span = range.end - range.start;
++	if (span >= oldTotal) return { start: 0, end: total };
++	return timelineWindow(total, span, range.start + span / 2);
++}
 diff --git a/src/components/video-editor/timeline/cursorInteractionCandidates.ts b/src/components/video-editor/timeline/cursorInteractionCandidates.ts
 index 2e1dbdc1..f2a446df 100644
 --- a/src/components/video-editor/timeline/cursorInteractionCandidates.ts
@@ -30641,7 +31652,7 @@ index fb6ebfdd..36dec9a7 100644
  
  		timelineNotifications.success(
 diff --git a/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts b/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts
-index 030e9def..a0404651 100644
+index 030e9def..444f4ec3 100644
 --- a/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts
 +++ b/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts
 @@ -31,7 +31,11 @@ interface UseTimelineEditorRuntimeParams {
@@ -30657,7 +31668,12 @@ index 030e9def..a0404651 100644
  	onZoomSpanChange: (id: string, span: Span) => void;
  	onZoomDelete: (id: string) => void;
  	selectedZoomId: string | null;
-@@ -293,11 +297,13 @@ export function useTimelineEditorRuntime({
+@@ -290,14 +294,20 @@ export function useTimelineEditorRuntime({
+ 	useImperativeHandle(
+ 		ref,
+ 		() => ({
++			addKeyframe,
++			clearMarkerSelection: () => setSelectedKeyframeId(null),
  			addZoom: handleAddZoom,
  			suggestZooms: handleSuggestZooms,
  			splitClip: handleSplitClip,
@@ -30667,10 +31683,132 @@ index 030e9def..a0404651 100644
  			keyframes,
  		}),
  		[
++			addKeyframe,
++			setSelectedKeyframeId,
 +			deleteSelectedClip,
  			handleAddAnnotation,
  			handleAddAudio,
  			handleAddZoom,
+@@ -308,6 +318,7 @@ export function useTimelineEditorRuntime({
+ 	);
+ 
+ 	return {
++		deleteSelectedKeyframe,
+ 		keyframes,
+ 		selectedKeyframeId,
+ 		setSelectedKeyframeId,
+diff --git a/src/components/video-editor/timeline/hooks/useTimelineRange.ts b/src/components/video-editor/timeline/hooks/useTimelineRange.ts
+index 0cc507b5..417c7d10 100644
+--- a/src/components/video-editor/timeline/hooks/useTimelineRange.ts
++++ b/src/components/video-editor/timeline/hooks/useTimelineRange.ts
+@@ -1,9 +1,13 @@
+ import type { Range } from "dnd-timeline";
+-import { useCallback, useEffect, useMemo, useState, type RefObject, type WheelEvent } from "react";
++import { useCallback, useEffect, useMemo, useRef, useState, type RefObject, type WheelEvent } from "react";
++import { resizeTimelineWindow, timelineWindow } from "../core/touchRange";
+ import { createInitialRange, normalizeWheelDeltaToPixels } from "../core/time";
+ 
+ interface UseTimelineRangeParams {
+ 	totalMs: number;
++	touch: boolean;
++	currentTimeMs: number;
++	videoPath?: string | null;
+ 	timelineContainerRef: RefObject<HTMLDivElement | null>;
+ }
+ 
+@@ -41,22 +45,54 @@ export function resolveTimelineWheelPanDeltaPx({
+ 	return 0;
+ }
+ 
+-export function useTimelineRange({ totalMs, timelineContainerRef }: UseTimelineRangeParams) {
++export function useTimelineRange({ totalMs, timelineContainerRef, touch, currentTimeMs, videoPath }: UseTimelineRangeParams) {
+ 	const [range, setRange] = useState<Range>(() => createInitialRange(totalMs));
+ 
++	// Follow the requested time while the decoder still reports the previous seek.
++	const [pendingSeekMs, setPendingSeekMs] = useState<number | null>(null);
++	const displayTimeMs = pendingSeekMs ?? currentTimeMs;
+ 	useEffect(() => {
+-		setRange(createInitialRange(totalMs));
+-	}, [totalMs]);
++		if (pendingSeekMs !== null && Math.abs(currentTimeMs - pendingSeekMs) <= 17) {
++			setPendingSeekMs(null);
++		}
++	}, [currentTimeMs, pendingSeekMs]);
++	useEffect(() => {
++		if (pendingSeekMs === null) return;
++		// Recover if a seek fails or the transport clamps to a different frame.
++		const timer = window.setTimeout(() => setPendingSeekMs(null), 800);
++		return () => window.clearTimeout(timer);
++	}, [pendingSeekMs]);
++
++	const previous = useRef({ totalMs, videoPath });
++	useEffect(() => {
++		const before = previous.current;
++		previous.current = { totalMs, videoPath };
++		setPendingSeekMs(null);
++		if (!touch || !totalMs || before.videoPath !== videoPath) {
++			setRange(createInitialRange(totalMs));
++		} else if (before.totalMs !== totalMs) {
++			setRange((last) => resizeTimelineWindow(last, before.totalMs, totalMs));
++		}
++	}, [totalMs, touch, videoPath]);
++
++	useEffect(() => {
++		if (!touch || !totalMs || (displayTimeMs >= range.start && displayTimeMs <= range.end)) return;
++		setRange((last) => {
++			if (displayTimeMs >= last.start && displayTimeMs <= last.end) return last;
++			return timelineWindow(totalMs, last.end - last.start, displayTimeMs);
++		});
++	}, [touch, displayTimeMs, totalMs, range.start, range.end]);
+ 
+ 	const clampedRange = useMemo<Range>(() => {
+ 		if (totalMs === 0) {
+ 			return range;
+ 		}
++		if (touch) return timelineWindow(totalMs, range.end - range.start, (range.start + range.end) / 2);
+ 		return {
+ 			start: Math.max(0, Math.min(range.start, totalMs)),
+ 			end: Math.min(range.end, totalMs),
+ 		};
+-	}, [range, totalMs]);
++	}, [range, totalMs, touch]);
+ 
+ 	const panTimelineRange = useCallback(
+ 		(deltaMs: number) => {
+@@ -111,6 +147,8 @@ export function useTimelineRange({ totalMs, timelineContainerRef }: UseTimelineR
+ 	);
+ 
+ 	return {
++		displayTimeMs,
++		setPendingSeekMs,
+ 		range,
+ 		setRange,
+ 		clampedRange,
+diff --git a/src/components/video-editor/timeline/hooks/useTimelineSelection.ts b/src/components/video-editor/timeline/hooks/useTimelineSelection.ts
+index 59bcc7f9..6da4ecc2 100644
+--- a/src/components/video-editor/timeline/hooks/useTimelineSelection.ts
++++ b/src/components/video-editor/timeline/hooks/useTimelineSelection.ts
+@@ -54,8 +54,10 @@ export function useTimelineSelection({
+ 	const addKeyframe = useCallback(() => {
+ 		if (totalMs === 0) return;
+ 		const time = Math.max(0, Math.min(currentTimeMs, totalMs));
+-		if (keyframes.some((kf) => Math.abs(kf.time - time) < 1)) return;
+-		setKeyframes((prev) => [...prev, { id: globalThis.crypto.randomUUID(), time }]);
++		const existing = keyframes.find((kf) => Math.abs(kf.time - time) < 1);
++		const id = existing?.id ?? globalThis.crypto.randomUUID();
++		if (!existing) setKeyframes((prev) => [...prev, { id, time }]);
++		setSelectedKeyframeId(id);
+ 	}, [currentTimeMs, totalMs, keyframes]);
+ 
+ 	const deleteSelectedKeyframe = useCallback(() => {
+@@ -127,6 +129,7 @@ export function useTimelineSelection({
+ 	}, [selectedCaptionId, onCaptionDelete, onSelectCaption]);
+ 
+ 	const clearSelectedBlocks = useCallback(() => {
++		setSelectedKeyframeId(null);
+ 		onSelectZoom(null);
+ 		onSelectClip?.(null);
+ 		onSelectAnnotation?.(null);
 diff --git a/src/components/video-editor/timeline/timelineLayout.ts b/src/components/video-editor/timeline/timelineLayout.ts
 index 344d35b5..66f90966 100644
 --- a/src/components/video-editor/timeline/timelineLayout.ts
@@ -31661,10 +32799,40 @@ index 3087174c..ed4d4442 100644
  
  export type WebcamCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
  export type WebcamPositionPreset =
+diff --git a/src/components/video-editor/videoPlayback/PlaybackCaptions.tsx b/src/components/video-editor/videoPlayback/PlaybackCaptions.tsx
+index 937d37f5..16ae5fac 100644
+--- a/src/components/video-editor/videoPlayback/PlaybackCaptions.tsx
++++ b/src/components/video-editor/videoPlayback/PlaybackCaptions.tsx
+@@ -1,3 +1,4 @@
++import { isTouchHost } from "../touchZoomPolicy";
+ import { Fragment } from "react";
+ import { getSquircleCssRadius } from "@/lib/geometry/squircle";
+ import {
+@@ -96,7 +97,10 @@ export function PlaybackCaptions(
+ 							? te("editCurrentCaption", "Edit current caption")
+ 							: undefined
+ 					}
+-					onClick={(event) => event.stopPropagation()}
++					onClick={(event) => {
++						event.stopPropagation();
++						if (isTouchHost() && onEditAutoCaption && !isCaptionEditing) beginCaptionEdit();
++					}}
+ 					onDoubleClick={(event) => {
+ 						event.stopPropagation();
+ 						if (!isCaptionEditing) {
 diff --git a/src/components/video-editor/videoPlayback/PlaybackView.tsx b/src/components/video-editor/videoPlayback/PlaybackView.tsx
-index c5f9e778..626e7236 100644
+index c5f9e778..9a0fd350 100644
 --- a/src/components/video-editor/videoPlayback/PlaybackView.tsx
 +++ b/src/components/video-editor/videoPlayback/PlaybackView.tsx
+@@ -10,7 +10,7 @@ import type { usePlaybackWallpaper } from "./usePlaybackWallpaper";
+ import type { usePlaybackWebcamLayout } from "./usePlaybackWebcamLayout";
+ import type { usePlaybackWebcamSync } from "./usePlaybackWebcamSync";
+ import { isWebcamVisibleAtSourceTime } from "./webcamSync";
+-export type PlaybackViewInput = Pick<
++export type PlaybackViewInput = { canDragFocus: boolean } & Pick<
+ 	ReturnType<typeof usePlaybackState> &
+ 		PlaybackProps &
+ 		ReturnType<typeof usePlaybackWallpaper> &
 @@ -49,6 +49,11 @@ export type PlaybackViewInput = Pick<
  	| "webcamCropPreviewContentStyle"
  	| "webcamVideoRef"
@@ -31689,7 +32857,22 @@ index c5f9e778..626e7236 100644
  		te,
  		annotationFrameStore,
  		clipPlaybackRef,
-@@ -211,8 +221,17 @@ export function PlaybackView(input: PlaybackViewInput) {
+@@ -201,18 +211,31 @@ export function PlaybackView(input: PlaybackViewInput) {
+ 					data-preview-overlay
+ 					className="absolute inset-0 select-none"
+ 					style={{
+-						pointerEvents: "none",
++						pointerEvents: input.canDragFocus ? "auto" : "none",
++						touchAction: input.canDragFocus ? "none" : undefined,
++						cursor: input.canDragFocus ? "crosshair" : undefined,
+ 						visibility: isGap ? "hidden" : "visible",
+ 					}}
+ 					onPointerDown={handleOverlayPointerDown}
+ 					onPointerMove={handleOverlayPointerMove}
+ 					onPointerUp={handleOverlayPointerUp}
++					onPointerCancel={handleOverlayPointerUp}
++					onLostPointerCapture={handleOverlayPointerUp}
+ 					onPointerLeave={handleOverlayPointerLeave}
  				>
  					<div
  						ref={focusIndicatorRef}
@@ -31709,7 +32892,7 @@ index c5f9e778..626e7236 100644
  					/>
  					<>
  						<canvas
-@@ -221,7 +240,19 @@ export function PlaybackView(input: PlaybackViewInput) {
+@@ -221,7 +244,19 @@ export function PlaybackView(input: PlaybackViewInput) {
  							data-webcam-frame-style={webcam?.previewFrame ?? "soft-blur"}
  							aria-hidden="true"
  							className="pointer-events-none absolute"
@@ -31730,7 +32913,7 @@ index c5f9e778..626e7236 100644
  						/>
  						{webcam && webcamVideoPath ? (
  							<div
-@@ -231,6 +262,10 @@ export function PlaybackView(input: PlaybackViewInput) {
+@@ -231,6 +266,10 @@ export function PlaybackView(input: PlaybackViewInput) {
  									webcamVideoDimensions && webcamMediaSynchronized,
  								)}
  								className="absolute"
@@ -31741,7 +32924,7 @@ index c5f9e778..626e7236 100644
  								style={{
  									display:
  										webcam.enabled &&
-@@ -238,7 +273,11 @@ export function PlaybackView(input: PlaybackViewInput) {
+@@ -238,7 +277,11 @@ export function PlaybackView(input: PlaybackViewInput) {
  										isWebcamVisibleAtSourceTime(webcam, currentTime)
  											? "block"
  											: "none",
@@ -31754,7 +32937,7 @@ index c5f9e778..626e7236 100644
  								}}
  							>
  								<div
-@@ -293,6 +332,38 @@ export function PlaybackView(input: PlaybackViewInput) {
+@@ -293,6 +336,38 @@ export function PlaybackView(input: PlaybackViewInput) {
  								</div>
  							</div>
  						) : null}
@@ -32050,6 +33233,47 @@ index 86027132..3edac98f 100644
  	const cached = indexes.get(samples);
  	if (cached?.length === samples.length) return cached;
  	const presses: Press[] = [];
+diff --git a/src/components/video-editor/videoPlayback/overlayUtils.ts b/src/components/video-editor/videoPlayback/overlayUtils.ts
+index c1ee8471..2d0650b4 100644
+--- a/src/components/video-editor/videoPlayback/overlayUtils.ts
++++ b/src/components/video-editor/videoPlayback/overlayUtils.ts
+@@ -7,15 +7,13 @@ interface OverlayUpdateParams {
+ 	region: ZoomRegion | null;
+ 	focusOverride?: ZoomFocus;
+ 	baseMask: { x: number; y: number; width: number; height: number; sourceCrop?: CropRegion };
+-	isPlaying: boolean;
+ }
+ 
+ export function updateOverlayIndicator(params: OverlayUpdateParams) {
+-	const { overlayEl, indicatorEl, region, focusOverride, baseMask, isPlaying } = params;
++	const { overlayEl, indicatorEl, region, focusOverride, baseMask } = params;
+ 
+ 	if (!region || region.mode === "auto") {
+ 		indicatorEl.style.display = "none";
+-		overlayEl.style.pointerEvents = "none";
+ 		return;
+ 	}
+ 
+@@ -24,13 +22,11 @@ export function updateOverlayIndicator(params: OverlayUpdateParams) {
+ 
+ 	if (!stageWidth || !stageHeight) {
+ 		indicatorEl.style.display = "none";
+-		overlayEl.style.pointerEvents = "none";
+ 		return;
+ 	}
+ 
+ 	if (!baseMask.width || !baseMask.height) {
+ 		indicatorEl.style.display = "none";
+-		overlayEl.style.pointerEvents = isPlaying ? "none" : "auto";
+ 		return;
+ 	}
+ 
+@@ -68,5 +64,4 @@ export function updateOverlayIndicator(params: OverlayUpdateParams) {
+ 	indicatorEl.style.height = `${indicatorHeight}px`;
+ 	indicatorEl.style.left = `${adjustedLeft}px`;
+ 	indicatorEl.style.top = `${adjustedTop}px`;
+-	overlayEl.style.pointerEvents = isPlaying ? "none" : "auto";
+ }
 diff --git a/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts b/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts
 index 6af10c13..e05ff52b 100644
 --- a/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts
@@ -32414,6 +33638,80 @@ index c2e520ee..ec30c398 100644
  		let camera = connectedCameras.get(cursorFollowCamera);
  		if (camera?.key !== transition.key) {
  			if (camera) Object.assign(cursorFollowCamera, camera.endCamera);
+diff --git a/src/components/video-editor/videoPlayback/usePlaybackControls.ts b/src/components/video-editor/videoPlayback/usePlaybackControls.ts
+index d5aa9b46..82e7caf7 100644
+--- a/src/components/video-editor/videoPlayback/usePlaybackControls.ts
++++ b/src/components/video-editor/videoPlayback/usePlaybackControls.ts
+@@ -34,7 +34,7 @@ export type usePlaybackControlsInput = Pick<
+ 	| "isDraggingFocusRef"
+ 	| "shouldSnapPausedFrameRef"
+ 	| "annotationFrameStore"
+-> & { ref: React.ForwardedRef<VideoPlaybackRef> };
++> & { ref: React.ForwardedRef<VideoPlaybackRef>; canDragFocus: boolean };
+ export function usePlaybackControls(input: usePlaybackControlsInput) {
+ 	const {
+ 		ref,
+@@ -173,7 +173,10 @@ export function usePlaybackControls(input: usePlaybackControlsInput) {
+ 	};
+ 
+ 	const handleOverlayPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+-		if (isPlayingRef.current) return;
++		// Child overlays (webcam, captions and annotations) own their gestures.
++		if (event.target !== event.currentTarget || !event.isPrimary || event.button !== 0) return;
++		// The transport ref also closes the gap before React commits a playback change.
++		if (!input.canDragFocus || isPlayingRef.current) return;
+ 		const regionId = selectedZoomIdRef.current;
+ 		if (!regionId) return;
+ 		const region = zoomRegionsRef.current.find((r) => r.id === regionId);
+@@ -186,13 +189,14 @@ export function usePlaybackControls(input: usePlaybackControlsInput) {
+ 	};
+ 
+ 	const handleOverlayPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+-		if (!isDraggingFocusRef.current) return;
++		if (!isDraggingFocusRef.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
++		if (!input.canDragFocus || isPlayingRef.current) return;
+ 		event.preventDefault();
+ 		updateFocusFromClientPoint(event.clientX, event.clientY);
+ 	};
+ 
+ 	const endFocusDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+-		if (!isDraggingFocusRef.current) return;
++		if (!isDraggingFocusRef.current || event.target !== event.currentTarget || !event.isPrimary) return;
+ 		isDraggingFocusRef.current = false;
+ 		try {
+ 			event.currentTarget.releasePointerCapture(event.pointerId);
+diff --git a/src/components/video-editor/videoPlayback/usePlaybackLayout.ts b/src/components/video-editor/videoPlayback/usePlaybackLayout.ts
+index 5f688e70..7a5831cd 100644
+--- a/src/components/video-editor/videoPlayback/usePlaybackLayout.ts
++++ b/src/components/video-editor/videoPlayback/usePlaybackLayout.ts
+@@ -16,7 +16,6 @@ export type usePlaybackLayoutInput = Pick<
+ 	| "overlayRef"
+ 	| "focusIndicatorRef"
+ 	| "baseMaskRef"
+-	| "isPlayingRef"
+ 	| "appRef"
+ 	| "videoEffectsContainerRef"
+ 	| "zoomBlurFilterRef"
+@@ -55,7 +54,6 @@ export function usePlaybackLayout(input: usePlaybackLayoutInput) {
+ 		overlayRef,
+ 		focusIndicatorRef,
+ 		baseMaskRef,
+-		isPlayingRef,
+ 		appRef,
+ 		videoEffectsContainerRef,
+ 		zoomBlurFilterRef,
+@@ -118,10 +116,9 @@ export function usePlaybackLayout(input: usePlaybackLayoutInput) {
+ 				region,
+ 				focusOverride,
+ 				baseMask: baseMaskRef.current,
+-				isPlaying: isPlayingRef.current,
+ 			});
+ 		},
+-		[overlayRef, focusIndicatorRef, stageSizeRef, baseMaskRef, isPlayingRef],
++		[overlayRef, focusIndicatorRef, stageSizeRef, baseMaskRef],
+ 	);
+ 
+ 	const syncPreviewMotionBlurQuality = useCallback(() => {
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts b/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts
 index 160062f5..3efb3e2f 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts
@@ -32606,7 +33904,7 @@ index df626d23..5e245099 100644
  			clipPlaybackRef.current = null;
  
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts b/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts
-index 45f78adc..472e3a65 100644
+index 45f78adc..373deb78 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts
 +++ b/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts
 @@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
@@ -32682,7 +33980,7 @@ index 45f78adc..472e3a65 100644
  			const webcamClipPath = getWebcamClipPath(
  				webcamRoundness,
  				scaledDimensions.width,
-@@ -338,7 +360,189 @@ export function usePlaybackWebcamLayout(input: usePlaybackWebcamLayoutInput) {
+@@ -338,7 +360,190 @@ export function usePlaybackWebcamLayout(input: usePlaybackWebcamLayoutInput) {
  			applyWebcamBubbleLayout(animationStateRef.current.appliedScale || 1);
  		}
  	}, [isPlaying, webcamMotionBlurRef, applyWebcamBubbleLayout, animationStateRef]);
@@ -32714,6 +34012,7 @@ index 45f78adc..472e3a65 100644
 +	const handleWebcamBubblePointerDown = useCallback(
 +		(event: React.PointerEvent<HTMLElement>) => {
 +			if (!webcam || !onWebcamChange) return;
++			event.stopPropagation();
 +			const bubble = webcamBubbleRef.current;
 +			const overlay = overlayRef.current;
 +			if (!bubble || !overlay) return;
@@ -32872,6 +34171,63 @@ index 45f78adc..472e3a65 100644
  		webcamEnabled,
  		webcamMargin,
  		webcamWidth,
+diff --git a/src/components/video-editor/videoPlayback/usePlaybackWebcamSync.ts b/src/components/video-editor/videoPlayback/usePlaybackWebcamSync.ts
+index 22a10327..5ae7ce0d 100644
+--- a/src/components/video-editor/videoPlayback/usePlaybackWebcamSync.ts
++++ b/src/components/video-editor/videoPlayback/usePlaybackWebcamSync.ts
+@@ -4,7 +4,6 @@ import { enablePitchPreservingPlayback } from "@/lib/mediaTiming";
+ import { findClipAtTimelineTime } from "../types";
+ import type { PlaybackProps } from "./playbackProps";
+ import { supportsPreviewPlaybackRate } from "./playbackRate";
+-import type { usePlaybackLayout } from "./usePlaybackLayout";
+ import type { usePlaybackState } from "./usePlaybackState";
+ import type { usePlaybackWebcamLayout } from "./usePlaybackWebcamLayout";
+ import {
+@@ -15,8 +14,7 @@ import {
+ export type usePlaybackWebcamSyncInput = Pick<
+ 	ReturnType<typeof usePlaybackState> &
+ 		ReturnType<typeof usePlaybackWebcamLayout> &
+-		PlaybackProps &
+-		ReturnType<typeof usePlaybackLayout>,
++		PlaybackProps,
+ 	| "pixiReady"
+ 	| "videoReady"
+ 	| "applyWebcamBubbleLayout"
+@@ -37,8 +35,6 @@ export type usePlaybackWebcamSyncInput = Pick<
+ 	| "webcamMotionBlurRef"
+ 	| "lastBackgroundSyncTimeRef"
+ 	| "wallpaper"
+-	| "overlayRef"
+-	| "selectedZoom"
+ >;
+ export function usePlaybackWebcamSync(input: usePlaybackWebcamSyncInput) {
+ 	const {
+@@ -62,8 +58,6 @@ export function usePlaybackWebcamSync(input: usePlaybackWebcamSyncInput) {
+ 		webcamMotionBlurRef,
+ 		lastBackgroundSyncTimeRef,
+ 		wallpaper,
+-		overlayRef,
+-		selectedZoom,
+ 	} = input;
+ 
+ 	useEffect(() => {
+@@ -214,16 +208,5 @@ export function usePlaybackWebcamSync(input: usePlaybackWebcamSyncInput) {
+ 		lastBackgroundSyncTimeRef.current = null;
+ 	}, [wallpaper, lastBackgroundSyncTimeRef]);
+ 
+-	useEffect(() => {
+-		const overlayEl = overlayRef.current;
+-		if (!overlayEl) return;
+-		if (!selectedZoom || selectedZoom.mode !== "manual") {
+-			overlayEl.style.cursor = "default";
+-			overlayEl.style.pointerEvents = "none";
+-			return;
+-		}
+-		overlayEl.style.cursor = isPlaying ? "not-allowed" : "crosshair";
+-		overlayEl.style.pointerEvents = isPlaying ? "none" : "auto";
+-	}, [selectedZoom, isPlaying, overlayRef]);
+ 	return { syncWebcamMedia, handleWebcamMediaReady };
+ }
 diff --git a/src/components/video-editor/videoPlayback/usePreviewMediaState.ts b/src/components/video-editor/videoPlayback/usePreviewMediaState.ts
 index 97597eb3..97a45517 100644
 --- a/src/components/video-editor/videoPlayback/usePreviewMediaState.ts

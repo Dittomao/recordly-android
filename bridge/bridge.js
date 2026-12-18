@@ -167,6 +167,10 @@
 	}
 
 	var DEV_DEFAULTS = {
+		// The card accepts a filename or null. A generic failure object breaks its title.
+		suggestExportFileName: function () {
+			return null;
+		},
 		/* Firebase (Android-only): unconfigured in browser/dev, so auth and
 		 * analytics stay inert and onboarding uses its fallback path. */
 		getFirebaseConfig: function () {

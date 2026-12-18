@@ -26,6 +26,7 @@ function createBridge({ handleNative, fetch, token }) {
 			subscribe() {},
 		},
 	};
+	if (!handleNative) delete window.__recordlyNative;
 	vm.runInNewContext(source, {
 		window,
 		location: { origin: "http://127.0.0.1:41234" },
@@ -41,6 +42,11 @@ function createBridge({ handleNative, fetch, token }) {
 	});
 	return { api: window.electronAPI, calls };
 }
+
+test("the browser export card can use its own filename without a native suggestion", async () => {
+	const { api } = createBridge({});
+	assert.equal(await api.suggestExportFileName("take.mp4"), null);
+});
 
 test("export chunks reach the HTTP byte channel without JSON serialization", async () => {
 	const posts = [];
