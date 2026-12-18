@@ -18964,10 +18964,10 @@ index 00000000..b9880b60
 +	}
 +}
 diff --git a/src/components/video-editor/dashboard/Dashboard.tsx b/src/components/video-editor/dashboard/Dashboard.tsx
-index 682d99ff..036535c6 100644
+index 682d99ff..5640398c 100644
 --- a/src/components/video-editor/dashboard/Dashboard.tsx
 +++ b/src/components/video-editor/dashboard/Dashboard.tsx
-@@ -1,57 +1,194 @@
+@@ -1,57 +1,211 @@
  import { useI18n as useUiLocale } from "@/contexts/I18nContext";
  import { Card, Modal } from "@heroui/react";
 +import { FunnelSimple } from "@phosphor-icons/react";
@@ -18984,6 +18984,7 @@ index 682d99ff..036535c6 100644
 +import { AppSettingsDialog } from "../layout/AppSettingsDialog";
  import { AppUpdateButton } from "../layout/AppUpdateButton";
 +import type { SettingsSection } from "../SettingsSections";
++import { isTouchHost } from "../touchZoomPolicy";
 +import { CutRoomBottomNav, type CutRoomHomeTab } from "./CutRoomBottomNav";
 +import { CutRoomLibraryControls, CutRoomLibraryIntro } from "./CutRoomLibrary";
  import { DashboardAnnouncements } from "./DashboardAnnouncements";
@@ -19127,6 +19128,22 @@ index 682d99ff..036535c6 100644
 +										<span>{androidDisplayName}</span>
 +									</div>
 +									<div className="cut-header-actions">
++										{isTouchHost() && (
++											<Button variant="ghost" size="icon" className="cut-icon-button min-h-[44px] min-w-[44px]"
++												aria-label={uiText("ui.cutRoom.searchLibrary", "Search library")}
++												aria-expanded={homeSearchOpen}
++												onPress={() => {
++													if (homeSearchOpen) {
++														setHomeSearchOpen(false);
++														model.setQuery("");
++													} else {
++														setNavOpen(false);
++														setHomeSearchOpen(true);
++													}
++												}}>
++												<MagnifyingGlass className="size-5" aria-hidden="true" />
++											</Button>
++										)}
 +										<Button variant="ghost" size="icon" className="cut-icon-button"
 +											aria-label={uiText("ui.libraryNavigation")}
 +											aria-haspopup="dialog" aria-expanded={navOpen}
@@ -19187,7 +19204,7 @@ index 682d99ff..036535c6 100644
  									{props.editorTitle && (
  										<Button
  											variant="ghost"
-@@ -81,33 +218,151 @@ export function Dashboard(props: DashboardProps) {
+@@ -81,33 +235,151 @@ export function Dashboard(props: DashboardProps) {
  									/>
  									<AppUpdateButton />
  								</div>
@@ -20063,18 +20080,104 @@ index adc022f3..f18aeb09 100644
  					>
  						<GearSix weight="fill" className="size-[18px]" aria-hidden="true" />
  						{uiText("ui.settings")}
+diff --git a/src/components/video-editor/dashboard/FolderRow.test.tsx b/src/components/video-editor/dashboard/FolderRow.test.tsx
+new file mode 100644
+index 00000000..c9b15809
+--- /dev/null
++++ b/src/components/video-editor/dashboard/FolderRow.test.tsx
+@@ -0,0 +1,72 @@
++import { renderToStaticMarkup } from "react-dom/server";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/components/ui/button", async () => {
++	const React = await import("react");
++	return {
++		Button: ({ children, onPress, variant: _variant, size: _size, isIconOnly: _iconOnly, ...rest }: Record<string, unknown> & { children?: React.ReactNode; onPress?: () => void }) =>
++			React.createElement(
++				"button",
++				{ ...rest, onClick: onPress ?? rest.onClick, type: (rest.type as string | undefined) ?? "button" },
++				children,
++			),
++	};
++});
++vi.mock("@heroui/react", async () => {
++	const React = await import("react");
++	const passthrough = ({ children, ...rest }: Record<string, unknown> & { children?: React.ReactNode }) =>
++		React.createElement("div", rest, children);
++	const Item = ({ children, id, onAction: _onAction, ...rest }: Record<string, unknown> & { children?: React.ReactNode; id?: string }) =>
++		React.createElement("button", { ...rest, type: "button", "data-id": id }, children);
++	const Dropdown = Object.assign(passthrough, { Popover: passthrough, Menu: passthrough, Item });
++	return { Dropdown, Input: "input" };
++});
++vi.mock("@/components/ui/icons", () => ({ DotsThree: () => null }));
++vi.mock("@/contexts/I18nContext", () => ({
++	useI18n: () => ({
++		locale: "en",
++		t: (key: string, fallback?: string, params?: { name?: string }) =>
++			params?.name ? `${key}:${params.name}` : (fallback ?? key),
++	}),
++}));
++vi.mock("./FolderColors", () => ({ FolderColors: () => null }));
++
++import { FolderRow } from "./FolderRow";
++
++function renderRow(touch: boolean): string {
++	vi.stubGlobal("window", touch ? { __recordlyHost: {} } : {});
++	return renderToStaticMarkup(
++		<FolderRow
++			folder={{ id: "f1", name: "Work", color: "#2563EB", paths: [] }}
++			active={false}
++			onSelect={vi.fn()}
++			onChange={vi.fn()}
++			onRemove={vi.fn()}
++			colors={[]}
++			onColors={vi.fn()}
++			onDropProject={vi.fn()}
++		/>,
++	);
++}
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++});
++
++describe("FolderRow touch visibility", () => {
++	it("keeps the actions trigger visible with a 44px target on a touch host", () => {
++		const html = renderRow(true);
++		expect(html).toContain("size-11");
++		expect(html).toContain("min-h-[44px]");
++		expect(html).toContain("min-w-[44px]");
++		expect(html).not.toContain("group-hover:opacity-100");
++		expect(html).toContain("ui.optionsFor:Work");
++	});
++
++	it("keeps hover-reveal sizing off a touch host", () => {
++		const html = renderRow(false);
++		expect(html).toContain("opacity-0");
++		expect(html).toContain("group-hover:opacity-100");
++		expect(html).not.toContain("size-11");
++	});
++});
 diff --git a/src/components/video-editor/dashboard/FolderRow.tsx b/src/components/video-editor/dashboard/FolderRow.tsx
-index 1a3064aa..cab9ca57 100644
+index 1a3064aa..f9a35065 100644
 --- a/src/components/video-editor/dashboard/FolderRow.tsx
 +++ b/src/components/video-editor/dashboard/FolderRow.tsx
-@@ -1,5 +1,5 @@
+@@ -1,8 +1,9 @@
  import { Dropdown, Input } from "@heroui/react";
 -import { useState } from "react";
 +import { useRef, useState } from "react";
  import { Button } from "@/components/ui/button";
  import { DotsThree } from "@/components/ui/icons";
  import { useI18n as useUiLocale } from "@/contexts/I18nContext";
-@@ -30,11 +30,17 @@ export function FolderRow({
++import { isTouchHost } from "../touchZoomPolicy";
+ import { FolderColors } from "./FolderColors";
+ import { isProjectDrag, PROJECT_DRAG_TYPE } from "./projectDrag";
+ import type { ProjectFolder } from "./useProjectFolders";
+@@ -27,14 +28,21 @@ export function FolderRow({
+ 	onDropProject: (path: string) => void;
+ }) {
+ 	const { t: uiText } = useUiLocale();
++	const touchHost = isTouchHost();
  	const [editing, setEditing] = useState(false);
  	const [dragOver, setDragOver] = useState(false);
  	const [draft, setDraft] = useState(folder.name);
@@ -20092,7 +20195,16 @@ index 1a3064aa..cab9ca57 100644
  		setDraft(folder.name);
  		requestAnimationFrame(() => requestAnimationFrame(() => setEditing(true)));
  	};
-@@ -71,6 +77,7 @@ export function FolderRow({
+@@ -59,7 +67,7 @@ export function FolderRow({
+ 				event.stopPropagation();
+ 				onDropProject(event.dataTransfer.getData(PROJECT_DRAG_TYPE));
+ 			}}
+-			className={`folder-row group flex h-10 items-center gap-1 rounded-lg px-1 ${dragOver ? "bg-accent/15 ring-2 ring-accent" : active ? "bg-default/70" : "hover:bg-default/40"}`}
++			className={`folder-row group flex ${touchHost ? "min-h-11" : "h-10"} items-center gap-1 rounded-lg px-1 ${dragOver ? "bg-accent/15 ring-2 ring-accent" : active ? "bg-default/70" : "hover:bg-default/40"}`}
+ 		>
+ 			<FolderColors
+ 				value={folder.color}
+@@ -71,6 +79,7 @@ export function FolderRow({
  			{editing ? (
  				<form
  					className="min-w-0 flex-1"
@@ -20100,7 +20212,7 @@ index 1a3064aa..cab9ca57 100644
  					onSubmit={(event) => {
  						event.preventDefault();
  						finish();
-@@ -88,6 +95,9 @@ export function FolderRow({
+@@ -88,6 +97,9 @@ export function FolderRow({
  						onKeyDown={(event) => {
  							if (event.key === "Escape") {
  								event.preventDefault();
@@ -20110,6 +20222,19 @@ index 1a3064aa..cab9ca57 100644
  								setEditing(false);
  							}
  						}}
+@@ -109,7 +121,11 @@ export function FolderRow({
+ 					variant="ghost"
+ 					size="icon"
+ 					aria-label={uiText("ui.optionsFor", undefined, { name: folder.name })}
+-					className="size-6 min-w-6 text-muted-foreground opacity-0 group-hover:opacity-100 focus:opacity-100"
++					className={
++						touchHost
++							? "size-11 min-h-[44px] min-w-[44px] shrink-0 text-muted-foreground"
++							: "size-6 min-w-6 text-muted-foreground opacity-0 group-hover:opacity-100 focus:opacity-100"
++					}
+ 				>
+ 					<DotsThree className="size-4" />
+ 				</Button>
 diff --git a/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx b/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx
 index 6f90ffde..be5888e9 100644
 --- a/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx
@@ -20170,31 +20295,318 @@ index d5276ed4..3caecb19 100644
  						<Modal.Header>
  							<Modal.Heading>
  								{t("ui.cleanup.title", "Clean up library")}
+diff --git a/src/components/video-editor/dashboard/ProjectCard.test.tsx b/src/components/video-editor/dashboard/ProjectCard.test.tsx
+new file mode 100644
+index 00000000..08fcc2a4
+--- /dev/null
++++ b/src/components/video-editor/dashboard/ProjectCard.test.tsx
+@@ -0,0 +1,220 @@
++import { renderToStaticMarkup } from "react-dom/server";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import type { ProjectLibraryEntry } from "../ProjectBrowserDialog";
++import type { ProjectFacts } from "./useProjectFacts";
++
++const factsState = vi.hoisted(() => ({ facts: undefined as ProjectFacts | undefined }));
++const toastState = vi.hoisted(() => ({ warning: vi.fn(), error: vi.fn() }));
++
++vi.mock("./useProjectFacts", async (importOriginal) => {
++	const actual = await importOriginal<typeof import("./useProjectFacts")>();
++	return { ...actual, useProjectFacts: () => factsState.facts };
++});
++vi.mock("@/components/ui/toast", () => ({
++	toast: { warning: toastState.warning, error: toastState.error },
++}));
++vi.mock("@/components/ui/button", async () => {
++	const React = await import("react");
++	return {
++		Button: ({ children, onPress, variant: _variant, size: _size, isIconOnly: _iconOnly, ...rest }: Record<string, unknown> & { children?: React.ReactNode; onPress?: () => void }) =>
++			React.createElement(
++				"button",
++				{ ...rest, onClick: onPress ?? rest.onClick, type: (rest.type as string | undefined) ?? "button" },
++				children,
++			),
++	};
++});
++vi.mock("@heroui/react", async () => {
++	const React = await import("react");
++	const passthrough = ({ children, ...rest }: Record<string, unknown> & { children?: React.ReactNode }) =>
++		React.createElement("div", rest, children);
++	const Item = ({ children, id, onAction: _onAction, ...rest }: Record<string, unknown> & { children?: React.ReactNode; id?: string }) =>
++		React.createElement("button", { ...rest, type: "button", "data-id": id }, children);
++	const Section = ({ children, ...rest }: Record<string, unknown> & { children?: React.ReactNode }) =>
++		React.createElement("div", rest, children);
++	const Dropdown = Object.assign(passthrough, { Popover: passthrough, Menu: passthrough, Item, Section });
++	return { Dropdown };
++});
++vi.mock("@/components/ui/icons", () => ({
++	Check: () => null,
++	DotsThree: () => null,
++	FolderSimple: () => null,
++	Play: () => null,
++	Plus: () => null,
++}));
++vi.mock("@phosphor-icons/react", () => ({ Globe: () => null }));
++vi.mock("@/contexts/I18nContext", () => ({
++	useI18n: () => ({
++		locale: "en",
++		t: (key: string, fallback?: string) => fallback ?? key,
++	}),
++}));
++vi.mock("../cloud/CloudShareButton", () => ({ CloudShareButton: "div" }));
++vi.mock("../cloud/projectShareLinks", () => ({
++	getProjectShare: () => undefined,
++	isProjectShareStale: () => false,
++	moveProjectShareLink: vi.fn(),
++}));
++vi.mock("./ProjectThumbnail", () => ({ ProjectThumbnail: "div" }));
++vi.mock("./ProjectPreviewGlass", () => ({ ProjectPreviewGlass: "div" }));
++vi.mock("./ProjectFolderChips", () => ({ ProjectFolderChips: "div" }));
++vi.mock("./RawRecordings", () => ({ RawThumbnail: "div" }));
++
++import {
++	ProjectCard,
++	shareMediaFileOnTouchHost,
++	touchShareSourceForEntry,
++} from "./ProjectCard";
++
++const entry: ProjectLibraryEntry = {
++	name: "Metro walkthrough",
++	path: "/projects/Metro walkthrough.recordly",
++	createdAt: 1,
++	updatedAt: 2,
++	thumbnailPath: "/projects/thumb.jpg",
++	isCurrent: false,
++	isInProjectsDirectory: true,
++};
++
++function renderCard(touch: boolean): string {
++	vi.stubGlobal("window", touch ? { __recordlyHost: {} } : {});
++	const props = {
++		entry,
++		cutRoom: true,
++		busy: false,
++		selecting: false,
++		selected: [] as string[],
++		toggleSelected: vi.fn(),
++		openEntry: vi.fn(),
++		run: async (action: () => Promise<void>) => {
++			await action();
++		},
++		onShareProject: vi.fn(async () => undefined),
++		onRenameProject: vi.fn(async () => entry.path),
++		folders: [],
++		save: vi.fn(),
++		assignFolder: vi.fn(),
++		onDelete: vi.fn(),
++	};
++	return renderToStaticMarkup(<ProjectCard {...(props as Record<string, unknown> as never)} />);
++}
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++	vi.clearAllMocks();
++	factsState.facts = undefined;
++});
++
++describe("ProjectCard Tier 4 polish", () => {
++	it("shows a Missing source badge and exact dimensions for a portrait capture", () => {
++		factsState.facts = {
++			exported: false,
++			missing: true,
++			media: { width: 870, height: 1920, fps: 60, hasAudio: true },
++		};
++		const html = renderCard(true);
++		expect(html).toContain("Missing source");
++		expect(html).toContain("870×1920 · 60 fps · Audio");
++		expect(html).not.toContain("870p");
++	});
++
++	it("keeps the standard tier label and hides the badge when the source is present", () => {
++		factsState.facts = {
++			exported: false,
++			missing: false,
++			media: { width: 1920, height: 1080, fps: 60, hasAudio: false },
++		};
++		const html = renderCard(true);
++		expect(html).toContain("1080p · 60 fps · Silent");
++		expect(html).not.toContain("Missing source");
++	});
++
++	it("offers Open video and Share on a touch host, keeping delete intact", () => {
++		factsState.facts = { exported: false, missing: false };
++		const html = renderCard(true);
++		expect(html).toContain("Open video");
++		expect(html).toContain(">Share<");
++		expect(html).not.toContain("ui.showInFolder");
++		expect(html).toContain("ui.deleteProject");
++	});
++
++	it("keeps Show in folder and hides Share off a touch host", () => {
++		factsState.facts = { exported: false, missing: false };
++		const html = renderCard(false);
++		expect(html).toContain("ui.showInFolder");
++		expect(html).not.toContain("Open video");
++		expect(html).not.toContain(">Share<");
++	});
++});
++
++describe("shareMediaFileOnTouchHost", () => {
++	it("calls the host share method with the file path", () => {
++		const share = vi.fn(() => true);
++		vi.stubGlobal("window", { __recordlyHost: { shareMediaFile: share } });
++		expect(shareMediaFileOnTouchHost("/recordings/a.mp4", "Sharing isn't available")).toBe(true);
++		expect(share).toHaveBeenCalledWith("/recordings/a.mp4");
++		expect(toastState.warning).not.toHaveBeenCalled();
++	});
++
++	it("toasts cleanly when the host has no share method", () => {
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		expect(shareMediaFileOnTouchHost("/recordings/a.mp4", "Sharing isn't available for this file")).toBe(false);
++		expect(toastState.warning).toHaveBeenCalledWith("Sharing isn't available for this file");
++	});
++
++	it("never hands a project document or an empty source to the host", () => {
++		const share = vi.fn(() => true);
++		vi.stubGlobal("window", { __recordlyHost: { shareMediaFile: share } });
++		expect(shareMediaFileOnTouchHost(entry.path, "Sharing isn't available")).toBe(false);
++		expect(shareMediaFileOnTouchHost("/projects/Metro.recordly", "Nope")).toBe(false);
++		expect(shareMediaFileOnTouchHost("", "Nope")).toBe(false);
++		expect(shareMediaFileOnTouchHost("   ", "Nope")).toBe(false);
++		expect(share).not.toHaveBeenCalled();
++		expect(toastState.warning).toHaveBeenCalledTimes(4);
++	});
++
++	it("toasts cleanly when the host refuses or throws", () => {
++		vi.stubGlobal("window", { __recordlyHost: { shareMediaFile: () => false } });
++		expect(shareMediaFileOnTouchHost("/recordings/a.mp4", "Nope")).toBe(false);
++		vi.stubGlobal("window", {
++			__recordlyHost: {
++				shareMediaFile: () => {
++					throw new Error("boom");
++				},
++			},
++		});
++		expect(shareMediaFileOnTouchHost("/recordings/a.mp4", "Nope")).toBe(false);
++		expect(toastState.warning).toHaveBeenCalledTimes(2);
++	});
++});
++
++describe("touchShareSourceForEntry", () => {
++	it("shares a project's resolved video URL, never its .recordly path", () => {
++		const facts: ProjectFacts = {
++			exported: false,
++			missing: false,
++			videoUrl: "http://127.0.0.1:1/media/recordings/b.mp4?token=x",
++		};
++		expect(touchShareSourceForEntry(entry, facts)).toBe(facts.videoUrl);
++		expect(touchShareSourceForEntry(entry, facts)).not.toBe(entry.path);
++	});
++
++	it("shares nothing for a project whose video has not resolved", () => {
++		expect(touchShareSourceForEntry(entry, undefined)).toBe("");
++		expect(touchShareSourceForEntry(entry, { exported: false, missing: true })).toBe("");
++	});
++
++	it("prefers a raw recording's path, then its URL", () => {
++		const rawSource = {
++			path: "/data/app/files/media/recordings/a.mp4",
++			name: "a.mp4",
++			createdAt: 1,
++			bytes: 1,
++			url: "http://127.0.0.1:1/media/recordings/a.mp4?token=x",
++		};
++		expect(touchShareSourceForEntry({ ...entry, rawSource })).toBe(rawSource.path);
++		expect(touchShareSourceForEntry({ ...entry, rawSource: { ...rawSource, path: "" } })).toBe(
++			rawSource.url,
++		);
++	});
++});
 diff --git a/src/components/video-editor/dashboard/ProjectCard.tsx b/src/components/video-editor/dashboard/ProjectCard.tsx
-index b19468c9..6553d3c3 100644
+index b19468c9..96e6cc02 100644
 --- a/src/components/video-editor/dashboard/ProjectCard.tsx
 +++ b/src/components/video-editor/dashboard/ProjectCard.tsx
-@@ -2,7 +2,7 @@ import { Dropdown } from "@heroui/react";
+@@ -2,7 +2,8 @@ import { Dropdown } from "@heroui/react";
  import { Globe } from "@phosphor-icons/react";
  import { useRef, useState } from "react";
  import { Button } from "@/components/ui/button";
 -import { Check, DotsThree, FolderSimple, Plus } from "@/components/ui/icons";
 +import { Check, DotsThree, FolderSimple, Play, Plus } from "@/components/ui/icons";
++import { toast } from "@/components/ui/toast";
  import { useI18n as useUiLocale } from "@/contexts/I18nContext";
  import { CloudShareButton } from "../cloud/CloudShareButton";
  import {
-@@ -16,8 +16,10 @@ import { ProjectPreviewGlass } from "./ProjectPreviewGlass";
+@@ -16,8 +17,70 @@ import { ProjectPreviewGlass } from "./ProjectPreviewGlass";
  import { ProjectThumbnail } from "./ProjectThumbnail";
  import { PROJECT_DRAG_TYPE } from "./projectDrag";
  import { RawThumbnail } from "./RawRecordings";
 +import { isTouchHost } from "../touchZoomPolicy";
  import type { DashboardProps } from "./types";
  import type { DashboardModel } from "./useDashboardModel";
-+import { useProjectFacts } from "./useProjectFacts";
++import {
++	formatProjectResolutionLabel,
++	type ProjectFacts,
++	useProjectFacts,
++} from "./useProjectFacts";
++
++type TouchShareHost = {
++	shareMediaFile?: (path: string) => boolean;
++};
++
++/**
++ * Ask the Android host to share a library file through the system share
++ * sheet. The host method is optional (older bridges do not provide it), so
++ * an unavailable or failing share explains itself with a toast instead of
++ * silently doing nothing. Returns whether the share was handed off.
++ */
++export function shareMediaFileOnTouchHost(
++	path: string,
++	unavailableMessage: string,
++): boolean {
++	const target = typeof path === "string" ? path.trim() : "";
++	// A project entry's own path is its `.recordly.json` document, never a
++	// shareable video. Say unavailable instead of handing the host a JSON
++	// file (or nothing) to share.
++	if (!target || /\.recordly(?:\.json)?(?:\?.*)?$/i.test(target)) {
++		toast.warning(unavailableMessage);
++		return false;
++	}
++	const host = (
++		window as { __recordlyHost?: TouchShareHost }
++	).__recordlyHost;
++	const share = host?.shareMediaFile;
++	if (typeof share !== "function") {
++		toast.warning(unavailableMessage);
++		return false;
++	}
++	try {
++		if (share.call(host, target) === false) {
++			toast.warning(unavailableMessage);
++			return false;
++		}
++		return true;
++	} catch {
++		toast.warning(unavailableMessage);
++		return false;
++	}
++}
++
++/**
++ * The file a touch Share action may hand to the native share sheet: a raw
++ * recording's own path/URL, else the project's resolved source-video URL
++ * from its facts. Never `entry.path` for a project — that is the
++ * `.recordly.json` document. Empty when no video source has resolved yet,
++ * which routes to the unavailable toast in `shareMediaFileOnTouchHost`.
++ */
++export function touchShareSourceForEntry(
++	entry: ProjectLibraryEntry,
++	facts?: ProjectFacts | null,
++): string {
++	return entry.rawSource?.path || entry.rawSource?.url || facts?.videoUrl || "";
++}
  
  type Props = Pick<
  	DashboardProps & DashboardModel,
-@@ -34,8 +36,9 @@ type Props = Pick<
+@@ -34,8 +97,9 @@ type Props = Pick<
  	| "folders"
  	| "save"
  	| "assignFolder"
@@ -20205,7 +20617,7 @@ index b19468c9..6553d3c3 100644
  	accountId,
  	webUrl,
  	webReady = true,
-@@ -54,11 +57,29 @@ export function ProjectCard({
+@@ -54,11 +118,33 @@ export function ProjectCard({
  	assignFolder,
  }: Props) {
  	const { locale, t: uiText } = useUiLocale();
@@ -20220,9 +20632,13 @@ index b19468c9..6553d3c3 100644
 +					? "exported"
 +					: null
 +		: null;
-+	const shortEdge = facts?.media ? Math.min(facts.media.width, facts.media.height) : 0;
-+	const resolutionLabel =
-+		shortEdge >= 2000 ? uiText("ui.cutRoom.uhd", "4K") : `${shortEdge}p`;
++	const resolutionLabel = facts?.media
++		? formatProjectResolutionLabel(
++				facts.media.width,
++				facts.media.height,
++				uiText("ui.cutRoom.uhd", "4K"),
++			)
++		: "";
 +	const mediaLabel = facts?.media
 +		? `${resolutionLabel} · ${Math.round(facts.media.fps)} fps · ${facts.media.hasAudio ? uiText("ui.audio", "Audio") : uiText("ui.cutRoom.silent", "Silent")}`
 +		: null;
@@ -20235,7 +20651,7 @@ index b19468c9..6553d3c3 100644
  	const [name, setName] = useState(entry.name);
  	const assignedFolders = folders.filter((folder) => folder.paths.includes(entry.path));
  	const folder = assignedFolders[0];
-@@ -67,6 +88,10 @@ export function ProjectCard({
+@@ -67,6 +153,10 @@ export function ProjectCard({
  	const staleShare = isProjectShareStale(share, undefined, entry.updatedAt);
  	const [showShareLink, setShowShareLink] = useState(false);
  	const rename = () => {
@@ -20246,7 +20662,7 @@ index b19468c9..6553d3c3 100644
  		if (renaming.current) return;
  		renaming.current = true;
  		void run(async () => {
-@@ -88,7 +113,7 @@ export function ProjectCard({
+@@ -88,7 +178,7 @@ export function ProjectCard({
  		});
  	};
  	return (
@@ -20255,7 +20671,7 @@ index b19468c9..6553d3c3 100644
  			<Button
  				variant="ghost"
  				disabled={busy || (Boolean(webUrl) && !webReady)}
-@@ -145,6 +170,11 @@ export function ProjectCard({
+@@ -145,6 +235,11 @@ export function ProjectCard({
  							previewActive={!webUrl && hovering && !dragging && !selecting && !busy}
  						/>
  					)}
@@ -20267,7 +20683,7 @@ index b19468c9..6553d3c3 100644
  					<ProjectPreviewGlass />
  					{selecting && (
  						<span
-@@ -155,10 +185,11 @@ export function ProjectCard({
+@@ -155,10 +250,11 @@ export function ProjectCard({
  					)}
  				</div>
  			</Button>
@@ -20280,7 +20696,7 @@ index b19468c9..6553d3c3 100644
  							onSubmit={(event) => {
  								event.preventDefault();
  								rename();
-@@ -181,6 +212,10 @@ export function ProjectCard({
+@@ -181,6 +277,10 @@ export function ProjectCard({
  								onKeyDown={(event) => {
  									if (event.key === "Escape") {
  										event.preventDefault();
@@ -20291,7 +20707,7 @@ index b19468c9..6553d3c3 100644
  										setEditing(false);
  									}
  								}}
-@@ -202,11 +237,28 @@ export function ProjectCard({
+@@ -202,11 +302,36 @@ export function ProjectCard({
  							title={entry.name}
  							className="block w-full rounded-sm pr-9 text-left text-sm font-medium leading-5 text-foreground disabled:opacity-50"
  						>
@@ -20318,11 +20734,19 @@ index b19468c9..6553d3c3 100644
 +								{uiText("ui.cutRoom.exported", "Exported")}
 +							</span>
 +						)}
++						{cutRoom && facts?.missing && (
++							<span
++								className="cut-status-pill is-missing bg-warning/15 text-foreground"
++								role="status"
++							>
++								{uiText("ui.cutRoom.missingSource", "Missing source")}
++							</span>
++						)}
 +						{!cutRoom && !webUrl && !entry.rawSource && entry.isCurrent && (
  							<span className="rounded-full bg-accent/10 px-2 py-1 text-xs text-foreground">
  								{uiText("ui.currentlyEditing")}
  							</span>
-@@ -241,7 +293,7 @@ export function ProjectCard({
+@@ -241,7 +366,7 @@ export function ProjectCard({
  								{staleShare ? uiText("ui.changesUnpublished") : uiText("ui.shared")}
  							</button>
  						)}
@@ -20331,7 +20755,7 @@ index b19468c9..6553d3c3 100644
  							<span className="rounded-full bg-default/50 px-2 py-1 text-xs text-muted-foreground">
  								{uiText("ui.localOnly")}
  							</span>
-@@ -258,69 +310,74 @@ export function ProjectCard({
+@@ -258,69 +383,74 @@ export function ProjectCard({
  									name={entry.name}
  									onRemove={(id) => assignFolder(entry.path, id)}
  								/>
@@ -20459,7 +20883,7 @@ index b19468c9..6553d3c3 100644
  					>
  						<DotsThree weight="bold" className="size-5" />
  					</Button>
-@@ -342,6 +399,7 @@ export function ProjectCard({
+@@ -342,6 +472,7 @@ export function ProjectCard({
  									<Dropdown.Item
  										id="rename"
  										onAction={() => {
@@ -20467,7 +20891,7 @@ index b19468c9..6553d3c3 100644
  											setName(entry.name);
  											requestAnimationFrame(() =>
  												requestAnimationFrame(() => setEditing(true)),
-@@ -350,7 +408,30 @@ export function ProjectCard({
+@@ -350,7 +481,30 @@ export function ProjectCard({
  									>
  										{uiText("ui.rename")}
  									</Dropdown.Item>
@@ -20499,6 +20923,130 @@ index b19468c9..6553d3c3 100644
  										<Dropdown.Item
  											id="share"
  											onAction={() =>
+@@ -368,6 +522,22 @@ export function ProjectCard({
+ 												: uiText("ui.share")}
+ 										</Dropdown.Item>
+ 									)}
++									{touchHost && cutRoom && (
++										<Dropdown.Item
++											id="share-media"
++											onAction={() => {
++												shareMediaFileOnTouchHost(
++													touchShareSourceForEntry(entry, facts),
++													uiText(
++														"ui.cutRoom.shareUnavailable",
++														"Sharing isn't available for this file",
++													),
++												);
++											}}
++										>
++											{uiText("ui.cutRoom.share", "Share")}
++										</Dropdown.Item>
++									)}
+ 									<Dropdown.Item
+ 										aria-label={
+ 											entry.rawSource
+@@ -383,7 +553,9 @@ export function ProjectCard({
+ 											})
+ 										}
+ 									>
+-										{uiText("ui.showInFolder")}
++										{touchHost
++											? uiText("ui.cutRoom.openVideo", "Open video")
++											: uiText("ui.showInFolder")}
+ 									</Dropdown.Item>
+ 								</>
+ 							)}
+diff --git a/src/components/video-editor/dashboard/RawRecordings.test.tsx b/src/components/video-editor/dashboard/RawRecordings.test.tsx
+new file mode 100644
+index 00000000..d389adb0
+--- /dev/null
++++ b/src/components/video-editor/dashboard/RawRecordings.test.tsx
+@@ -0,0 +1,58 @@
++import { renderToStaticMarkup } from "react-dom/server";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@heroui/react", async () => {
++	const React = await import("react");
++	const passthrough = ({ children }: { children?: React.ReactNode }) =>
++		React.createElement("div", null, children);
++	const Modal = Object.assign(passthrough, {
++		Backdrop: passthrough,
++		Container: passthrough,
++		Dialog: passthrough,
++		CloseTrigger: passthrough,
++		Header: passthrough,
++		Heading: passthrough,
++		Body: passthrough,
++	});
++	return { Modal };
++});
++vi.mock("@/components/ui/icons", () => ({ MusicNotes: () => null }));
++vi.mock("@/contexts/I18nContext", () => ({
++	useI18n: () => ({ t: (key: string, fallback?: string) => fallback ?? key }),
++}));
++
++import { RawThumbnail } from "./RawRecordings";
++
++function renderThumbnail(touch: boolean): string {
++	vi.stubGlobal("window", touch ? { __recordlyHost: {} } : {});
++	return renderToStaticMarkup(
++		<RawThumbnail
++			entry={{
++				name: "Clock tutorial.mp4",
++				path: "/recordings/Clock tutorial.mp4",
++				url: "http://127.0.0.1/fixtures/filmstrip.mp4",
++				bytes: 47000,
++				createdAt: 1,
++			}}
++			active={false}
++		/>,
++	);
++}
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++});
++
++describe("RawThumbnail preload policy", () => {
++	it("does not preload video metadata on a touch host", () => {
++		const html = renderThumbnail(true);
++		expect(html).toContain('preload="none"');
++		expect(html).not.toContain('preload="metadata"');
++	});
++
++	it("preloads metadata off a touch host", () => {
++		const html = renderThumbnail(false);
++		expect(html).toContain('preload="metadata"');
++		expect(html).not.toContain('preload="none"');
++	});
++});
+diff --git a/src/components/video-editor/dashboard/RawRecordings.tsx b/src/components/video-editor/dashboard/RawRecordings.tsx
+index 5974102f..6ca423c0 100644
+--- a/src/components/video-editor/dashboard/RawRecordings.tsx
++++ b/src/components/video-editor/dashboard/RawRecordings.tsx
+@@ -3,10 +3,12 @@ import { Modal } from "@heroui/react";
+ import { useEffect, useRef, useState } from "react";
+ import { MusicNotes } from "@/components/ui/icons";
+ import type { ProjectLibraryEntry } from "../ProjectBrowserDialog";
++import { isTouchHost } from "../touchZoomPolicy";
+ import type { RecordingLibraryEntry } from "@/types/recordingLibrary";
+ import { DurationBadge } from "./DurationBadge";
+ const isAudio = (name: string) => /\.(wav|m4a|mp3|ogg|flac)$/i.test(name);
+ export function RawThumbnail({ entry, active }: { entry: RecordingLibraryEntry; active: boolean }) {
++	const touchHost = isTouchHost();
+ 	const video = useRef<HTMLVideoElement>(null);
+ 	const [poster, setPoster] = useState<string>();
+ 	const [duration, setDuration] = useState<number>();
+@@ -56,7 +58,7 @@ export function RawThumbnail({ entry, active }: { entry: RecordingLibraryEntry;
+ 					src={entry.url}
+ 					muted
+ 					playsInline
+-					preload="metadata"
++					preload={touchHost ? "none" : "metadata"}
+ 					onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)}
+ 					onDurationChange={(event) => setDuration(event.currentTarget.duration)}
+ 					className="h-full w-full object-cover"
 diff --git a/src/components/video-editor/dashboard/RecentSharedVideos.test.tsx b/src/components/video-editor/dashboard/RecentSharedVideos.test.tsx
 new file mode 100644
 index 00000000..4f7e6da8
@@ -20904,12 +21452,66 @@ index c9babf02..cb8420ea 100644
  			}
  			return {
  				url: captureProjectThumbnailCanvas(video, video.videoWidth, video.videoHeight),
+diff --git a/src/components/video-editor/dashboard/useProjectFacts.test.ts b/src/components/video-editor/dashboard/useProjectFacts.test.ts
+new file mode 100644
+index 00000000..23b55802
+--- /dev/null
++++ b/src/components/video-editor/dashboard/useProjectFacts.test.ts
+@@ -0,0 +1,48 @@
++import { describe, expect, it } from "vitest";
++import {
++	formatProjectResolutionLabel,
++	isMissingSourceError,
++} from "./useProjectFacts";
++
++describe("formatProjectResolutionLabel", () => {
++	it("keeps familiar names for standard 16:9 tiers", () => {
++		expect(formatProjectResolutionLabel(1920, 1080)).toBe("1080p");
++		expect(formatProjectResolutionLabel(1280, 720)).toBe("720p");
++		expect(formatProjectResolutionLabel(3840, 2160)).toBe("4K");
++		expect(formatProjectResolutionLabel(2560, 1440)).toBe("1440p");
++	});
++
++	it("names standard portrait tiers by their short edge", () => {
++		expect(formatProjectResolutionLabel(1080, 1920)).toBe("1080p");
++		expect(formatProjectResolutionLabel(720, 1280)).toBe("720p");
++	});
++
++	it("shows exact dimensions for non-standard phone captures", () => {
++		// The old label rendered these as a misleading "870p" / "576p".
++		expect(formatProjectResolutionLabel(870, 1920)).toBe("870×1920");
++		expect(formatProjectResolutionLabel(576, 1280)).toBe("576×1280");
++		expect(formatProjectResolutionLabel(1920, 1440)).toBe("1920×1440");
++	});
++
++	it("uses the caller's UHD label and rejects invalid sizes", () => {
++		expect(formatProjectResolutionLabel(3840, 2160, "UHD")).toBe("UHD");
++		expect(formatProjectResolutionLabel(0, 1080)).toBe("");
++		expect(formatProjectResolutionLabel(Number.NaN, 1080)).toBe("");
++	});
++});
++
++describe("isMissingSourceError", () => {
++	it("flags missing and unreadable source errors", () => {
++		expect(isMissingSourceError("Project video is unavailable")).toBe(true);
++		expect(isMissingSourceError(new Error("Unknown or unreadable video"))).toBe(true);
++		expect(isMissingSourceError("Recording is no longer available")).toBe(true);
++		expect(isMissingSourceError("Project is not in the library")).toBe(true);
++	});
++
++	it("does not flag neutral host fallbacks or empty errors", () => {
++		expect(isMissingSourceError("Preview unavailable")).toBe(false);
++		expect(isMissingSourceError("")).toBe(false);
++		expect(isMissingSourceError(undefined)).toBe(false);
++		expect(isMissingSourceError(new Error("socket hang up"))).toBe(false);
++	});
++});
 diff --git a/src/components/video-editor/dashboard/useProjectFacts.ts b/src/components/video-editor/dashboard/useProjectFacts.ts
 new file mode 100644
-index 00000000..bc9c9b43
+index 00000000..dc5c81e6
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/useProjectFacts.ts
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,232 @@
 +import { useEffect, useState } from "react";
 +import type { ProjectLibraryEntry } from "../ProjectBrowserDialog";
 +import { hasLibraryExport, readLibraryExportHistory } from "./libraryExportHistory";
@@ -20933,10 +21535,68 @@ index 00000000..bc9c9b43
 +
 +export type ProjectFacts = {
 +	exported: boolean;
++	/** True when the project's source video is missing or cannot be probed. */
++	missing: boolean;
 +	projectId?: string;
 +	trimmed?: boolean;
 +	media?: ProjectMediaFacts;
++	/**
++	 * Loopback URL of the project's source video, when the preview resolved
++	 * one. This (never the `.recordly.json` project path) is what a touch
++	 * Share action hands to the native share sheet.
++	 */
++	videoUrl?: string;
 +};
++
++const STANDARD_SHORT_EDGES = new Set([480, 720, 1080, 1440, 2160, 4320]);
++
++/**
++ * Human label for a capture's size. Standard 16:9 (or 9:16) tiers keep their
++ * familiar name ("720p", "1080p", "4K"); anything else — a portrait phone
++ * capture like 870×1920 — shows its exact dimensions instead of a misleading
++ * short-edge label such as "870p".
++ */
++export function formatProjectResolutionLabel(
++	width: number,
++	height: number,
++	uhdLabel = "4K",
++): string {
++	if (
++		!Number.isFinite(width) ||
++		!Number.isFinite(height) ||
++		width <= 0 ||
++		height <= 0
++	) {
++		return "";
++	}
++	const shortEdge = Math.round(Math.min(width, height));
++	const longEdge = Math.round(Math.max(width, height));
++	const aspect = longEdge / shortEdge;
++	const isSixteenByNine = aspect >= 1.7 && aspect <= 1.85;
++	if (isSixteenByNine && STANDARD_SHORT_EDGES.has(shortEdge)) {
++		if (shortEdge >= 2160) return uhdLabel;
++		return `${shortEdge}p`;
++	}
++	return `${Math.round(width)}×${Math.round(height)}`;
++}
++
++/**
++ * Whether a preview/probe error means the source media itself is gone or
++ * unreadable, as opposed to a neutral "feature unavailable" fallback from a
++ * host that simply does not implement the preview read.
++ */
++export function isMissingSourceError(error: unknown): boolean {
++	const message =
++		error instanceof Error
++			? error.message
++			: typeof error === "string"
++				? error
++				: "";
++	if (!message || /preview unavailable/i.test(message)) return false;
++	return /unavailable|not in the library|unreadable|missing|no longer|not found|invalid project|could not read the project|unable to parse/i.test(
++		message,
++	);
++}
 +
 +
 +
@@ -20997,14 +21657,22 @@ index 00000000..bc9c9b43
 +		editor?: { trimRegions?: unknown; clipRegions?: unknown };
 +	} | undefined;
 +	let videoUrl: string | undefined;
++	let missing = false;
 +	try {
 +		const result = await getCachedProjectPreview(entry.path, entry.updatedAt);
 +		if (result.success) {
 +			project = result.value.project;
 +			videoUrl = result.value.videoUrl ?? undefined;
++			// A readable project with no resolvable source video is missing
++			// its recording even though the project file itself loaded.
++			if (!videoUrl) missing = true;
++		} else if (isMissingSourceError(result.error)) {
++			missing = true;
 +		}
-+	} catch {
++	} catch (error) {
 +		// Facts are optional decoration; never break the library for them.
++		// Only an error that names the missing/unreadable source is flagged.
++		if (isMissingSourceError(error)) missing = true;
 +	}
 +	const editor = project?.editor ?? {};
 +	const trimCount = Array.isArray(editor.trimRegions) ? editor.trimRegions.length : 0;
@@ -21014,9 +21682,16 @@ index 00000000..bc9c9b43
 +	if (videoUrl && typeof api.probeNativeVideoMetadata === "function") {
 +		try {
 +			const probe = await api.probeNativeVideoMetadata(videoUrl);
-+			if (probe.success && probe.metadata) media = mediaFacts(probe.metadata);
++			if (probe.success && probe.metadata) {
++				media = mediaFacts(probe.metadata);
++				if (!media) missing = true;
++			} else {
++				// The source URL resolved but the host could not probe it:
++				// the recording is gone or unreadable, not merely undecorated.
++				missing = true;
++			}
 +		} catch {
-+			// Leave the metadata line out rather than showing a guess.
++			missing = true;
 +		}
 +	}
 +	const history = readLibraryExportHistory();
@@ -21026,9 +21701,11 @@ index 00000000..bc9c9b43
 +	});
 +	return {
 +		exported,
++		missing,
 +		projectId,
 +		trimmed: trimCount > 0 || clipCount > 1,
 +		media,
++		videoUrl,
 +	};
 +}
 +
@@ -21054,7 +21731,7 @@ index 00000000..bc9c9b43
 +			setFacts(cached);
 +			return;
 +		}
-+		setFacts({ exported: pathExport(entry) });
++		setFacts({ exported: pathExport(entry), missing: false });
 +		const listener = (next: ProjectFacts) => setFacts(next);
 +		const set = listeners.get(key) ?? new Set<(next: ProjectFacts) => void>();
 +		set.add(listener);
@@ -21112,6 +21789,91 @@ index 8a886a64..8d754926 100644
  		...normalizeExportPreferences({ ...fallback, ...raw }),
  		borderRadiusUnit: "percent",
  		customAspectWidth: normalizePositiveIntegerString(
+diff --git a/src/components/video-editor/export/gifEstimateCache.test.ts b/src/components/video-editor/export/gifEstimateCache.test.ts
+index f288a7da..efaa06c6 100644
+--- a/src/components/video-editor/export/gifEstimateCache.test.ts
++++ b/src/components/video-editor/export/gifEstimateCache.test.ts
+@@ -17,6 +17,7 @@ const estimate = {
+ afterEach(() => {
+ 	gifHooks.dispose();
+ 	vi.useRealTimers();
++	vi.unstubAllGlobals();
+ });
+ describe("GIF estimate scheduling and cache", () => {
+ 	it("expires measured results after five minutes without extending their lifetime on access", () => {
+@@ -137,7 +138,7 @@ vi.mock("@/lib/exporter", () => ({
+ 	GIF_SIZE_PRESETS: {},
+ 	calculateOutputDimensions: (width: number, height: number) => ({ width, height }),
+ }));
+-import { useGifSizeEstimate } from "./useGifSizeEstimate";
++import { resolveGifSizeEstimateGate, useGifSizeEstimate } from "./useGifSizeEstimate";
+ import type { ExportRunnerInput } from "./exportRunnerSupport";
+ function gifInput(enabled = true) {
+ 	gifHooks.reset();
+@@ -242,4 +243,63 @@ describe("GIF estimate playback renders", () => {
+ 			Array.from({ length: 7 }, () => [{ status: "calculating" }]),
+ 		);
+ 	});
++	it("short-circuits to unavailable on a touch host without building config or calculating", async () => {
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		try {
++			const state = gifInput(true);
++			state.render();
++			expect(state.estimate).toHaveBeenCalledWith({ status: "unavailable" });
++			expect(state.estimate).not.toHaveBeenCalledWith({ status: "calculating" });
++			// Gate runs before config construction, so no render-option
++			// serialization (or 60-frame sample) is burned on a touch host.
++			expect(state.sourcePath).not.toHaveBeenCalled();
++			expect(state.serializedAnnotations).not.toHaveBeenCalled();
++			expect(state.serializedCaptions).not.toHaveBeenCalled();
++			// Changing GIF settings on touch must not schedule the idle sample.
++			state.input.exportSettings.gifFrameRate = 30;
++			state.render();
++			await vi.advanceTimersByTimeAsync(500);
++			expect(state.estimate).toHaveBeenCalledTimes(1);
++			expect(state.estimate.mock.calls.flat()).not.toContainEqual({
++				status: "calculating",
++			});
++			expect(state.sourcePath).not.toHaveBeenCalled();
++			expect(state.serializedAnnotations).not.toHaveBeenCalled();
++		} finally {
++			vi.unstubAllGlobals();
++		}
++	});
++});
++
++describe("GIF size estimate gate", () => {
++	const base = {
++		touchHost: false,
++		showExportDropdown: true,
++		isExporting: false,
++		exportedFilePath: undefined,
++		exportError: null,
++		publishDestination: "local",
++		exportFormat: "gif",
++		hasVideoPath: true,
++		hasVideoDimensions: true,
++	};
++	it("enables estimation on desktop when every condition holds", () => {
++		expect(resolveGifSizeEstimateGate(base)).toBe("enabled");
++	});
++	it("reports touch-unavailable instead of enabled on a touch host", () => {
++		expect(resolveGifSizeEstimateGate({ ...base, touchHost: true })).toBe(
++			"touch-unavailable",
++		);
++	});
++	it("stays disabled on touch when the estimate would not run anyway", () => {
++		expect(
++			resolveGifSizeEstimateGate({ ...base, touchHost: true, showExportDropdown: false }),
++		).toBe("disabled");
++		expect(
++			resolveGifSizeEstimateGate({ ...base, touchHost: true, exportFormat: "mp4" }),
++		).toBe("disabled");
++		expect(
++			resolveGifSizeEstimateGate({ ...base, touchHost: true, hasVideoDimensions: false }),
++		).toBe("disabled");
++	});
+ });
 diff --git a/src/components/video-editor/export/runMp4Export.ts b/src/components/video-editor/export/runMp4Export.ts
 index dfdb8ee8..a68fe6bf 100644
 --- a/src/components/video-editor/export/runMp4Export.ts
@@ -21520,6 +22282,112 @@ index 0d8ff74f..ea74acce 100644
  		captionSidecarCues,
 +		...(isTouchHost() ? touchMp4Settings(preferences.exportQuality) : {}),
  	};
+ }
+diff --git a/src/components/video-editor/export/useGifSizeEstimate.ts b/src/components/video-editor/export/useGifSizeEstimate.ts
+index 1154ff78..64623097 100644
+--- a/src/components/video-editor/export/useGifSizeEstimate.ts
++++ b/src/components/video-editor/export/useGifSizeEstimate.ts
+@@ -10,6 +10,7 @@ import {
+ } from "./gifEstimateCache";
+ import { buildExportRenderOptions } from "./buildExportRenderOptions";
+ import type { ExportRunnerInput } from "./exportRunnerSupport";
++import { isTouchHost } from "../touchZoomPolicy";
+ 
+ const ignoreEstimateProgress = () => undefined;
+ 
+@@ -18,23 +19,64 @@ export type GifSizeEstimateState =
+ 	| { status: "ready"; estimate: GifSizeEstimate }
+ 	| { status: "unavailable" };
+ 
++export type GifSizeEstimateGate = "enabled" | "touch-unavailable" | "disabled";
++
++/**
++ * Decide whether the idle GIF size preflight may run.
++ *
++ * On touch hosts `optimizeGif` is unsupported and nothing renders the
++ * estimate, so the 60-frame sample encode + optimize loop would only burn
++ * CPU/battery on every GIF settings change. Report `"touch-unavailable"`
++ * there instead of `"enabled"`; every other outcome stays `"disabled"`.
++ * Desktop GIF estimation is unchanged.
++ */
++export function resolveGifSizeEstimateGate(input: {
++	touchHost: boolean;
++	showExportDropdown: boolean;
++	isExporting: boolean;
++	exportedFilePath?: string;
++	exportError?: string | null;
++	publishDestination: string;
++	exportFormat: string;
++	hasVideoPath: boolean;
++	hasVideoDimensions: boolean;
++}): GifSizeEstimateGate {
++	const otherwiseEnabled =
++		input.showExportDropdown &&
++		!input.isExporting &&
++		!input.exportedFilePath &&
++		!input.exportError &&
++		input.publishDestination === "local" &&
++		input.exportFormat === "gif" &&
++		input.hasVideoPath &&
++		input.hasVideoDimensions;
++	if (!otherwiseEnabled) return "disabled";
++	return input.touchHost ? "touch-unavailable" : "enabled";
++}
++
+ /** A short, cancellable preflight; never saves files or moves the playback element. */
+ export function useGifSizeEstimate(input: ExportRunnerInput) {
+ 	const { exportSession: session, exportSettings: settings } = input;
+ 	const video = input.videoPlaybackRef.current?.video;
+ 	const width = video?.videoWidth ?? 0;
+ 	const height = video?.videoHeight ?? 0;
+-	const enabled =
+-		session.showExportDropdown &&
+-		!session.isExporting &&
+-		!session.exportedFilePath &&
+-		!session.exportError &&
+-		settings.publishDestination === "local" &&
+-		settings.exportFormat === "gif" &&
+-		!!input.videoPath &&
+-		width > 0 &&
+-		height > 0;
+-	const preview = input.videoPlaybackRef.current?.containerRef?.current;
++	// Gate before building the (heavy) estimate config below, so on touch
++	// hosts we also skip `buildExportRenderOptions` serialization and never
++	// fall back to the desktop 1920x1080 preview dimensions for an estimate
++	// nobody renders. Desktop still uses that fallback when no preview exists.
++	const gate = resolveGifSizeEstimateGate({
++		touchHost: isTouchHost(),
++		showExportDropdown: session.showExportDropdown,
++		isExporting: session.isExporting,
++		exportedFilePath: session.exportedFilePath,
++		exportError: session.exportError,
++		publishDestination: settings.publishDestination,
++		exportFormat: settings.exportFormat,
++		hasVideoPath: !!input.videoPath,
++		hasVideoDimensions: width > 0 && height > 0,
++	});
++	const enabled = gate === "enabled";
++	const preview = enabled ? input.videoPlaybackRef.current?.containerRef?.current : undefined;
+ 	const config = enabled
+ 		? {
+ 				videoUrl: input.videoPath ?? "",
+@@ -78,6 +120,10 @@ export function useGifSizeEstimate(input: ExportRunnerInput) {
+ 	}, [config]);
+ 	const { setGifSizeEstimate } = session;
+ 	useEffect(() => {
++		if (gate === "touch-unavailable") {
++			setGifSizeEstimate({ status: "unavailable" });
++			return;
++		}
+ 		if (!enabled) {
+ 			setGifSizeEstimate(null);
+ 			return;
+@@ -116,5 +162,5 @@ export function useGifSizeEstimate(input: ExportRunnerInput) {
+ 			clearTimeout(timer);
+ 			controller.abort();
+ 		};
+-	}, [enabled, key, setGifSizeEstimate]);
++	}, [enabled, gate, key, setGifSizeEstimate]);
  }
 diff --git a/src/components/video-editor/exportDimensions.test.ts b/src/components/video-editor/exportDimensions.test.ts
 index 30070109..8ea0f378 100644
@@ -26479,6 +27347,36 @@ index 506e2b03..3d97011c 100644
  			? "webcodecs"
  			: smokeExportConfig.enabled
  				? (smokeExportConfig.backendPreference ??
+diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.copy.test.ts b/src/components/video-editor/onboarding/TapSwoopOnboarding.copy.test.ts
+new file mode 100644
+index 00000000..d4a6ad62
+--- /dev/null
++++ b/src/components/video-editor/onboarding/TapSwoopOnboarding.copy.test.ts
+@@ -0,0 +1,24 @@
++import { readFileSync } from "node:fs";
++import { describe, expect, it } from "vitest";
++
++// The tour copy is rendered behind i18n fallbacks and a closed modal, so the
++// approved-motion strings are asserted where they are authored. This also
++// guards the demo badge, which is static markup inside the focus scene.
++const source = readFileSync(new URL("./TapSwoopOnboarding.tsx", import.meta.url), "utf8");
++
++describe("TapSwoopOnboarding motion copy", () => {
++	it("describes the approved 250 ms lead", () => {
++		expect(source).toContain("250 ms before every tap");
++		expect(source).not.toContain("200 ms before every tap");
++	});
++
++	it("describes steady 1.5× framing instead of the old variable range", () => {
++		expect(source).toContain("Steady 1.5× framing on every tap");
++		expect(source).not.toContain("1.25× to 1.8×");
++	});
++
++	it("badges the focus demo at 1.5×", () => {
++		expect(source).toContain('<span className="cut-demo-zoom-badge">1.5×</span>');
++		expect(source).not.toContain('<span className="cut-demo-zoom-badge">1.8×</span>');
++	});
++});
 diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.css b/src/components/video-editor/onboarding/TapSwoopOnboarding.css
 new file mode 100644
 index 00000000..16bd3b03
@@ -27694,7 +28592,7 @@ index 00000000..16bd3b03
 +}
 diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx b/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx
 new file mode 100644
-index 00000000..5c4a96dc
+index 00000000..0552cc62
 --- /dev/null
 +++ b/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx
 @@ -0,0 +1,1043 @@
@@ -28225,11 +29123,11 @@ index 00000000..5c4a96dc
 +										<ul className="cut-onboarding-points">
 +											<li>
 +												<Check className="size-4" aria-hidden="true" />
-+												{t("ui.tapswoopOnboarding.focusPointOne", "200 ms before every tap")}
++												{t("ui.tapswoopOnboarding.focusPointOne", "250 ms before every tap")}
 +											</li>
 +											<li>
 +												<Check className="size-4" aria-hidden="true" />
-+												{t("ui.tapswoopOnboarding.focusPointTwo", "1.25× to 1.8×, chosen for the view")}
++												{t("ui.tapswoopOnboarding.focusPointTwo", "Steady 1.5× framing on every tap")}
 +											</li>
 +										</ul>
 +									)}
@@ -28648,7 +29546,7 @@ index 00000000..5c4a96dc
 +				<span className="cut-demo-crop" />
 +				<span className="cut-demo-tap" />
 +			</DemoPhone>
-+			<span className="cut-demo-zoom-badge">1.8×</span>
++			<span className="cut-demo-zoom-badge">1.5×</span>
 +			<span className="cut-demo-floating-tag cut-demo-floating-tag-focus">
 +				<MagnifyingGlassPlus className="size-3.5" />
 +				Tap focus
@@ -36956,10 +37854,10 @@ index 00000000..b9d7a764
 +}
 diff --git a/src/lib/exporter/androidAudio.test.ts b/src/lib/exporter/androidAudio.test.ts
 new file mode 100644
-index 00000000..dc2d0062
+index 00000000..fd6eeaf8
 --- /dev/null
 +++ b/src/lib/exporter/androidAudio.test.ts
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,131 @@
 +import { afterEach, expect, it, vi } from "vitest";
 +import { AudioProcessor, needsFfmpegAudio, resolveAudioClipRegions } from "./audioEncoder";
 +import type { VideoMuxer } from "./muxer";
@@ -37060,6 +37958,36 @@ index 00000000..dc2d0062
 +	await new Probe().run();
 +	expect(close).toHaveBeenCalledTimes(23);
 +	expect(addAudioChunk).toHaveBeenCalledTimes(23);
++});
++
++it("throws instead of silently dropping edited audio when AAC encode is unsupported", async () => {
++	vi.stubGlobal("AudioEncoder", {
++		isConfigSupported: async () => ({ supported: false }),
++	});
++	const addAudioChunk = vi.fn();
++	class Probe extends AudioProcessor {
++		run() {
++			const stream = new ReadableStream<EncodedAudioChunk>({
++				start(controller) {
++					controller.enqueue({ timestamp: 0 } as EncodedAudioChunk);
++					controller.close();
++				},
++			});
++			return this.transcodeAudioStream(
++				stream,
++				{
++					codec: "opus",
++					numberOfChannels: 1,
++					sampleRate: 48000,
++				},
++				{ addAudioChunk } as unknown as VideoMuxer,
++			);
++		}
++	}
++	await expect(new Probe().run()).rejects.toThrow(
++		"Audio encoding is not supported on this device/WebView for these timeline edits.",
++	);
++	expect(addAudioChunk).not.toHaveBeenCalled();
 +});
 diff --git a/src/lib/exporter/audioEncoder.ts b/src/lib/exporter/audioEncoder.ts
 index 82afbb6a..914def2f 100644
@@ -37224,7 +38152,7 @@ index 07842504..d1b03581 100644
  	protected onProgress?: (progress: number) => void;
  	protected createWavHeader(
 diff --git a/src/lib/exporter/audioTranscodeProcessor.ts b/src/lib/exporter/audioTranscodeProcessor.ts
-index 209a280a..e206e3ec 100644
+index 209a280a..530c7d86 100644
 --- a/src/lib/exporter/audioTranscodeProcessor.ts
 +++ b/src/lib/exporter/audioTranscodeProcessor.ts
 @@ -15,6 +15,7 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
@@ -37279,7 +38207,23 @@ index 209a280a..e206e3ec 100644
  				notifyCapacityAvailable();
  			}
  		};
-@@ -191,6 +196,10 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
+@@ -137,8 +142,13 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
+ 
+ 		const encodeSupport = await AudioEncoder.isConfigSupported(encodeConfig);
+ 		if (!encodeSupport.supported) {
+-			console.warn("[AudioProcessor] AAC encoding not supported, skipping audio");
+-			return;
++			// This path only runs for edited/non-passthrough audio that must be
++			// re-encoded. Dropping the track here would fake a successful export
++			// with no sound, so fail honestly instead. Untouched AAC still takes
++			// the passthrough fast path in AudioProcessor and never reaches here.
++			throw new Error(
++				"Audio encoding is not supported on this device/WebView for these timeline edits.",
++			);
+ 		}
+ 
+ 		const encoder = new AudioEncoder({
+@@ -191,6 +201,10 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
  				notifyCapacityAvailable();
  			},
  		});
@@ -37290,7 +38234,7 @@ index 209a280a..e206e3ec 100644
  		decoder.configure(audioConfig);
  
  		let reader: ReadableStreamDefaultReader<EncodedAudioChunk> | null = null;
-@@ -217,8 +226,9 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
+@@ -217,8 +231,9 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
  						encoder.encodeQueueSize >= ENCODE_BACKPRESSURE_LIMIT)
  				) {
  					failIfNeeded();
@@ -37301,7 +38245,7 @@ index 209a280a..e206e3ec 100644
  				}
  			}
  
-@@ -226,10 +236,11 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
+@@ -226,10 +241,11 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
  				await decoder.flush();
  			}
  
@@ -37882,11 +38826,113 @@ index ee9bb9db..592f2371 100644
  	width: number;
  	height: number;
  	preferredRenderBackend?: ExportRenderBackend;
+diff --git a/src/lib/exporter/modernWebCodecsBackend.recovery.test.ts b/src/lib/exporter/modernWebCodecsBackend.recovery.test.ts
+index 5e305306..29cebe29 100644
+--- a/src/lib/exporter/modernWebCodecsBackend.recovery.test.ts
++++ b/src/lib/exporter/modernWebCodecsBackend.recovery.test.ts
+@@ -3,7 +3,12 @@ import { isWebCodecsEncoderFailure } from "./modernExportEncoderFailure";
+ import { finalizeExportAttempt } from "./modernExportFinalize";
+ import { selectMp4Recovery } from "./modernExportRecovery";
+ import { ModernExportSession } from "./modernExportSession";
+-import { encodeRenderedFrame, initializeEncoder } from "./modernWebCodecsBackend";
++import {
++	encodeRenderedFrame,
++	getEncoderStallErrorMessage,
++	initializeEncoder,
++	WEBCODECS_ENCODER_STALL_MESSAGE,
++} from "./modernWebCodecsBackend";
+ 
+ afterEach(() => vi.unstubAllGlobals());
+ 
+@@ -23,6 +28,51 @@ function session() {
+ 	});
+ }
+ 
++describe("encoder stall message", () => {
++	it("keeps the exact desktop message unchanged", () => {
++		expect(WEBCODECS_ENCODER_STALL_MESSAGE).toBe(
++			"WebCodecs encoder made no progress for 30 seconds",
++		);
++		expect(getEncoderStallErrorMessage(false)).toBe(
++			"WebCodecs encoder made no progress for 30 seconds",
++		);
++	});
++
++	it("gives actionable thermal guidance on a touch host", () => {
++		const message = getEncoderStallErrorMessage(true);
++		expect(message).toContain("WebCodecs encoder made no progress for 30 seconds");
++		expect(message).toMatch(/overheating|thermal throttling/i);
++		expect(message).toMatch(/cool down/i);
++		expect(message).toContain("HD (720p)");
++	});
++
++	it("defaults to the touch host check when no argument is passed", () => {
++		expect(getEncoderStallErrorMessage()).toBe(WEBCODECS_ENCODER_STALL_MESSAGE);
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		expect(getEncoderStallErrorMessage()).toMatch(/thermal throttling/i);
++	});
++
++	it("surfaces the thermal guidance when a touch encoder actually stalls", async () => {
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		vi.useFakeTimers();
++		try {
++			const state = session();
++			state.flow.webCodecsEncodeQueueLimit = 2;
++			state.browser.encoder = {
++				state: "configured",
++				encodeQueueSize: 5,
++				encode: vi.fn(),
++			} as unknown as VideoEncoder;
++			const pending = encodeRenderedFrame(state, {}, 0, 33_333, 0);
++			const rejected = expect(pending).rejects.toThrow(/thermal throttling/i);
++			await vi.advanceTimersByTimeAsync(30_000);
++			await rejected;
++		} finally {
++			vi.useRealTimers();
++		}
++	});
++});
++
+ describe("hardware encoder recovery classification", () => {
+ 	it("marks the real encoder callback and preserves the configured hardware path for recovery", async () => {
+ 		let callbacks!: VideoEncoderInit;
 diff --git a/src/lib/exporter/modernWebCodecsBackend.ts b/src/lib/exporter/modernWebCodecsBackend.ts
-index 89767938..5810aee1 100644
+index 89767938..7014772c 100644
 --- a/src/lib/exporter/modernWebCodecsBackend.ts
 +++ b/src/lib/exporter/modernWebCodecsBackend.ts
-@@ -53,7 +53,11 @@ export async function encodeRenderedFrame(
+@@ -12,6 +12,24 @@ import {
+ 	type SupportedMp4EncoderPath,
+ } from "./mp4Support";
+ import { ENCODED_H264_COLOR_SPACE_FALLBACK, EXPORT_CANVAS_COLOR_SPACE } from "./videoColorSpace";
++import { isTouchHost } from "@/components/video-editor/touchZoomPolicy";
++
++export const WEBCODECS_ENCODER_STALL_MESSAGE =
++	"WebCodecs encoder made no progress for 30 seconds";
++
++/**
++ * On touch hosts a stalled hardware encoder is usually thermal throttling, so
++ * name that and give a recovery the user can act on. Desktop keeps its
++ * original message unchanged.
++ */
++export function getEncoderStallErrorMessage(touchHost: boolean = isTouchHost()): string {
++	if (!touchHost) return WEBCODECS_ENCODER_STALL_MESSAGE;
++	return (
++		`${WEBCODECS_ENCODER_STALL_MESSAGE}. Your device may be overheating or ` +
++		`thermal throttling. Let the phone cool down before exporting again, ` +
++		`or choose HD (720p) quality to export with less load.`
++	);
++}
+ 
+ type Hooks = Pick<ModernExportHooks, never>;
+ 
+@@ -47,13 +65,17 @@ export async function encodeRenderedFrame(
+ 		const backlog = session.flow.getCurrentEncodeBacklog();
+ 		if (backlog < previousBacklog) idleSince = getNowMs();
+ 		if (getNowMs() - idleSince >= ENCODER_PROGRESS_TIMEOUT_MS) {
+-			throw new Error("WebCodecs encoder made no progress for 30 seconds");
++			throw new Error(getEncoderStallErrorMessage());
+ 		}
+ 		previousBacklog = backlog;
  	}
  
  	session.throwIfCancelled();
@@ -37899,7 +38945,7 @@ index 89767938..5810aee1 100644
  
  	// @ts-expect-error - colorSpace not in TypeScript definitions but works at runtime
  	const exportFrame = new VideoFrame(canvas, {
-@@ -63,6 +67,10 @@ export async function encodeRenderedFrame(
+@@ -63,6 +85,10 @@ export async function encodeRenderedFrame(
  	});
  
  	try {
@@ -37910,7 +38956,7 @@ index 89767938..5810aee1 100644
  		if (session.browser.encoder && session.browser.encoder.state === "configured") {
  			session.metrics.peakEncodeQueueSize = Math.max(
  				session.metrics.peakEncodeQueueSize,
-@@ -107,6 +115,7 @@ export async function initializeEncoder(
+@@ -107,6 +133,7 @@ export async function initializeEncoder(
  	session.flow.pendingMuxing = Promise.resolve();
  	session.flow.chunkCount = 0;
  	let videoDescription: Uint8Array | undefined;
@@ -37918,7 +38964,7 @@ index 89767938..5810aee1 100644
  
  	const encoderCandidates = getEncoderCandidates(session, hooks);
  	const latencyModePreferences = getPreferredWebCodecsLatencyModes(session.config.encodingMode);
-@@ -182,6 +191,11 @@ export async function initializeEncoder(
+@@ -182,6 +209,11 @@ export async function initializeEncoder(
  			session.flow.notifyEncodeCapacityAvailable();
  		},
  	});
@@ -37930,7 +38976,7 @@ index 89767938..5810aee1 100644
  
  	const baseConfig: Omit<VideoEncoderConfig, "codec" | "hardwareAcceleration" | "latencyMode"> = {
  		width: session.config.width,
-@@ -241,6 +255,7 @@ export async function initializeEncoder(
+@@ -241,6 +273,7 @@ export async function initializeEncoder(
  					hardwareEncoder: "not-exposed-by-webcodecs",
  				};
  				session.metrics.diagnosticMuxer = "mediabunny";

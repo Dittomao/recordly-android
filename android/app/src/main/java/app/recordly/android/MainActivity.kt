@@ -89,9 +89,24 @@ class MainActivity : ComponentActivity() {
      * [ExportForegroundService] is the source of truth (stream sessions +
      * the renderer's setExportActive); this only mirrors it onto the policy.
      */
+    @Volatile
+    private var exportActive = false
+
+    /**
+     * Renderer-driven playback keep-alive (see `NativeBridge.setPlaybackActive`):
+     * held only while the editor reports active playback, so an idle Home or
+     * a paused editor still respects the OS screen timeout.
+     */
+    @Volatile
+    private var playbackActive = false
+
     private val exportActiveListener: (Boolean) -> Unit = { active ->
+        exportActive = active
         runOnUiThread {
-            if (!isDestroyed) applyExportRendererPriority(active)
+            if (!isDestroyed) {
+                applyExportRendererPriority(active)
+                updateKeepScreenOn()
+            }
         }
     }
 
@@ -101,6 +116,26 @@ class MainActivity : ComponentActivity() {
             WebView.RENDERER_PRIORITY_IMPORTANT,
             !active,
         )
+    }
+
+    /**
+     * Scoped keep-screen-on: the flag is held only while an export or an
+     * active playback is running, never permanently from `onCreate`, so the
+     * OS timeout governs idle screens. UI-thread only (window flags).
+     */
+    private fun updateKeepScreenOn() {
+        if (isDestroyed || isFinishing) return
+        if (exportActive || playbackActive) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    /** Bridge entry point (via `NativeBridge.setPlaybackActive`). */
+    fun setPlaybackActive(active: Boolean) {
+        playbackActive = active
+        runOnUiThread { updateKeepScreenOn() }
     }
 
     /** Origin of the installed renderer; every surface is a path under it. */
@@ -211,7 +246,9 @@ class MainActivity : ComponentActivity() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // No permanent FLAG_KEEP_SCREEN_ON here: it is scoped to active work
+        // (export / reported playback) by updateKeepScreenOn(), so an idle
+        // Home or paused editor respects the OS screen timeout.
 
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             WebView.setWebContentsDebuggingEnabled(true)
@@ -385,6 +422,12 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyWindowChrome()
+        // Re-clamp the floating overlays against the new display bounds and
+        // safe insets. Their own application-context callbacks cover the
+        // common case (this activity is portrait-locked, so a device
+        // rotation mid-take never reaches here); this call is idempotent.
+        CameraBubble.refreshForDisplayChange()
+        SileoOverlay.refreshForDisplayChange()
     }
 
     private fun pauseWebViewForBackground() {
@@ -403,7 +446,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumeWebView()
         // Re-assert the export hold in case the state changed while paused.
-        applyExportRendererPriority(ExportForegroundService.isActive())
+        exportActive = ExportForegroundService.isActive()
+        applyExportRendererPriority(exportActive)
+        updateKeepScreenOn()
         applyWindowChrome()
         // Revoking "Display over other apps" from system settings removes the
         // window on some builds and leaves our state pointing at it on others.

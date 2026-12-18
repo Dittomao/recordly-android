@@ -145,6 +145,82 @@ class NativeBridge(
     fun setExportActive(active: Boolean) {
         ExportForegroundService.setBridgeActive(appContext, active)
     }
+
+    /**
+     * Tier 4.2: renderer-driven playback keep-alive. Forwards to
+     * `MainActivity`, which holds `FLAG_KEEP_SCREEN_ON` only while an export
+     * or a reported playback is active; nothing calls this yet, so playback
+     * keep-awake stays off until the renderer opts in.
+     */
+    @JavascriptInterface
+    fun setPlaybackActive(active: Boolean) {
+        (hostActivity as? MainActivity)?.setPlaybackActive(active)
+    }
+
+    /**
+     * Tier 4.3: hands one produced media file to the system share sheet.
+     *
+     * Direct host surface like [setExportActive] — deliberately NOT an
+     * `electronAPI` dispatch branch, so the parity gate's implemented count
+     * does not move. Resolves a loopback media URL, a `file://` URL or a
+     * plain path via [resolveMediaArg], then applies the same guard as
+     * `revealInFolder`'s [openWithSystem]: only files under the media root
+     * may leave through the FileProvider (authority
+     * `"${packageName}.files"`, matching the manifest and the existing
+     * share sites), and anything the provider cannot serve is refused
+     * rather than copied out of the sandbox. Returns true once the chooser
+     * has been handed off.
+     */
+    @JavascriptInterface
+    fun shareMediaFile(pathOrUrl: String): Boolean {
+        val file = resolveMediaArg(pathOrUrl.trim())?.let { candidate ->
+            runCatching { candidate.canonicalFile }.getOrDefault(candidate)
+        }
+        if (file == null || !file.isFile) {
+            Log.w(TAG, "shareMediaFile: unresolved input")
+            return false
+        }
+        // Defense in depth: a project document is never a shareable media
+        // file, even if a caller passes its path (the renderer already
+        // refuses it and passes the resolved source video instead).
+        val lowerName = file.name.lowercase()
+        if (lowerName.endsWith(".recordly.json") || lowerName.endsWith(".recordly")) {
+            Log.w(TAG, "shareMediaFile: refusing to share a project document: ${file.name}")
+            return false
+        }
+        if (!readableByRenderer(file)) {
+            Log.w(TAG, "shareMediaFile: refusing a file outside the media root: ${file.path}")
+            return false
+        }
+        val uri = runCatching {
+            androidx.core.content.FileProvider.getUriForFile(
+                appContext,
+                "${appContext.packageName}.files",
+                file,
+            )
+        }.onFailure {
+            Log.w(TAG, "shareMediaFile: cannot build a share URI for ${file.name}", it)
+        }.getOrNull() ?: return false
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mimeTypeOf(file.name)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            // ClipData is how the read grant survives the chooser hop to the
+            // app the user picks (same pattern as the feedback mail intent).
+            clipData = android.content.ClipData.newUri(
+                appContext.contentResolver,
+                "Shared media",
+                uri,
+            )
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "Share")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            appContext.startActivity(chooser)
+        }.onFailure {
+            Log.w(TAG, "shareMediaFile: no app can receive ${file.name}", it)
+        }.isSuccess
+    }
     private val settings = SettingsStore(context)
     private val webStorage = WebStorageStore(appContext)
     private val projects = ProjectStore(

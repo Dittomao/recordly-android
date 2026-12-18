@@ -3,6 +3,7 @@ package app.recordly.android
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.Manifest
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -123,6 +124,11 @@ object SileoOverlay {
         var windowY = Int.MIN_VALUE
         var dragBaseY = 0
         var dragBaseCenterX = 0f
+        var dragBaseCenterY = 0f
+        /** Last queried display bounds/insets, for rotation re-clamping. */
+        var displayWidth = 0
+        var displayHeight = 0
+        var displayInsets = OverlayInsets()
     }
 
     private var activityRef: WeakReference<Activity>? = null
@@ -151,6 +157,13 @@ object SileoOverlay {
     private var hudPanelRoot: LinearLayout? = null
     private var hudPanelPause: Button? = null
     private var hudPanelDismiss: Runnable? = null
+
+    // Application-context config callbacks for the system-window HUD only:
+    // a mid-take rotation (while another app is being recorded) must pull
+    // the pill back inside the new bounds. The setup pill is unaffected —
+    // it lives inside MainActivity's inset-padded overlayHost at the top.
+    private var hudDisplayCallbacks: ComponentCallbacks? = null
+    private var hudDisplayCallbackContext: Context? = null
 
     private val hudPauseExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "recordly-hud-pause").apply { isDaemon = true }
@@ -366,7 +379,6 @@ object SileoOverlay {
         val app = entry.root.context.applicationContext
         val density = app.resources.displayMetrics.density
         fun dp(value: Float): Int = (value * density).roundToInt()
-        val metrics = app.resources.displayMetrics
         val panelWidth = dp(HUD_PANEL_WIDTH_DP.toFloat())
         val panelHeight = dp(HUD_PANEL_HEIGHT_DP.toFloat())
 
@@ -407,12 +419,25 @@ object SileoOverlay {
 
         val wm = app.getSystemService(WindowManager::class.java) ?: return
         val anchor = entry.root.layoutParams as? WindowManager.LayoutParams ?: return
+        // Fresh bounds + safe insets at open time, never the metrics cached
+        // when the pill was created: the panel must stay below the status
+        // bar and clear of the cutout in the *current* orientation.
+        val bounds = overlayDisplayBounds(app, wm)
+        entry.displayWidth = bounds.width
+        entry.displayHeight = bounds.height
+        entry.displayInsets = bounds.insets
         val pillCenterX = anchor.x + anchor.width / 2f
-        val x = (pillCenterX - panelWidth / 2f).roundToInt()
-            .coerceIn(dp(8f), (metrics.widthPixels - panelWidth - dp(8f)).coerceAtLeast(0))
-        var y = anchor.y + anchor.height + dp(4f)
-        val above = y + panelHeight > metrics.heightPixels - dp(8f)
-        if (above) y = (anchor.y - panelHeight - dp(4f)).coerceAtLeast(dp(8f))
+        val desiredX = (pillCenterX - panelWidth / 2f).roundToInt()
+        var desiredY = anchor.y + anchor.height + dp(4f)
+        val above = desiredY + panelHeight > bounds.height - bounds.insets.bottom - dp(8f)
+        if (above) desiredY = anchor.y - panelHeight - dp(4f)
+        val clamped = OverlayBounds.clampPosition(
+            desiredX, desiredY,
+            bounds.width, bounds.height, bounds.insets,
+            panelWidth, panelHeight, dp(8f),
+        )
+        val x = clamped.first
+        val y = clamped.second
         val params = WindowManager.LayoutParams(
             panelWidth,
             panelHeight,
@@ -426,7 +451,7 @@ object SileoOverlay {
             this.x = x
             this.y = y
         }
-        card.pivotX = if (pillCenterX < metrics.widthPixels / 2f) {
+        card.pivotX = if (pillCenterX < bounds.width / 2f) {
             panelWidth * 0.25f
         } else {
             panelWidth * 0.75f
@@ -593,6 +618,7 @@ object SileoOverlay {
             entry.windowX = windowParams.x
             entry.windowY = windowParams.y
             configureHudDrag(entry, app)
+            registerHudDisplayCallbacks(app)
         } catch (error: Throwable) {
             Log.w(TAG, "recording HUD window failed", error)
             host = null
@@ -600,26 +626,99 @@ object SileoOverlay {
         }
     }
 
+    /**
+     * Re-clamps the in-take HUD pill after a display/configuration change.
+     * Registered on the application context while the system-window HUD is
+     * mounted (fires mid-take, while another app is foreground), and also
+     * called from `MainActivity.onConfigurationChanged`; idempotent because
+     * the host's cached bounds update on the first pass. An open controls
+     * panel is anchored to the pill's old spot, so it closes — the same
+     * rule as dragging the pill. The Sileo *setup* pill is deliberately not
+     * touched here: its top-anchored geometry in the activity root is the
+     * contract `dev/verify-recorder-ui.mjs` checks.
+     */
+    fun refreshForDisplayChange() {
+        main.post { reclampHudForDisplayChange() }
+    }
+
+    private fun reclampHudForDisplayChange() {
+        val entry = host ?: return
+        if (!entry.systemWindow || entry.finished.get()) return
+        val wm = entry.windowManager ?: return
+        val params = entry.root.layoutParams as? WindowManager.LayoutParams ?: return
+        if (params.width <= 0 || params.height <= 0) return
+        hideHudPanel(immediate = true)
+        val oldWidth = entry.displayWidth
+        val oldHeight = entry.displayHeight
+        val bounds = overlayDisplayBounds(entry.root.context, wm)
+        entry.displayWidth = bounds.width
+        entry.displayHeight = bounds.height
+        entry.displayInsets = bounds.insets
+        if (bounds.width <= 0 || bounds.height <= 0) return
+        val clamped = OverlayBounds.reclampForNewDisplay(
+            params.x, params.y, params.width, params.height,
+            oldWidth, oldHeight,
+            bounds.width, bounds.height, bounds.insets,
+            dp(entry.root.context, 8),
+        )
+        params.x = clamped.first
+        params.y = clamped.second
+        runCatching { wm.updateViewLayout(entry.root, params) }
+        entry.windowX = clamped.first
+        entry.windowY = clamped.second
+    }
+
+    private fun registerHudDisplayCallbacks(app: Context) {
+        if (hudDisplayCallbacks != null) return
+        hudDisplayCallbackContext = app
+        hudDisplayCallbacks = registerOverlayDisplayCallbacks(app) {
+            refreshForDisplayChange()
+        }
+    }
+
+    private fun unregisterHudDisplayCallbacks() {
+        val context = hudDisplayCallbackContext
+        if (context != null) {
+            unregisterOverlayDisplayCallbacks(context, hudDisplayCallbacks)
+        }
+        hudDisplayCallbacks = null
+        hudDisplayCallbackContext = null
+    }
+
     private fun hudWindowParams(entry: Host): WindowManager.LayoutParams {
         val context = entry.root.context
-        val metrics = context.resources.displayMetrics
+        // Fresh bounds + safe insets on every (re)creation, not the metrics
+        // from the last take: a pill restored after rotating the device
+        // must land inside the current orientation's safe area.
+        val bounds = overlayDisplayBounds(context, entry.windowManager)
+        entry.displayWidth = bounds.width
+        entry.displayHeight = bounds.height
+        entry.displayInsets = bounds.insets
         // The HUD window is always the pill's own size; the controls live in
         // a separate panel window, so nothing resizes this window during a
         // take (that resize was the source of the expand jump/wiggle).
         val width = dp(context, HUD_COMPACT_WIDTH_DP)
         val height = dp(context, 64)
-        val maxX = (metrics.widthPixels - width).coerceAtLeast(0)
-        val maxY = (metrics.heightPixels - height).coerceAtLeast(0)
-        val x = if (entry.windowX == Int.MIN_VALUE) {
-            maxX / 2
+        val margin = dp(context, 8)
+        val desiredX = if (entry.windowX == Int.MIN_VALUE) {
+            bounds.width / 2 - width / 2
         } else {
-            entry.windowX.coerceIn(0, maxX)
+            entry.windowX
         }
-        val y = if (entry.windowY == Int.MIN_VALUE) {
-            dp(context, 12)
+        // Default sits just below the status bar/cutout (safe top + margin)
+        // instead of a fixed 12dp from the physical top edge.
+        val desiredY = if (entry.windowY == Int.MIN_VALUE) {
+            bounds.insets.top + margin
         } else {
-            entry.windowY.coerceIn(0, maxY)
+            entry.windowY
         }
+        val clamped = OverlayBounds.clampPosition(
+            desiredX, desiredY,
+            bounds.width, bounds.height, bounds.insets,
+            width, height, margin,
+        )
+        val x = clamped.first
+        val y = clamped.second
         return WindowManager.LayoutParams(
             // Width never changes for a take: the page viewport staying
             // constant is what keeps its width state (and the pill's
@@ -641,14 +740,22 @@ object SileoOverlay {
     /** Restores the saved HUD position (display fractions) before first show. */
     private fun ensureHudStartPosition(entry: Host, app: Context) {
         if (entry.windowX != Int.MIN_VALUE && entry.windowY != Int.MIN_VALUE) return
-        val metrics = app.resources.displayMetrics
+        val bounds = overlayDisplayBounds(app, entry.windowManager)
+        entry.displayWidth = bounds.width
+        entry.displayHeight = bounds.height
+        entry.displayInsets = bounds.insets
         val saved = SettingsStore(app).hudCenter() ?: return
         val width = dp(app, HUD_COMPACT_WIDTH_DP)
         val height = dp(app, 64)
-        entry.windowX = (saved.first * metrics.widthPixels - width / 2f).roundToInt()
-            .coerceIn(0, (metrics.widthPixels - width).coerceAtLeast(0))
-        entry.windowY = (saved.second * metrics.heightPixels - height / 2f).roundToInt()
-            .coerceIn(0, (metrics.heightPixels - height).coerceAtLeast(0))
+        // Fractions saved in the other orientation resolve against the
+        // current bounds and clamp inside its safe area.
+        val start = OverlayBounds.positionForCenterFractions(
+            saved.first, saved.second,
+            bounds.width, bounds.height, bounds.insets,
+            width, height, dp(app, 8),
+        )
+        entry.windowX = start.first
+        entry.windowY = start.second
     }
 
     /**
@@ -657,11 +764,11 @@ object SileoOverlay {
      * toggles the card. Slop keeps a fingertip wobble from being a drag.
      */
     private fun configureHudDrag(entry: Host, app: Context) {
-        val metrics = app.resources.displayMetrics
+        val density = app.resources.displayMetrics.density
         entry.root.configureDrag(
             enabled = true,
             zoneHeightPx = dp(app, 64),
-            slopPx = 10f * metrics.density,
+            slopPx = 10f * density,
             onStart = {
                 // Dragging the pill dismisses the controls panel; it would
                 // otherwise stay anchored to the old position.
@@ -669,6 +776,7 @@ object SileoOverlay {
                 val params = entry.root.layoutParams as? WindowManager.LayoutParams
                 if (params != null) {
                     entry.dragBaseCenterX = params.x + params.width / 2f
+                    entry.dragBaseCenterY = params.y + params.height / 2f
                     entry.dragBaseY = params.y
                 }
             },
@@ -676,19 +784,28 @@ object SileoOverlay {
                 val wm = entry.windowManager ?: return@configureDrag
                 val params = entry.root.layoutParams as? WindowManager.LayoutParams
                     ?: return@configureDrag
+                // Fresh bounds + safe insets per frame (coalesced by
+                // OverlayRoot), not the metrics from HUD creation: a
+                // rotation mid-drag must clamp against the new display.
+                val bounds = overlayDisplayBounds(app, wm)
+                entry.displayWidth = bounds.width
+                entry.displayHeight = bounds.height
+                entry.displayInsets = bounds.insets
                 // Clamp the *pill centre*, not the window edge: on touch-down
                 // the window is pre-grown for the morph, so an edge clamp
-                // would pin the pill near the middle of the screen.
+                // would pin the pill near the middle of the screen. The
+                // centre range is the safe area shrunk by the pill half and
+                // an 8dp margin, so the pill clears the status bar, the
+                // cutout and the navigation bar on every edge.
                 val pillHalf = dp(app, HUD_COMPACT_WIDTH_DP / 2) + dp(app, 6)
-                val minCenter = pillHalf.toFloat()
-                val maxCenter = (metrics.widthPixels - pillHalf).toFloat()
-                val centerX = (entry.dragBaseCenterX + dx).coerceIn(minCenter, maxCenter)
-                params.x = (centerX - params.width / 2f).roundToInt()
-                val compactHeight = dp(app, 64)
-                params.y = (entry.dragBaseY + dy).coerceIn(
-                    0,
-                    (metrics.heightPixels - compactHeight).coerceAtLeast(0),
+                val clamped = OverlayBounds.clampCenter(
+                    entry.dragBaseCenterX + dx,
+                    entry.dragBaseCenterY + dy,
+                    bounds.width, bounds.height, bounds.insets,
+                    pillHalf, params.height / 2, dp(app, 8),
                 )
+                params.x = (clamped.first - params.width / 2f).roundToInt()
+                params.y = (clamped.second - params.height / 2f).roundToInt()
                 runCatching { wm.updateViewLayout(entry.root, params) }
                 entry.windowX = params.x
                 entry.windowY = params.y
@@ -697,11 +814,19 @@ object SileoOverlay {
                 val params = entry.root.layoutParams as? WindowManager.LayoutParams
                     ?: return@configureDrag
                 // The window never changes size during a take, so the drag
-                // position is final as-is. Persist its centre.
-                SettingsStore(app).setHudCenter(
-                    (params.x + params.width / 2f) / metrics.widthPixels,
-                    (params.y + params.height / 2f) / metrics.heightPixels,
-                )
+                // position is final as-is. Persist its centre as fractions
+                // of the display in its current orientation.
+                val bounds = overlayDisplayBounds(app, entry.windowManager)
+                entry.displayWidth = bounds.width
+                entry.displayHeight = bounds.height
+                entry.displayInsets = bounds.insets
+                if (bounds.width > 0 && bounds.height > 0) {
+                    val fractions = OverlayBounds.centerFractions(
+                        params.x, params.y, params.width, params.height,
+                        bounds.width, bounds.height,
+                    )
+                    SettingsStore(app).setHudCenter(fractions.first, fractions.second)
+                }
             },
         )
     }
@@ -869,6 +994,7 @@ object SileoOverlay {
         // owns it through the capture service instead.
         if (!CaptureSession.isRecording()) CameraBubble.stop()
         if (current.systemWindow) {
+            unregisterHudDisplayCallbacks()
             runCatching { current.windowManager?.removeView(current.root) }
         } else {
             runCatching { current.activityRoot.removeView(current.root) }

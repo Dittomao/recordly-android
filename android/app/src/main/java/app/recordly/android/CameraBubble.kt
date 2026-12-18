@@ -1,7 +1,9 @@
 package app.recordly.android
 
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.Path
@@ -26,6 +28,7 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.core.content.ContextCompat
@@ -83,6 +86,303 @@ object CameraOrientation {
             (referenceHeight <= 0 || otherHeight <= 0 || referenceHeight == otherHeight)
 }
 
+/** Safe-area insets (px) an overlay window must stay inside. */
+data class OverlayInsets(
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0,
+)
+
+/**
+ * Pure clamping math for the floating camera bubble and the in-take recording
+ * HUD. Given the display size, the safe insets (system bars + display cutout)
+ * and an overlay's size/margin, it keeps the overlay fully inside the safe
+ * area, and recomputes a valid position from persisted centre fractions when
+ * the display rotates. Deliberately free of Android types for JVM tests.
+ *
+ * Positions are window top-left coordinates. Centre fractions are of the
+ * *full* display (the persisted format both overlays already use), so a
+ * fraction saved in portrait maps to the same relative spot in landscape
+ * before clamping pulls it back inside the new safe area. When an overlay is
+ * larger than the safe area it pins to the safe area's top-left corner, so
+ * its start edge is always reachable instead of stranded off-screen.
+ */
+object OverlayBounds {
+
+    private fun sane(value: Int): Int = value.coerceAtLeast(0)
+
+    fun safeWidth(displayWidth: Int, insets: OverlayInsets): Int =
+        (displayWidth - sane(insets.left) - sane(insets.right)).coerceAtLeast(0)
+
+    fun safeHeight(displayHeight: Int, insets: OverlayInsets): Int =
+        (displayHeight - sane(insets.top) - sane(insets.bottom)).coerceAtLeast(0)
+
+    /** Clamps a top-left position so the overlay sits inside the safe area. */
+    fun clampPosition(
+        x: Int,
+        y: Int,
+        displayWidth: Int,
+        displayHeight: Int,
+        insets: OverlayInsets,
+        overlayWidth: Int,
+        overlayHeight: Int,
+        marginPx: Int = 0,
+    ): Pair<Int, Int> {
+        if (displayWidth <= 0 || displayHeight <= 0) return 0 to 0
+        val margin = sane(marginPx)
+        val width = sane(overlayWidth)
+        val height = sane(overlayHeight)
+        val minX = sane(insets.left) + margin
+        val maxX = displayWidth - sane(insets.right) - margin - width
+        val minY = sane(insets.top) + margin
+        val maxY = displayHeight - sane(insets.bottom) - margin - height
+        return (if (maxX < minX) minX else x.coerceIn(minX, maxX)) to
+            (if (maxY < minY) minY else y.coerceIn(minY, maxY))
+    }
+
+    /** Clamps a centre so a pill of the given half-extents stays in the safe area. */
+    fun clampCenterX(
+        centerX: Float,
+        displayWidth: Int,
+        insets: OverlayInsets,
+        halfWidth: Int,
+        marginPx: Int = 0,
+    ): Float {
+        if (displayWidth <= 0) return 0f
+        val margin = sane(marginPx)
+        val half = sane(halfWidth)
+        val min = (sane(insets.left) + margin + half).toFloat()
+        val max = (displayWidth - sane(insets.right) - margin - half).toFloat()
+        val safeCenter = (sane(insets.left) + displayWidth - sane(insets.right)) / 2f
+        return when {
+            !centerX.isFinite() -> safeCenter
+            max < min -> safeCenter
+            else -> centerX.coerceIn(min, max)
+        }
+    }
+
+    /** Clamps a centre so a pill of the given half-extents stays in the safe area. */
+    fun clampCenterY(
+        centerY: Float,
+        displayHeight: Int,
+        insets: OverlayInsets,
+        halfHeight: Int,
+        marginPx: Int = 0,
+    ): Float {
+        if (displayHeight <= 0) return 0f
+        val margin = sane(marginPx)
+        val half = sane(halfHeight)
+        val min = (sane(insets.top) + margin + half).toFloat()
+        val max = (displayHeight - sane(insets.bottom) - margin - half).toFloat()
+        val safeCenter = (sane(insets.top) + displayHeight - sane(insets.bottom)) / 2f
+        return when {
+            !centerY.isFinite() -> safeCenter
+            max < min -> safeCenter
+            else -> centerY.coerceIn(min, max)
+        }
+    }
+
+    fun clampCenter(
+        centerX: Float,
+        centerY: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        insets: OverlayInsets,
+        halfWidth: Int,
+        halfHeight: Int,
+        marginPx: Int = 0,
+    ): Pair<Float, Float> = clampCenterX(centerX, displayWidth, insets, halfWidth, marginPx) to
+        clampCenterY(centerY, displayHeight, insets, halfHeight, marginPx)
+
+    /** Top-left position for a centre point, clamped inside the safe area. */
+    fun positionForCenter(
+        centerX: Float,
+        centerY: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        insets: OverlayInsets,
+        overlayWidth: Int,
+        overlayHeight: Int,
+        marginPx: Int = 0,
+    ): Pair<Int, Int> {
+        val cx = if (centerX.isFinite()) centerX else displayWidth / 2f
+        val cy = if (centerY.isFinite()) centerY else displayHeight / 2f
+        return clampPosition(
+            (cx - overlayWidth / 2f).roundToInt(),
+            (cy - overlayHeight / 2f).roundToInt(),
+            displayWidth,
+            displayHeight,
+            insets,
+            overlayWidth,
+            overlayHeight,
+            marginPx,
+        )
+    }
+
+    /**
+     * Top-left position for persisted centre fractions of the full display,
+     * clamped inside the (possibly new, post-rotation) safe area.
+     */
+    fun positionForCenterFractions(
+        fractionX: Float,
+        fractionY: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        insets: OverlayInsets,
+        overlayWidth: Int,
+        overlayHeight: Int,
+        marginPx: Int = 0,
+    ): Pair<Int, Int> {
+        val fx = if (fractionX.isFinite()) fractionX.coerceIn(0f, 1f) else 0.5f
+        val fy = if (fractionY.isFinite()) fractionY.coerceIn(0f, 1f) else 0.5f
+        return positionForCenter(
+            fx * displayWidth,
+            fy * displayHeight,
+            displayWidth,
+            displayHeight,
+            insets,
+            overlayWidth,
+            overlayHeight,
+            marginPx,
+        )
+    }
+
+    /** Centre fractions of the full display for a top-left position. */
+    fun centerFractions(
+        x: Int,
+        y: Int,
+        overlayWidth: Int,
+        overlayHeight: Int,
+        displayWidth: Int,
+        displayHeight: Int,
+    ): Pair<Float, Float> {
+        if (displayWidth <= 0 || displayHeight <= 0) return 0.5f to 0.5f
+        return ((x + overlayWidth / 2f) / displayWidth) to
+            ((y + overlayHeight / 2f) / displayHeight)
+    }
+
+    /**
+     * Recomputes a valid clamped position after the display itself changed
+     * (rotation swaps width/height and moves the insets to other edges):
+     * the old position becomes centre fractions of the old display, which
+     * are then resolved against the new display and its safe area.
+     */
+    fun reclampForNewDisplay(
+        x: Int,
+        y: Int,
+        overlayWidth: Int,
+        overlayHeight: Int,
+        oldDisplayWidth: Int,
+        oldDisplayHeight: Int,
+        newDisplayWidth: Int,
+        newDisplayHeight: Int,
+        newInsets: OverlayInsets,
+        marginPx: Int = 0,
+    ): Pair<Int, Int> {
+        if (oldDisplayWidth <= 0 || oldDisplayHeight <= 0) {
+            return clampPosition(
+                x, y, newDisplayWidth, newDisplayHeight, newInsets,
+                overlayWidth, overlayHeight, marginPx,
+            )
+        }
+        val fractions = centerFractions(
+            x, y, overlayWidth, overlayHeight, oldDisplayWidth, oldDisplayHeight,
+        )
+        return positionForCenterFractions(
+            fractions.first,
+            fractions.second,
+            newDisplayWidth,
+            newDisplayHeight,
+            newInsets,
+            overlayWidth,
+            overlayHeight,
+            marginPx,
+        )
+    }
+}
+
+/** A fresh display size plus safe insets, queried at the moment of use. */
+internal data class OverlayDisplayBounds(
+    val width: Int,
+    val height: Int,
+    val insets: OverlayInsets,
+)
+
+/**
+ * Current display bounds and safe insets for an overlay window: the maximum
+ * window metrics with system-bars + display-cutout insets on API 30+, and a
+ * status-bar-only fallback below that (the launcher overlay windows this
+ * serves all ship on API 29+; only the status bar is guaranteed there).
+ * Queried fresh rather than cached, because a rotation swaps the metrics
+ * and moves the cutout/nav insets to other edges under a resting overlay.
+ */
+internal fun overlayDisplayBounds(
+    context: Context,
+    windowManager: WindowManager? = null,
+): OverlayDisplayBounds {
+    val wm = windowManager ?: runCatching {
+        context.getSystemService(WindowManager::class.java)
+    }.getOrNull()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+        try {
+            val metrics = wm.maximumWindowMetrics
+            val bounds = metrics.bounds
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                val insets = metrics.windowInsets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                return OverlayDisplayBounds(
+                    bounds.width(),
+                    bounds.height(),
+                    OverlayInsets(insets.left, insets.top, insets.right, insets.bottom),
+                )
+            }
+        } catch (error: Throwable) {
+            Log.w("CameraBubble", "maximumWindowMetrics unavailable", error)
+        }
+    }
+    val metrics = context.resources.displayMetrics
+    val statusBar = runCatching {
+        val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        if (id > 0) context.resources.getDimensionPixelSize(id) else 0
+    }.getOrDefault(0).takeIf { it > 0 }
+        ?: (24 * metrics.density).roundToInt()
+    return OverlayDisplayBounds(
+        metrics.widthPixels,
+        metrics.heightPixels,
+        OverlayInsets(top = statusBar),
+    )
+}
+
+/**
+ * Registers an application-context [ComponentCallbacks] that fires on every
+ * configuration change — including a device rotation while TapSwoop is
+ * backgrounded mid-take, where the portrait-locked activity itself never
+ * rotates. The caller unregisters with [unregisterOverlayDisplayCallbacks].
+ */
+internal fun registerOverlayDisplayCallbacks(
+    context: Context,
+    onChange: () -> Unit,
+): ComponentCallbacks {
+    val callbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) = onChange()
+
+        override fun onLowMemory() = Unit
+    }
+    context.applicationContext.registerComponentCallbacks(callbacks)
+    return callbacks
+}
+
+internal fun unregisterOverlayDisplayCallbacks(
+    context: Context,
+    callbacks: ComponentCallbacks?,
+) {
+    if (callbacks != null) {
+        runCatching { context.applicationContext.unregisterComponentCallbacks(callbacks) }
+    }
+}
+
 /**
  * Front-camera bubble: a shaped live preview shown while the recorder setup
  * is open, plus the separate camera track recorded alongside the screen.
@@ -130,6 +430,10 @@ object CameraBubble {
     private var appContext: Context? = null
     private var displayWidth = 0
     private var displayHeight = 0
+    private var displayInsets = OverlayInsets()
+    private var bubbleMarginPx = 0
+    private var displayCallbacks: ComponentCallbacks? = null
+    private var displayCallbackContext: Context? = null
 
     // Camera device and preview stream state. `characteristics` and the chosen
     // preview size are volatile because the main-thread preview transform also
@@ -316,6 +620,7 @@ object CameraBubble {
             if (!attached) return
             attached = false
         }
+        unregisterBubbleDisplayCallbacks()
         val host = container
         val wm = windowManager
         if (host != null && wm != null) {
@@ -352,14 +657,20 @@ object CameraBubble {
             val container = container ?: return@post
             val params = layoutParams ?: return@post
             val wm = windowManager ?: return@post
+            val bounds = refreshDisplayBounds(app, wm)
             val size = shapeSizePx(app)
-            // Keep the bubble's centre where it was; clamp into the display.
-            val centerX = params.x + params.width / 2
-            val centerY = params.y + params.height / 2
+            // Keep the bubble's centre where it was; clamp into the safe area.
+            val centerX = params.x + params.width / 2f
+            val centerY = params.y + params.height / 2f
             params.width = size.first
             params.height = size.second
-            params.x = clampLeft(centerX - size.first / 2, size.first)
-            params.y = clampTop(centerY - size.second / 2, size.second)
+            val clamped = OverlayBounds.positionForCenter(
+                centerX, centerY,
+                bounds.width, bounds.height, bounds.insets,
+                size.first, size.second, bubbleMarginPx,
+            )
+            params.x = clamped.first
+            params.y = clamped.second
             runCatching { wm.updateViewLayout(container, params) }
             applyOutline()
             // The stream aspect follows the shape; resize the buffer and
@@ -383,9 +694,7 @@ object CameraBubble {
             return
         }
         val wm = app.getSystemService(WindowManager::class.java) ?: return
-        val bounds = displayBounds(app, wm)
-        displayWidth = bounds.first
-        displayHeight = bounds.second
+        val bounds = refreshDisplayBounds(app, wm)
         if (displayWidth <= 0 || displayHeight <= 0) return
         shape = Shape.fromName(SettingsStore(app).preferredCameraShape())
 
@@ -395,14 +704,19 @@ object CameraBubble {
         this.appContext = app
 
         val (widthPx, heightPx) = shapeSizePx(app)
-        val marginPx = (12 * app.resources.displayMetrics.density).roundToInt()
+        // Restore by persisted centre fractions, clamped inside the safe
+        // area (below the status bar / clear of a punch-hole cutout) rather
+        // than the raw display corner, so a bubble saved near an edge in one
+        // orientation cannot resurface under the cutout in another.
         val center = SettingsStore(app).cameraCenter()
-        val centerX = (center?.first ?: 0.83f) * displayWidth
-        val centerY = (center?.second ?: 0.80f) * displayHeight
-        val left = clampLeft((centerX - widthPx / 2).roundToInt(), widthPx)
-            .coerceAtLeast(marginPx)
-        val top = clampTop((centerY - heightPx / 2).roundToInt(), heightPx)
-            .coerceAtLeast(marginPx)
+        val start = OverlayBounds.positionForCenterFractions(
+            center?.first ?: 0.83f,
+            center?.second ?: 0.80f,
+            bounds.width, bounds.height, bounds.insets,
+            widthPx, heightPx, bubbleMarginPx,
+        )
+        val left = start.first
+        val top = start.second
 
         val host = FrameLayout(app)
         host.clipToOutline = true
@@ -458,7 +772,7 @@ object CameraBubble {
             y = top
             // No SHORT_EDGES cutout mode: toggling it recreates the host
             // activity (config change), which used to detach capture hooks
-            // mid-setup. The bubble clamps inside the display bounds anyway.
+            // mid-setup. The bubble clamps inside the safe area instead.
         }
         try {
             wm.addView(host, params)
@@ -473,10 +787,89 @@ object CameraBubble {
             layoutParams = params
             attached = true
         }
+        registerBubbleDisplayCallbacks(app)
         host.post { applyOutline(); applyPreviewTransform() }
     }
 
+    /**
+     * Re-clamps the bubble after a display/configuration change (rotation
+     * swaps the bounds and moves the cutout/bar insets to other edges).
+     * Called from the application-context callbacks registered while the
+     * bubble is attached — which fire even while TapSwoop is backgrounded —
+     * and from `MainActivity.onConfigurationChanged`. Idempotent: a second
+     * call recomputes fractions from the already-updated bounds.
+     */
+    fun refreshForDisplayChange() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            reclampForDisplayChange()
+        } else {
+            mainHandler.post { reclampForDisplayChange() }
+        }
+    }
+
+    private fun reclampForDisplayChange() {
+        val app = appContext ?: return
+        val wm = windowManager ?: return
+        val host = container ?: return
+        val params = layoutParams ?: return
+        if (!attached || params.width <= 0 || params.height <= 0) return
+        val oldWidth = displayWidth
+        val oldHeight = displayHeight
+        val bounds = refreshDisplayBounds(app, wm)
+        if (bounds.width <= 0 || bounds.height <= 0) return
+        val clamped = OverlayBounds.reclampForNewDisplay(
+            params.x, params.y, params.width, params.height,
+            oldWidth, oldHeight,
+            bounds.width, bounds.height, bounds.insets,
+            bubbleMarginPx,
+        )
+        if (clamped.first != params.x || clamped.second != params.y) {
+            params.x = clamped.first
+            params.y = clamped.second
+            runCatching { wm.updateViewLayout(host, params) }
+        }
+        appliedTexture = null
+        applyPreviewTransform()
+    }
+
+    private fun registerBubbleDisplayCallbacks(app: Context) {
+        if (displayCallbacks != null) return
+        displayCallbackContext = app
+        displayCallbacks = registerOverlayDisplayCallbacks(app) {
+            refreshForDisplayChange()
+        }
+    }
+
+    private fun unregisterBubbleDisplayCallbacks() {
+        val context = displayCallbackContext ?: appContext
+        if (context != null) {
+            unregisterOverlayDisplayCallbacks(context, displayCallbacks)
+        }
+        displayCallbacks = null
+        displayCallbackContext = null
+    }
+
+    /** Fresh bounds + insets, cached for drag math and rotation reclamps. */
+    private fun refreshDisplayBounds(
+        context: Context,
+        wm: WindowManager,
+    ): OverlayDisplayBounds {
+        val bounds = overlayDisplayBounds(context, wm)
+        displayWidth = bounds.width
+        displayHeight = bounds.height
+        displayInsets = bounds.insets
+        bubbleMarginPx = (12 * context.resources.displayMetrics.density).roundToInt()
+        return bounds
+    }
+
+    private fun clampBubblePosition(x: Int, y: Int, widthPx: Int, heightPx: Int): Pair<Int, Int> =
+        OverlayBounds.clampPosition(
+            x, y, displayWidth, displayHeight, displayInsets,
+            widthPx, heightPx, bubbleMarginPx,
+        )
+
     private fun stopInternal() {
+        unregisterBubbleDisplayCallbacks()
         synchronized(lock) {
             if (!attached && device == null && thread == null && !trackActive) return
             attached = false
@@ -511,6 +904,22 @@ object CameraBubble {
             val params = layoutParams ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // Refresh once per gesture: a rotation since the last
+                    // touch must not leave the drag clamping against the
+                    // previous orientation's bounds and insets.
+                    windowManager?.let { wm ->
+                        val bounds = refreshDisplayBounds(app, wm)
+                        if (bounds.width > 0 && bounds.height > 0) {
+                            val clamped = clampBubblePosition(
+                                params.x, params.y, params.width, params.height,
+                            )
+                            if (clamped.first != params.x || clamped.second != params.y) {
+                                params.x = clamped.first
+                                params.y = clamped.second
+                                runCatching { wm.updateViewLayout(host, params) }
+                            }
+                        }
+                    }
                     startRawX = event.rawX
                     startRawY = event.rawY
                     startX = params.x
@@ -524,18 +933,24 @@ object CameraBubble {
                     if (!dragging && hypot(dx, dy) > 12f) dragging = true
                     if (dragging) {
                         val wm = windowManager ?: return@setOnTouchListener true
-                        params.x = clampLeft(startX + dx.roundToInt(), params.width)
-                        params.y = clampTop(startY + dy.roundToInt(), params.height)
+                        val clamped = clampBubblePosition(
+                            startX + dx.roundToInt(),
+                            startY + dy.roundToInt(),
+                            params.width, params.height,
+                        )
+                        params.x = clamped.first
+                        params.y = clamped.second
                         runCatching { wm.updateViewLayout(host, params) }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragging && displayWidth > 0 && displayHeight > 0) {
-                        SettingsStore(app).setCameraCenter(
-                            (params.x + params.width / 2f) / displayWidth,
-                            (params.y + params.height / 2f) / displayHeight,
+                        val fractions = OverlayBounds.centerFractions(
+                            params.x, params.y, params.width, params.height,
+                            displayWidth, displayHeight,
                         )
+                        SettingsStore(app).setCameraCenter(fractions.first, fractions.second)
                     }
                     dragging = false
                     true
@@ -549,31 +964,6 @@ object CameraBubble {
         val density = context.resources.displayMetrics.density
         return (shape.widthDp * density).roundToInt() to
             (shape.heightDp * density).roundToInt()
-    }
-
-    private fun clampLeft(left: Int, widthPx: Int): Int {
-        val maxLeft = (displayWidth - widthPx).coerceAtLeast(0)
-        return left.coerceIn(0, maxLeft)
-    }
-
-    private fun clampTop(top: Int, heightPx: Int): Int {
-        val maxTop = (displayHeight - heightPx).coerceAtLeast(0)
-        return top.coerceIn(0, maxTop)
-    }
-
-    private fun displayBounds(context: Context, wm: WindowManager): Pair<Int, Int> {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm.maximumWindowMetrics.bounds
-                if (bounds.width() > 0 && bounds.height() > 0) {
-                    return bounds.width() to bounds.height()
-                }
-            }
-        } catch (error: Throwable) {
-            Log.w(TAG, "maximumWindowMetrics unavailable", error)
-        }
-        val metrics = context.resources.displayMetrics
-        return metrics.widthPixels to metrics.heightPixels
     }
 
     /** Main-thread entry point for [applyPreviewTransformNow]. */
