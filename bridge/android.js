@@ -140,7 +140,15 @@
 			"[role='dialog'], [data-slot='dialog'], .aspect-ratio-picker__body",
 		);
 		if (dialog) {
-			backEscape(dialog);
+			// Dispatch on a descendant so `.contents`'s `onKeyDownCapture`
+			// handler (popover.tsx) and React Aria's wrapper handler fire;
+			// Escape on the outer dialog element itself can miss both.
+			var escapeTarget = document.activeElement &&
+				dialog.contains(document.activeElement) &&
+				document.activeElement !== dialog
+				? document.activeElement
+				: backFirstVisible(dialog, "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])") || dialog;
+			backEscape(escapeTarget);
 			return true;
 		}
 		// Settings and the library drawer attach `data-cut-overlay` to the

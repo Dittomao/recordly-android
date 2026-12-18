@@ -735,6 +735,123 @@ class ProjectStore(
         }
     }
 
+    /**
+     * Deletes old files in [directories] that nothing references any more:
+     * joined-import scratch (`.recordly-media/`) whose project was never saved
+     * or was deleted, and imported wallpapers no project or preference uses.
+     *
+     * Safety invariants, all evaluated while holding this store's monitor so a
+     * concurrent save/trash cannot interleave between the reference scan and a
+     * deletion:
+     * - a file survives when any surviving project references it (see
+     *   [referencedMediaCanonicalPaths]) or when [extraProtected] — re-queried
+     *   here, inside the monitor — lists it (the bridge's pending imports, open
+     *   video and editor preferences);
+     * - a file survives when it (or its `.cursor.json` sidecar group) was
+     *   modified within [minAgeMs] of [nowMs], so an import or wallpaper upload
+     *   still being handed to the renderer is never touched;
+     * - an import output and its sidecar are judged as one group, because the
+     *   sidecar is never itself a project reference;
+     * - only regular files directly inside a directory confined to the media
+     *   root are candidates — subdirectories are never recursed into.
+     *
+     * Fails closed: if any project cannot be read, its references are unknown
+     * and nothing is deleted at all.
+     *
+     * @return the number of files deleted.
+     */
+    @Synchronized
+    fun sweepOrphanMedia(
+        directories: List<File>,
+        extraProtected: () -> Set<String>,
+        minAgeMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        val referenced = referencedMediaCanonicalPaths()
+        if (referenced == null) {
+            Log.w(TAG, "orphan media sweep skipped: a library project could not be read")
+            return 0
+        }
+        val mediaRoot = runCatching { media.ownedFile("").canonicalFile }.getOrNull() ?: return 0
+        val protectedPaths = referenced + extraProtected().mapNotNull { raw ->
+            runCatching { File(raw).canonicalPath }.getOrNull()
+        }
+
+        var deleted = 0
+        for (directory in directories) {
+            val dir = runCatching { directory.canonicalFile }.getOrNull() ?: continue
+            if (!dir.path.startsWith(mediaRoot.path + File.separator) || !dir.isDirectory) continue
+            val files = dir.listFiles()?.filter { it.isFile } ?: continue
+            val groups = files.groupBy { it.name.removeSuffix(CURSOR_SIDECAR_SUFFIX) }
+            for ((mainName, group) in groups) {
+                val mainPath = runCatching { File(dir, mainName).canonicalPath }.getOrNull()
+                    ?: continue
+                val groupPaths = group.mapNotNull { file ->
+                    runCatching { file.canonicalPath }.getOrNull()
+                }
+                if (mainPath in protectedPaths || groupPaths.any { it in protectedPaths }) continue
+                val newest = group.maxOfOrNull { it.lastModified() } ?: continue
+                if (newest <= 0L || nowMs - newest < minAgeMs) continue
+                for (file in group) {
+                    if (file.delete()) {
+                        deleted++
+                    } else {
+                        Log.w(TAG, "could not delete orphan media ${file.path}")
+                    }
+                }
+            }
+        }
+        return deleted
+    }
+
+    /**
+     * Canonical paths of every media file any surviving project references, or
+     * `null` when a project cannot be read — callers must treat `null` as
+     * "references unknown" and delete nothing.
+     *
+     * Unlike [collectSourcePaths] this keeps references of any extension: an
+     * imported wallpaper may be an `.avi`, which the playback-oriented
+     * [SOURCE_MEDIA] walk would miss and the sweep would then delete live.
+     * Resolution itself is the same [resolveProjectMedia], confined to the
+     * media root.
+     */
+    private fun referencedMediaCanonicalPaths(): Set<String>? {
+        val documents = mutableListOf<JSONObject>()
+        for (file in projectFiles()) {
+            documents += readBody(file) ?: return null
+        }
+        // A crash between AtomicFile writes can leave only the `.bak` shadow of
+        // a project whose main file is gone; it still references media, so it
+        // counts as surviving for protection purposes.
+        val backups = root.listFiles { file ->
+            file.isFile && file.name.endsWith(BODY_SUFFIX + ".bak")
+        } ?: emptyArray()
+        for (backup in backups) {
+            val main = File(backup.path.removeSuffix(".bak"))
+            if (main.isFile) continue
+            documents += readBody(main) ?: return null
+        }
+        val paths = mutableSetOf<String>()
+        for (document in documents) collectReferencedMedia(document, paths)
+        return paths
+    }
+
+    private fun collectReferencedMedia(value: Any?, into: MutableSet<String>) {
+        when (value) {
+            is String -> {
+                val file = resolveProjectMedia(value.trim()) ?: return
+                runCatching { file.canonicalPath }.getOrNull()?.let(into::add)
+            }
+            is JSONArray -> for (index in 0 until value.length()) {
+                collectReferencedMedia(value.opt(index), into)
+            }
+            is JSONObject -> {
+                val keys = value.keys()
+                while (keys.hasNext()) collectReferencedMedia(value.opt(keys.next()), into)
+            }
+        }
+    }
+
     private fun projectFiles(): List<File> =
         (root.listFiles() ?: emptyArray())
             .filter { it.isFile && it.name.endsWith(BODY_SUFFIX) }

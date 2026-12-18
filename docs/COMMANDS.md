@@ -169,10 +169,18 @@ need the emulator or a device.
 
 `verify-autozoom` supports both the floating setup and the fallback HUD.
 For the fallback HUD notification flow in `verify-capture`, deny the overlay
-appop:
+appop. On Android 16/API 37+ both package and UID mode must be set:
 
 ```powershell
+node dev/adb.mjs shell appops set --uid app.tapswoop.android.debug SYSTEM_ALERT_WINDOW deny
 node dev/adb.mjs shell appops set app.tapswoop.android.debug SYSTEM_ALERT_WINDOW deny
+```
+
+Restore both to `allow` afterward:
+
+```powershell
+node dev/adb.mjs shell appops set --uid app.tapswoop.android.debug SYSTEM_ALERT_WINDOW allow
+node dev/adb.mjs shell appops set app.tapswoop.android.debug SYSTEM_ALERT_WINDOW allow
 ```
 
 The interruption verifier also needs the [standalone probe APK](../dev/systemui-repro/)

@@ -1,5 +1,5 @@
 diff --git a/electron/electron-env.d.ts b/electron/electron-env.d.ts
-index 0f4b05d..e5d8ad5 100644
+index 0f4b05dd..e5d8ad55 100644
 --- a/electron/electron-env.d.ts
 +++ b/electron/electron-env.d.ts
 @@ -327,6 +327,7 @@ interface Window {
@@ -29,7 +29,7 @@ index 0f4b05d..e5d8ad5 100644
  			error?: string;
  		}>;
 diff --git a/index.html b/index.html
-index 1f02827..647d1b5 100644
+index 1f028274..647d1b5e 100644
 --- a/index.html
 +++ b/index.html
 @@ -3,13 +3,25 @@
@@ -61,7 +61,7 @@ index 1f02827..647d1b5 100644
        try {
          window.electronAPI?.getWindowChrome?.().then((chrome) => {
 diff --git a/package-lock.json b/package-lock.json
-index 37ad9c3..80a8845 100644
+index 37ad9c3e..80a8845d 100644
 --- a/package-lock.json
 +++ b/package-lock.json
 @@ -16,7 +16,9 @@
@@ -139,7 +139,7 @@ index 37ad9c3..80a8845 100644
  		},
  		"node_modules/mp4box": {
 diff --git a/package.json b/package.json
-index e273ebc..de7677f 100644
+index e273ebc0..de7677fe 100644
 --- a/package.json
 +++ b/package.json
 @@ -63,7 +63,9 @@
@@ -154,7 +154,7 @@ index e273ebc..de7677f 100644
  		"uiohook-napi": "^1.5.4"
 diff --git a/recorder.html b/recorder.html
 new file mode 100644
-index 0000000..d7c31c5
+index 00000000..d7c31c5a
 --- /dev/null
 +++ b/recorder.html
 @@ -0,0 +1,18 @@
@@ -177,7 +177,7 @@ index 0000000..d7c31c5
 +	</body>
 +</html>
 diff --git a/src/App.tsx b/src/App.tsx
-index d24af90..4c910bd 100644
+index d24af90e..4c910bd6 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -5,6 +5,7 @@ import { EditorLoadingSkeleton } from "./components/video-editor/layout/EditorLo
@@ -189,7 +189,7 @@ index d24af90..4c910bd 100644
  const HudWindow = lazy(() => import("./components/launch/HudWindow"));
  const SourceSelector = lazy(() =>
 diff --git a/src/components/auth/AccountSettings.tsx b/src/components/auth/AccountSettings.tsx
-index 62c6a8f..679996f 100644
+index 62c6a8f1..679996f3 100644
 --- a/src/components/auth/AccountSettings.tsx
 +++ b/src/components/auth/AccountSettings.tsx
 @@ -19,6 +19,7 @@ import {
@@ -302,7 +302,7 @@ index 62c6a8f..679996f 100644
  			)}
 diff --git a/src/components/auth/OneTimeCode.css b/src/components/auth/OneTimeCode.css
 new file mode 100644
-index 0000000..773d5f9
+index 00000000..773d5f9f
 --- /dev/null
 +++ b/src/components/auth/OneTimeCode.css
 @@ -0,0 +1,187 @@
@@ -495,7 +495,7 @@ index 0000000..773d5f9
 +}
 diff --git a/src/components/auth/OneTimeCode.tsx b/src/components/auth/OneTimeCode.tsx
 new file mode 100644
-index 0000000..1131c24
+index 00000000..1131c248
 --- /dev/null
 +++ b/src/components/auth/OneTimeCode.tsx
 @@ -0,0 +1,503 @@
@@ -1003,7 +1003,7 @@ index 0000000..1131c24
 +  );
 +}
 diff --git a/src/components/auth/RecordingPermissionsSettings.tsx b/src/components/auth/RecordingPermissionsSettings.tsx
-index a1620b0..5cdc2b2 100644
+index a1620b05..5cdc2b21 100644
 --- a/src/components/auth/RecordingPermissionsSettings.tsx
 +++ b/src/components/auth/RecordingPermissionsSettings.tsx
 @@ -4,10 +4,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
@@ -1148,7 +1148,7 @@ index a1620b0..5cdc2b2 100644
  											) : null}
  											{statusLabel(id, status)}
 diff --git a/src/components/auth/RecordlyAccountMenu.tsx b/src/components/auth/RecordlyAccountMenu.tsx
-index 67be43f..3bdfb93 100644
+index 67be43f1..3bdfb93b 100644
 --- a/src/components/auth/RecordlyAccountMenu.tsx
 +++ b/src/components/auth/RecordlyAccountMenu.tsx
 @@ -2,8 +2,10 @@ import { ChatWarning } from "@/components/ui/icons";
@@ -1615,7 +1615,7 @@ index 67be43f..3bdfb93 100644
  				hideTrigger
  				open={feedbackOpen}
 diff --git a/src/components/auth/RecordlySignInDialog.tsx b/src/components/auth/RecordlySignInDialog.tsx
-index 09b6b2d..c5d690e 100644
+index 09b6b2d3..c5d690e0 100644
 --- a/src/components/auth/RecordlySignInDialog.tsx
 +++ b/src/components/auth/RecordlySignInDialog.tsx
 @@ -7,6 +7,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
@@ -2225,7 +2225,7 @@ index 09b6b2d..c5d690e 100644
  								/>
  							)
 diff --git a/src/components/auth/RecordlySignInFields.tsx b/src/components/auth/RecordlySignInFields.tsx
-index 915b02b..ae12082 100644
+index 915b02b8..ae120821 100644
 --- a/src/components/auth/RecordlySignInFields.tsx
 +++ b/src/components/auth/RecordlySignInFields.tsx
 @@ -3,15 +3,14 @@ import {
@@ -2661,7 +2661,7 @@ index 915b02b..ae12082 100644
  							</p>
 diff --git a/src/components/auth/TapSwoopGoogleSignIn.css b/src/components/auth/TapSwoopGoogleSignIn.css
 new file mode 100644
-index 0000000..6209911
+index 00000000..62099118
 --- /dev/null
 +++ b/src/components/auth/TapSwoopGoogleSignIn.css
 @@ -0,0 +1,126 @@
@@ -2793,7 +2793,7 @@ index 0000000..6209911
 +}
 diff --git a/src/components/auth/TapSwoopGoogleSignIn.test.tsx b/src/components/auth/TapSwoopGoogleSignIn.test.tsx
 new file mode 100644
-index 0000000..2278653
+index 00000000..2278653d
 --- /dev/null
 +++ b/src/components/auth/TapSwoopGoogleSignIn.test.tsx
 @@ -0,0 +1,94 @@
@@ -2893,7 +2893,7 @@ index 0000000..2278653
 +});
 diff --git a/src/components/auth/TapSwoopGoogleSignIn.tsx b/src/components/auth/TapSwoopGoogleSignIn.tsx
 new file mode 100644
-index 0000000..e0a47b8
+index 00000000..e0a47b83
 --- /dev/null
 +++ b/src/components/auth/TapSwoopGoogleSignIn.tsx
 @@ -0,0 +1,92 @@
@@ -2990,7 +2990,7 @@ index 0000000..e0a47b8
 +	);
 +}
 diff --git a/src/components/auth/useRecordlyAuth.ts b/src/components/auth/useRecordlyAuth.ts
-index 4e6b246..7517f85 100644
+index 4e6b246a..7517f85a 100644
 --- a/src/components/auth/useRecordlyAuth.ts
 +++ b/src/components/auth/useRecordlyAuth.ts
 @@ -1,6 +1,14 @@
@@ -3058,7 +3058,7 @@ index 4e6b246..7517f85 100644
  		callbackVersion,
  	};
 diff --git a/src/components/billing/AccountPlanCard.tsx b/src/components/billing/AccountPlanCard.tsx
-index 6332dc0..0256e59 100644
+index 6332dc05..0256e596 100644
 --- a/src/components/billing/AccountPlanCard.tsx
 +++ b/src/components/billing/AccountPlanCard.tsx
 @@ -3,7 +3,6 @@ import { ErrorReportButton } from "@/components/feedback/ErrorReportButton";
@@ -3101,7 +3101,7 @@ index 6332dc0..0256e59 100644
  					size="sm"
  					variant="ghost"
 diff --git a/src/components/feedback/AppErrorBoundary.tsx b/src/components/feedback/AppErrorBoundary.tsx
-index 99155dc..9a5d95f 100644
+index 99155dce..9a5d95fe 100644
 --- a/src/components/feedback/AppErrorBoundary.tsx
 +++ b/src/components/feedback/AppErrorBoundary.tsx
 @@ -1,5 +1,8 @@
@@ -3155,7 +3155,7 @@ index 99155dc..9a5d95f 100644
  					</div>
  					<details className="mt-4 text-xs text-muted-foreground">
 diff --git a/src/components/feedback/FeedbackDialog.module.css b/src/components/feedback/FeedbackDialog.module.css
-index d2d2af4..360fb19 100644
+index d2d2af41..360fb199 100644
 --- a/src/components/feedback/FeedbackDialog.module.css
 +++ b/src/components/feedback/FeedbackDialog.module.css
 @@ -1,14 +1,31 @@
@@ -3452,7 +3452,7 @@ index d2d2af4..360fb19 100644
  	}
  }
 diff --git a/src/components/feedback/FeedbackDialog.tsx b/src/components/feedback/FeedbackDialog.tsx
-index a27f9ab..70e9a53 100644
+index a27f9ab3..70e9a537 100644
 --- a/src/components/feedback/FeedbackDialog.tsx
 +++ b/src/components/feedback/FeedbackDialog.tsx
 @@ -1,19 +1,14 @@
@@ -3762,7 +3762,7 @@ index a27f9ab..70e9a53 100644
  	);
  }
 diff --git a/src/components/feedback/FeedbackLinks.tsx b/src/components/feedback/FeedbackLinks.tsx
-index 6ccb736..0e5de5b 100644
+index 6ccb7367..0e5de5b6 100644
 --- a/src/components/feedback/FeedbackLinks.tsx
 +++ b/src/components/feedback/FeedbackLinks.tsx
 @@ -1,4 +1,4 @@
@@ -3804,7 +3804,7 @@ index 6ccb736..0e5de5b 100644
  									type="button"
 diff --git a/src/components/launch/RecorderSetup.css b/src/components/launch/RecorderSetup.css
 new file mode 100644
-index 0000000..b861ad5
+index 00000000..b861ad58
 --- /dev/null
 +++ b/src/components/launch/RecorderSetup.css
 @@ -0,0 +1,276 @@
@@ -4086,7 +4086,7 @@ index 0000000..b861ad5
 +}
 diff --git a/src/components/launch/RecorderSetup.tsx b/src/components/launch/RecorderSetup.tsx
 new file mode 100644
-index 0000000..ab194c9
+index 00000000..ab194c94
 --- /dev/null
 +++ b/src/components/launch/RecorderSetup.tsx
 @@ -0,0 +1,589 @@
@@ -4681,7 +4681,7 @@ index 0000000..ab194c9
 +createRoot(document.getElementById("root")!).render(<RecorderSetup />);
 diff --git a/src/components/launch/sileo/LICENSE b/src/components/launch/sileo/LICENSE
 new file mode 100644
-index 0000000..5d25ec3
+index 00000000..5d25ec30
 --- /dev/null
 +++ b/src/components/launch/sileo/LICENSE
 @@ -0,0 +1,21 @@
@@ -4708,7 +4708,7 @@ index 0000000..5d25ec3
 +SOFTWARE.
 diff --git a/src/components/launch/sileo/README.md b/src/components/launch/sileo/README.md
 new file mode 100644
-index 0000000..b0129cf
+index 00000000..b0129cf0
 --- /dev/null
 +++ b/src/components/launch/sileo/README.md
 @@ -0,0 +1,27 @@
@@ -4741,7 +4741,7 @@ index 0000000..b0129cf
 +MIT license notice: see `LICENSE`.
 diff --git a/src/components/launch/sileo/constants.ts b/src/components/launch/sileo/constants.ts
 new file mode 100644
-index 0000000..0368ab3
+index 00000000..0368ab35
 --- /dev/null
 +++ b/src/components/launch/sileo/constants.ts
 @@ -0,0 +1,29 @@
@@ -4776,7 +4776,7 @@ index 0000000..0368ab3
 +export const HEADER_EXIT_MS = DURATION_MS * 0.7;
 diff --git a/src/components/launch/sileo/icons.tsx b/src/components/launch/sileo/icons.tsx
 new file mode 100644
-index 0000000..0ea23b0
+index 00000000..0ea23b08
 --- /dev/null
 +++ b/src/components/launch/sileo/icons.tsx
 @@ -0,0 +1,68 @@
@@ -4850,7 +4850,7 @@ index 0000000..0ea23b0
 +);
 diff --git a/src/components/launch/sileo/sileo.tsx b/src/components/launch/sileo/sileo.tsx
 new file mode 100644
-index 0000000..3e34abd
+index 00000000..3e34abdc
 --- /dev/null
 +++ b/src/components/launch/sileo/sileo.tsx
 @@ -0,0 +1,712 @@
@@ -5568,7 +5568,7 @@ index 0000000..3e34abd
 +});
 diff --git a/src/components/launch/sileo/styles.css b/src/components/launch/sileo/styles.css
 new file mode 100644
-index 0000000..885c09a
+index 00000000..885c09a3
 --- /dev/null
 +++ b/src/components/launch/sileo/styles.css
 @@ -0,0 +1,449 @@
@@ -6023,7 +6023,7 @@ index 0000000..885c09a
 +}
 diff --git a/src/components/launch/sileo/types.ts b/src/components/launch/sileo/types.ts
 new file mode 100644
-index 0000000..38200ff
+index 00000000..38200ff7
 --- /dev/null
 +++ b/src/components/launch/sileo/types.ts
 @@ -0,0 +1,40 @@
@@ -6069,7 +6069,7 @@ index 0000000..38200ff
 +}
 diff --git a/src/components/liquid-glass/dom-snapshot.ts b/src/components/liquid-glass/dom-snapshot.ts
 new file mode 100644
-index 0000000..68d03d6
+index 00000000..68d03d67
 --- /dev/null
 +++ b/src/components/liquid-glass/dom-snapshot.ts
 @@ -0,0 +1,1015 @@
@@ -7090,7 +7090,7 @@ index 0000000..68d03d6
 +}
 diff --git a/src/components/liquid-glass/engine.ts b/src/components/liquid-glass/engine.ts
 new file mode 100644
-index 0000000..c2ce33a
+index 00000000..c2ce33a4
 --- /dev/null
 +++ b/src/components/liquid-glass/engine.ts
 @@ -0,0 +1,3585 @@
@@ -10681,7 +10681,7 @@ index 0000000..c2ce33a
 +}
 diff --git a/src/components/liquid-glass/glass-action-button.tsx b/src/components/liquid-glass/glass-action-button.tsx
 new file mode 100644
-index 0000000..60b5ab2
+index 00000000..60b5ab27
 --- /dev/null
 +++ b/src/components/liquid-glass/glass-action-button.tsx
 @@ -0,0 +1,354 @@
@@ -11041,7 +11041,7 @@ index 0000000..60b5ab2
 +export default GlassActionButton
 diff --git a/src/components/liquid-glass/glass-gather.ts b/src/components/liquid-glass/glass-gather.ts
 new file mode 100644
-index 0000000..ac5262b
+index 00000000..ac5262ba
 --- /dev/null
 +++ b/src/components/liquid-glass/glass-gather.ts
 @@ -0,0 +1,616 @@
@@ -11663,7 +11663,7 @@ index 0000000..ac5262b
 +}
 diff --git a/src/components/liquid-glass/glass-layer.tsx b/src/components/liquid-glass/glass-layer.tsx
 new file mode 100644
-index 0000000..649c118
+index 00000000..649c1187
 --- /dev/null
 +++ b/src/components/liquid-glass/glass-layer.tsx
 @@ -0,0 +1,1338 @@
@@ -13007,7 +13007,7 @@ index 0000000..649c118
 +export default GlassLayer
 diff --git a/src/components/liquid-glass/glass-sweep.ts b/src/components/liquid-glass/glass-sweep.ts
 new file mode 100644
-index 0000000..769c2fd
+index 00000000..769c2fdb
 --- /dev/null
 +++ b/src/components/liquid-glass/glass-sweep.ts
 @@ -0,0 +1,1685 @@
@@ -14698,7 +14698,7 @@ index 0000000..769c2fd
 +}
 diff --git a/src/components/liquid-glass/glass-wave-model.ts b/src/components/liquid-glass/glass-wave-model.ts
 new file mode 100644
-index 0000000..c67260b
+index 00000000..c67260b6
 --- /dev/null
 +++ b/src/components/liquid-glass/glass-wave-model.ts
 @@ -0,0 +1,770 @@
@@ -15474,7 +15474,7 @@ index 0000000..c67260b
 +}
 diff --git a/src/components/liquid-glass/glass-wave-renderer.ts b/src/components/liquid-glass/glass-wave-renderer.ts
 new file mode 100644
-index 0000000..5a1dbbc
+index 00000000..5a1dbbc6
 --- /dev/null
 +++ b/src/components/liquid-glass/glass-wave-renderer.ts
 @@ -0,0 +1,963 @@
@@ -16443,7 +16443,7 @@ index 0000000..5a1dbbc
 +}
 diff --git a/src/components/ui/Assignees.tsx b/src/components/ui/Assignees.tsx
 new file mode 100644
-index 0000000..663f953
+index 00000000..663f953d
 --- /dev/null
 +++ b/src/components/ui/Assignees.tsx
 @@ -0,0 +1,428 @@
@@ -16877,7 +16877,7 @@ index 0000000..663f953
 +}
 diff --git a/src/components/ui/CutRoomRecordButton.css b/src/components/ui/CutRoomRecordButton.css
 new file mode 100644
-index 0000000..5bf8a30
+index 00000000..5bf8a30c
 --- /dev/null
 +++ b/src/components/ui/CutRoomRecordButton.css
 @@ -0,0 +1,93 @@
@@ -16976,7 +16976,7 @@ index 0000000..5bf8a30
 +}
 diff --git a/src/components/ui/CutRoomRecordButton.tsx b/src/components/ui/CutRoomRecordButton.tsx
 new file mode 100644
-index 0000000..75cf7a8
+index 00000000..75cf7a86
 --- /dev/null
 +++ b/src/components/ui/CutRoomRecordButton.tsx
 @@ -0,0 +1,81 @@
@@ -17063,7 +17063,7 @@ index 0000000..75cf7a8
 +}
 diff --git a/src/components/ui/LiquidToggle.css b/src/components/ui/LiquidToggle.css
 new file mode 100644
-index 0000000..8870c81
+index 00000000..8870c815
 --- /dev/null
 +++ b/src/components/ui/LiquidToggle.css
 @@ -0,0 +1,76 @@
@@ -17145,7 +17145,7 @@ index 0000000..8870c81
 +}
 diff --git a/src/components/ui/LiquidToggle.tsx b/src/components/ui/LiquidToggle.tsx
 new file mode 100644
-index 0000000..8953dfb
+index 00000000..8953dfb0
 --- /dev/null
 +++ b/src/components/ui/LiquidToggle.tsx
 @@ -0,0 +1,213 @@
@@ -17363,7 +17363,7 @@ index 0000000..8953dfb
 +	);
 +}
 diff --git a/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx b/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx
-index 1561418..ac10e49 100644
+index 1561418f..ac10e49c 100644
 --- a/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx
 +++ b/src/components/video-editor/ExportSettingsMenu.simplification.test.tsx
 @@ -23,6 +23,9 @@ it.each(["mp4", "gif"] as const)("shows %s frame rate in the main export setting
@@ -17377,7 +17377,7 @@ index 1561418..ac10e49 100644
  	expect(basic).not.toContain("NVIDIA CUDA");
  	if (format === "mp4") {
 diff --git a/src/components/video-editor/ExportSettingsMenu.tsx b/src/components/video-editor/ExportSettingsMenu.tsx
-index 58d2d56..d6e1b01 100644
+index 58d2d56c..d6e1b01e 100644
 --- a/src/components/video-editor/ExportSettingsMenu.tsx
 +++ b/src/components/video-editor/ExportSettingsMenu.tsx
 @@ -1,9 +1,9 @@
@@ -17588,7 +17588,7 @@ index 58d2d56..d6e1b01 100644
  			)}
  		</Card>
 diff --git a/src/components/video-editor/SettingsPanel.tsx b/src/components/video-editor/SettingsPanel.tsx
-index bc2a540..3bb1133 100644
+index bc2a5404..3bb1133d 100644
 --- a/src/components/video-editor/SettingsPanel.tsx
 +++ b/src/components/video-editor/SettingsPanel.tsx
 @@ -1,5 +1,5 @@
@@ -17656,7 +17656,7 @@ index bc2a540..3bb1133 100644
  				);
  			default:
 diff --git a/src/components/video-editor/SettingsSections.tsx b/src/components/video-editor/SettingsSections.tsx
-index 117af10..049b9bf 100644
+index 117af100..049b9bf7 100644
 --- a/src/components/video-editor/SettingsSections.tsx
 +++ b/src/components/video-editor/SettingsSections.tsx
 @@ -1,6 +1,7 @@
@@ -17753,7 +17753,7 @@ index 117af10..049b9bf 100644
  		<div hidden={!visible} className="settings-category space-y-6">
  			{children}
 diff --git a/src/components/video-editor/clipSplit.ts b/src/components/video-editor/clipSplit.ts
-index 1ff2ebb..378bd65 100644
+index 1ff2ebb6..378bd655 100644
 --- a/src/components/video-editor/clipSplit.ts
 +++ b/src/components/video-editor/clipSplit.ts
 @@ -6,6 +6,12 @@ export interface ClipSplitPlan {
@@ -17785,7 +17785,7 @@ index 1ff2ebb..378bd65 100644
  	}
 diff --git a/src/components/video-editor/dashboard/CutRoomBottomNav.tsx b/src/components/video-editor/dashboard/CutRoomBottomNav.tsx
 new file mode 100644
-index 0000000..77a2dcb
+index 00000000..77a2dcbf
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/CutRoomBottomNav.tsx
 @@ -0,0 +1,62 @@
@@ -17853,7 +17853,7 @@ index 0000000..77a2dcb
 +}
 diff --git a/src/components/video-editor/dashboard/CutRoomLibrary.tsx b/src/components/video-editor/dashboard/CutRoomLibrary.tsx
 new file mode 100644
-index 0000000..df22166
+index 00000000..df22166b
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/CutRoomLibrary.tsx
 @@ -0,0 +1,200 @@
@@ -18059,7 +18059,7 @@ index 0000000..df22166
 +}
 diff --git a/src/components/video-editor/dashboard/Dashboard.mobile.css b/src/components/video-editor/dashboard/Dashboard.mobile.css
 new file mode 100644
-index 0000000..b9880b6
+index 00000000..b9880b60
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/Dashboard.mobile.css
 @@ -0,0 +1,69 @@
@@ -18133,7 +18133,7 @@ index 0000000..b9880b6
 +	}
 +}
 diff --git a/src/components/video-editor/dashboard/Dashboard.tsx b/src/components/video-editor/dashboard/Dashboard.tsx
-index 682d99f..036535c 100644
+index 682d99ff..036535c6 100644
 --- a/src/components/video-editor/dashboard/Dashboard.tsx
 +++ b/src/components/video-editor/dashboard/Dashboard.tsx
 @@ -1,57 +1,194 @@
@@ -18530,7 +18530,7 @@ index 682d99f..036535c 100644
  		</>
  	);
 diff --git a/src/components/video-editor/dashboard/DashboardFilters.tsx b/src/components/video-editor/dashboard/DashboardFilters.tsx
-index 6fcdda4..7c49633 100644
+index 6fcdda40..7c496338 100644
 --- a/src/components/video-editor/dashboard/DashboardFilters.tsx
 +++ b/src/components/video-editor/dashboard/DashboardFilters.tsx
 @@ -219,7 +219,10 @@ export function DashboardFilters({
@@ -18554,7 +18554,7 @@ index 6fcdda4..7c49633 100644
  							setSelecting(false);
  							setSelected([]);
 diff --git a/src/components/video-editor/dashboard/DashboardGrid.tsx b/src/components/video-editor/dashboard/DashboardGrid.tsx
-index f357527..b4c1b87 100644
+index f3575278..b4c1b87c 100644
 --- a/src/components/video-editor/dashboard/DashboardGrid.tsx
 +++ b/src/components/video-editor/dashboard/DashboardGrid.tsx
 @@ -59,6 +59,7 @@ export function DashboardGrid({
@@ -18663,7 +18663,7 @@ index f357527..b4c1b87 100644
  			</main>
  		</>
 diff --git a/src/components/video-editor/dashboard/DashboardLibraryActions.tsx b/src/components/video-editor/dashboard/DashboardLibraryActions.tsx
-index dd98b4c..d57b51a 100644
+index dd98b4c7..d57b51aa 100644
 --- a/src/components/video-editor/dashboard/DashboardLibraryActions.tsx
 +++ b/src/components/video-editor/dashboard/DashboardLibraryActions.tsx
 @@ -37,10 +37,10 @@ export function DashboardLibraryActions({
@@ -18680,7 +18680,7 @@ index dd98b4c..d57b51a 100644
  								<Modal.Heading>
  									{t("ui.cleanup.reviewTitle", "Review deletion")}
 diff --git a/src/components/video-editor/dashboard/DashboardSettings.css b/src/components/video-editor/dashboard/DashboardSettings.css
-index b8bcaa7..98c9f70 100644
+index b8bcaa7c..98c9f70a 100644
 --- a/src/components/video-editor/dashboard/DashboardSettings.css
 +++ b/src/components/video-editor/dashboard/DashboardSettings.css
 @@ -647,6 +647,19 @@
@@ -18738,7 +18738,7 @@ index b8bcaa7..98c9f70 100644
 +	line-height: 1.35;
 +}
 diff --git a/src/components/video-editor/dashboard/DashboardSettings.tsx b/src/components/video-editor/dashboard/DashboardSettings.tsx
-index dee8ddc..6690fb0 100644
+index dee8ddcc..6690fb09 100644
 --- a/src/components/video-editor/dashboard/DashboardSettings.tsx
 +++ b/src/components/video-editor/dashboard/DashboardSettings.tsx
 @@ -2,12 +2,13 @@ import { LocalizedError } from "@/components/feedback/LocalizedError";
@@ -18895,7 +18895,7 @@ index dee8ddc..6690fb0 100644
  				<SettingsCategory category="developer">
  					{import.meta.env.DEV && (
 diff --git a/src/components/video-editor/dashboard/DashboardSidebar.tsx b/src/components/video-editor/dashboard/DashboardSidebar.tsx
-index adc022f..f18aeb0 100644
+index adc022f3..f18aeb09 100644
 --- a/src/components/video-editor/dashboard/DashboardSidebar.tsx
 +++ b/src/components/video-editor/dashboard/DashboardSidebar.tsx
 @@ -1,7 +1,7 @@
@@ -19021,7 +19021,7 @@ index adc022f..f18aeb0 100644
  						<GearSix weight="fill" className="size-[18px]" aria-hidden="true" />
  						{uiText("ui.settings")}
 diff --git a/src/components/video-editor/dashboard/FolderRow.tsx b/src/components/video-editor/dashboard/FolderRow.tsx
-index 1a3064a..cab9ca5 100644
+index 1a3064aa..cab9ca57 100644
 --- a/src/components/video-editor/dashboard/FolderRow.tsx
 +++ b/src/components/video-editor/dashboard/FolderRow.tsx
 @@ -1,5 +1,5 @@
@@ -19068,7 +19068,7 @@ index 1a3064a..cab9ca5 100644
  							}
  						}}
 diff --git a/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx b/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx
-index 6f90ffd..be5888e 100644
+index 6f90ffde..be5888e9 100644
 --- a/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx
 +++ b/src/components/video-editor/dashboard/HomeLoadingSkeleton.tsx
 @@ -2,10 +2,38 @@ import { useI18n as useUiLocale } from "@/contexts/I18nContext";
@@ -19111,7 +19111,7 @@ index 6f90ffd..be5888e 100644
  		<div
  			role="status"
 diff --git a/src/components/video-editor/dashboard/LibraryCleanupDialog.tsx b/src/components/video-editor/dashboard/LibraryCleanupDialog.tsx
-index d5276ed..3caecb1 100644
+index d5276ed4..3caecb19 100644
 --- a/src/components/video-editor/dashboard/LibraryCleanupDialog.tsx
 +++ b/src/components/video-editor/dashboard/LibraryCleanupDialog.tsx
 @@ -144,10 +144,10 @@ export function LibraryCleanupDialog({
@@ -19128,7 +19128,7 @@ index d5276ed..3caecb1 100644
  							<Modal.Heading>
  								{t("ui.cleanup.title", "Clean up library")}
 diff --git a/src/components/video-editor/dashboard/ProjectCard.tsx b/src/components/video-editor/dashboard/ProjectCard.tsx
-index b19468c..6553d3c 100644
+index b19468c9..6553d3c3 100644
 --- a/src/components/video-editor/dashboard/ProjectCard.tsx
 +++ b/src/components/video-editor/dashboard/ProjectCard.tsx
 @@ -2,7 +2,7 @@ import { Dropdown } from "@heroui/react";
@@ -19457,7 +19457,7 @@ index b19468c..6553d3c 100644
  											id="share"
  											onAction={() =>
 diff --git a/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx b/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx
-index c5edcd7..ebc733a 100644
+index c5edcd70..ebc733a2 100644
 --- a/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx
 +++ b/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx
 @@ -3,6 +3,8 @@ import editorDarkPreview from "@/assets/appearance/editor-dark.png";
@@ -19538,7 +19538,7 @@ index c5edcd7..ebc733a 100644
  }
 diff --git a/src/components/video-editor/dashboard/ToastStack.tsx b/src/components/video-editor/dashboard/ToastStack.tsx
 new file mode 100644
-index 0000000..a2bde39
+index 00000000..a2bde391
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/ToastStack.tsx
 @@ -0,0 +1,152 @@
@@ -19695,7 +19695,7 @@ index 0000000..a2bde39
 +	);
 +}
 diff --git a/src/components/video-editor/dashboard/generateProjectThumbnail.ts b/src/components/video-editor/dashboard/generateProjectThumbnail.ts
-index c9babf0..cb8420e 100644
+index c9babf02..cb8420ea 100644
 --- a/src/components/video-editor/dashboard/generateProjectThumbnail.ts
 +++ b/src/components/video-editor/dashboard/generateProjectThumbnail.ts
 @@ -89,6 +89,7 @@ export async function generateProjectThumbnail(
@@ -19723,7 +19723,7 @@ index c9babf0..cb8420e 100644
  				url: captureProjectThumbnailCanvas(video, video.videoWidth, video.videoHeight),
 diff --git a/src/components/video-editor/dashboard/useProjectFacts.ts b/src/components/video-editor/dashboard/useProjectFacts.ts
 new file mode 100644
-index 0000000..bc9c9b4
+index 00000000..bc9c9b43
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/useProjectFacts.ts
 @@ -0,0 +1,157 @@
@@ -19885,7 +19885,7 @@ index 0000000..bc9c9b4
 +	return facts;
 +}
 diff --git a/src/components/video-editor/editorPreferences.ts b/src/components/video-editor/editorPreferences.ts
-index 8a886a6..8d75492 100644
+index 8a886a64..8d754926 100644
 --- a/src/components/video-editor/editorPreferences.ts
 +++ b/src/components/video-editor/editorPreferences.ts
 @@ -9,6 +9,7 @@ import {
@@ -19930,7 +19930,7 @@ index 8a886a6..8d75492 100644
  		borderRadiusUnit: "percent",
  		customAspectWidth: normalizePositiveIntegerString(
 diff --git a/src/components/video-editor/export/runMp4Export.ts b/src/components/video-editor/export/runMp4Export.ts
-index dfdb8ee..a68fe6b 100644
+index dfdb8ee8..a68fe6bf 100644
 --- a/src/components/video-editor/export/runMp4Export.ts
 +++ b/src/components/video-editor/export/runMp4Export.ts
 @@ -143,6 +143,8 @@ export async function runMp4Export(context: ExportBranchContext): Promise<Export
@@ -19969,7 +19969,7 @@ index dfdb8ee..a68fe6b 100644
  				recordSmokeProgress(progress);
  				setExportProgress(progress);
 diff --git a/src/components/video-editor/export/useExportDialogActions.ts b/src/components/video-editor/export/useExportDialogActions.ts
-index b1fea56..ec67576 100644
+index b1fea567..ec67576e 100644
 --- a/src/components/video-editor/export/useExportDialogActions.ts
 +++ b/src/components/video-editor/export/useExportDialogActions.ts
 @@ -49,13 +49,9 @@ export function useExportDialogActions({
@@ -20009,7 +20009,7 @@ index b1fea56..ec67576 100644
  
  	const handleRetrySaveExport = useCallback(async () => {
 diff --git a/src/components/video-editor/export/useExportDimensions.ts b/src/components/video-editor/export/useExportDimensions.ts
-index 5b4b43a..fbf6669 100644
+index 5b4b43a5..fbf66694 100644
 --- a/src/components/video-editor/export/useExportDimensions.ts
 +++ b/src/components/video-editor/export/useExportDimensions.ts
 @@ -57,10 +57,16 @@ export function useExportDimensions({
@@ -20077,7 +20077,7 @@ index 5b4b43a..fbf6669 100644
  
  	const sourceProbeRef = useRef(ensureSupportedSourceDimensions);
 diff --git a/src/components/video-editor/exportDimensions.test.ts b/src/components/video-editor/exportDimensions.test.ts
-index 3007010..8ea0f37 100644
+index 30070109..8ea0f378 100644
 --- a/src/components/video-editor/exportDimensions.test.ts
 +++ b/src/components/video-editor/exportDimensions.test.ts
 @@ -351,6 +351,27 @@ afterEach(() => {
@@ -20109,7 +20109,7 @@ index 3007010..8ea0f37 100644
  		const input = sourceInput();
  		hooks.render(() => useExportDimensions(input));
 diff --git a/src/components/video-editor/hooks/useAutoApplyZooms.test.ts b/src/components/video-editor/hooks/useAutoApplyZooms.test.ts
-index 45d81e2..cee37f7 100644
+index 45d81e2f..cee37f72 100644
 --- a/src/components/video-editor/hooks/useAutoApplyZooms.test.ts
 +++ b/src/components/video-editor/hooks/useAutoApplyZooms.test.ts
 @@ -46,18 +46,25 @@ it("waits for ready media and matching cursor data before applying", () => {
@@ -20142,7 +20142,7 @@ index 45d81e2..cee37f7 100644
  	const original = input().clipRegions[0];
  	for (const clipRegions of [
 diff --git a/src/components/video-editor/hooks/useAutoApplyZooms.ts b/src/components/video-editor/hooks/useAutoApplyZooms.ts
-index 16331f8..97e9c16 100644
+index 16331f86..97e9c16f 100644
 --- a/src/components/video-editor/hooks/useAutoApplyZooms.ts
 +++ b/src/components/video-editor/hooks/useAutoApplyZooms.ts
 @@ -2,6 +2,7 @@ import type { Span } from "dnd-timeline";
@@ -20191,7 +20191,7 @@ index 16331f8..97e9c16 100644
  	return true;
  }
 diff --git a/src/components/video-editor/hooks/useClipRegionCommands.ts b/src/components/video-editor/hooks/useClipRegionCommands.ts
-index 951cb51..0df8a5e 100644
+index 951cb51d..0df8a5e3 100644
 --- a/src/components/video-editor/hooks/useClipRegionCommands.ts
 +++ b/src/components/video-editor/hooks/useClipRegionCommands.ts
 @@ -1,4 +1,5 @@
@@ -20221,7 +20221,7 @@ index 951cb51..0df8a5e 100644
  			setSourceAudioTrackSettingsByClip((current) => {
  				if (!(id in current)) return current;
 diff --git a/src/components/video-editor/hooks/useEditorGlobalInteractions.ts b/src/components/video-editor/hooks/useEditorGlobalInteractions.ts
-index 9ec2c0d..821058a 100644
+index 9ec2c0d1..821058a4 100644
 --- a/src/components/video-editor/hooks/useEditorGlobalInteractions.ts
 +++ b/src/components/video-editor/hooks/useEditorGlobalInteractions.ts
 @@ -72,7 +72,13 @@ export function useEditorGlobalInteractions({
@@ -20240,7 +20240,7 @@ index 9ec2c0d..821058a 100644
  			if (event.repeat) return;
  			heldPlaybackKey.current = keyIdentity(event);
 diff --git a/src/components/video-editor/hooks/useZoomRegionCommands.ts b/src/components/video-editor/hooks/useZoomRegionCommands.ts
-index 0faae69..0cf41ca 100644
+index 0faae699..0cf41ca2 100644
 --- a/src/components/video-editor/hooks/useZoomRegionCommands.ts
 +++ b/src/components/video-editor/hooks/useZoomRegionCommands.ts
 @@ -10,6 +10,7 @@ import {
@@ -20275,7 +20275,7 @@ index 0faae69..0cf41ca 100644
  			setZoomRegions((current) => [...current, newRegion]);
  		},
 diff --git a/src/components/video-editor/layout/AppFrameHeader.tsx b/src/components/video-editor/layout/AppFrameHeader.tsx
-index 130f5d9..0c80f41 100644
+index 130f5d90..0c80f41c 100644
 --- a/src/components/video-editor/layout/AppFrameHeader.tsx
 +++ b/src/components/video-editor/layout/AppFrameHeader.tsx
 @@ -4,9 +4,11 @@ import { WindowControls } from "./WindowControls";
@@ -20299,7 +20299,7 @@ index 130f5d9..0c80f41 100644
  				style={
  					{
 diff --git a/src/components/video-editor/layout/AppSettingsDialog.tsx b/src/components/video-editor/layout/AppSettingsDialog.tsx
-index 3ed78d6..c90cbce 100644
+index 3ed78d6f..c90cbce7 100644
 --- a/src/components/video-editor/layout/AppSettingsDialog.tsx
 +++ b/src/components/video-editor/layout/AppSettingsDialog.tsx
 @@ -1,5 +1,6 @@
@@ -20350,7 +20350,7 @@ index 3ed78d6..c90cbce 100644
  						</Modal.Body>
  					</Modal.Dialog>
 diff --git a/src/components/video-editor/layout/AspectRatioPicker.tsx b/src/components/video-editor/layout/AspectRatioPicker.tsx
-index 1f72976..feb722b 100644
+index 1f729762..feb722b5 100644
 --- a/src/components/video-editor/layout/AspectRatioPicker.tsx
 +++ b/src/components/video-editor/layout/AspectRatioPicker.tsx
 @@ -14,6 +14,7 @@ import { FaYoutube } from "react-icons/fa6";
@@ -20410,7 +20410,7 @@ index 1f72976..feb722b 100644
  									{(["native", "16:10", "10:16"] as const).map((next) =>
 diff --git a/src/components/video-editor/layout/CutRoom.css b/src/components/video-editor/layout/CutRoom.css
 new file mode 100644
-index 0000000..b05cff8
+index 00000000..b05cff84
 --- /dev/null
 +++ b/src/components/video-editor/layout/CutRoom.css
 @@ -0,0 +1,2326 @@
@@ -22742,7 +22742,7 @@ index 0000000..b05cff8
 +}
 diff --git a/src/components/video-editor/layout/CutRoomEditorTools.tsx b/src/components/video-editor/layout/CutRoomEditorTools.tsx
 new file mode 100644
-index 0000000..8adcdd3
+index 00000000..8adcdd35
 --- /dev/null
 +++ b/src/components/video-editor/layout/CutRoomEditorTools.tsx
 @@ -0,0 +1,262 @@
@@ -23009,7 +23009,7 @@ index 0000000..8adcdd3
 +	);
 +}
 diff --git a/src/components/video-editor/layout/EditorExportCard.css b/src/components/video-editor/layout/EditorExportCard.css
-index a573cd7..a1ac220 100644
+index a573cd7f..a1ac2200 100644
 --- a/src/components/video-editor/layout/EditorExportCard.css
 +++ b/src/components/video-editor/layout/EditorExportCard.css
 @@ -11,7 +11,7 @@
@@ -23022,7 +23022,7 @@ index a573cd7..a1ac220 100644
  	box-shadow: 0 8px 28px rgb(0 0 0 / 16%);
  	overflow: visible;
 diff --git a/src/components/video-editor/layout/EditorExportCard.tsx b/src/components/video-editor/layout/EditorExportCard.tsx
-index fe1facb..9afba24 100644
+index fe1facbc..9afba249 100644
 --- a/src/components/video-editor/layout/EditorExportCard.tsx
 +++ b/src/components/video-editor/layout/EditorExportCard.tsx
 @@ -12,6 +12,7 @@ import { GifOptimizationResult } from "../GifOptimizationResult";
@@ -23059,7 +23059,7 @@ index fe1facb..9afba24 100644
  				</>
  			)}
 diff --git a/src/components/video-editor/layout/EditorExportMenu.css b/src/components/video-editor/layout/EditorExportMenu.css
-index 16d0736..feb27fe 100644
+index 16d07366..feb27fef 100644
 --- a/src/components/video-editor/layout/EditorExportMenu.css
 +++ b/src/components/video-editor/layout/EditorExportMenu.css
 @@ -15,8 +15,50 @@
@@ -23116,7 +23116,7 @@ index 16d0736..feb27fe 100644
 +	gap: 16px;
  }
 diff --git a/src/components/video-editor/layout/EditorExportMenu.tsx b/src/components/video-editor/layout/EditorExportMenu.tsx
-index 3fda684..df4f34a 100644
+index 3fda6849..df4f34ab 100644
 --- a/src/components/video-editor/layout/EditorExportMenu.tsx
 +++ b/src/components/video-editor/layout/EditorExportMenu.tsx
 @@ -19,6 +19,7 @@ import { EditorExportCard } from "./EditorExportCard";
@@ -23363,7 +23363,7 @@ index 3fda684..df4f34a 100644
  					session={exportSession}
  					status={exportStatus}
 diff --git a/src/components/video-editor/layout/EditorHeader.tsx b/src/components/video-editor/layout/EditorHeader.tsx
-index 91ebe38..4139c8d 100644
+index 91ebe38a..4139c8d2 100644
 --- a/src/components/video-editor/layout/EditorHeader.tsx
 +++ b/src/components/video-editor/layout/EditorHeader.tsx
 @@ -8,10 +8,9 @@ import {
@@ -23513,7 +23513,7 @@ index 91ebe38..4139c8d 100644
  		</AppFrameHeader>
  	);
 diff --git a/src/components/video-editor/layout/EditorPreviewPanel.tsx b/src/components/video-editor/layout/EditorPreviewPanel.tsx
-index 37ea825..66662ed 100644
+index 37ea8253..66662edc 100644
 --- a/src/components/video-editor/layout/EditorPreviewPanel.tsx
 +++ b/src/components/video-editor/layout/EditorPreviewPanel.tsx
 @@ -1,4 +1,5 @@
@@ -23631,7 +23631,7 @@ index 37ea825..66662ed 100644
  	);
  }
 diff --git a/src/components/video-editor/layout/EditorShell.tsx b/src/components/video-editor/layout/EditorShell.tsx
-index d2145ba..0c52320 100644
+index d2145ba5..0c523209 100644
 --- a/src/components/video-editor/layout/EditorShell.tsx
 +++ b/src/components/video-editor/layout/EditorShell.tsx
 @@ -5,7 +5,9 @@ import { OnboardingController } from "@/components/auth/OnboardingController";
@@ -23928,7 +23928,7 @@ index d2145ba..0c52320 100644
  }
 diff --git a/src/components/video-editor/layout/EditorSidebar.mobile.css b/src/components/video-editor/layout/EditorSidebar.mobile.css
 new file mode 100644
-index 0000000..5f36f73
+index 00000000..5f36f73f
 --- /dev/null
 +++ b/src/components/video-editor/layout/EditorSidebar.mobile.css
 @@ -0,0 +1,124 @@
@@ -24057,7 +24057,7 @@ index 0000000..5f36f73
 +}
 +
 diff --git a/src/components/video-editor/layout/EditorSidebar.tsx b/src/components/video-editor/layout/EditorSidebar.tsx
-index 12255b3..acafd12 100644
+index 12255b36..acafd12b 100644
 --- a/src/components/video-editor/layout/EditorSidebar.tsx
 +++ b/src/components/video-editor/layout/EditorSidebar.tsx
 @@ -10,11 +10,12 @@ import {
@@ -24177,7 +24177,7 @@ index 12255b3..acafd12 100644
  							{activeSection === "extensions" ? (
  								<ExtensionManager />
 diff --git a/src/components/video-editor/layout/EditorTimelinePanel.tsx b/src/components/video-editor/layout/EditorTimelinePanel.tsx
-index 7c69437..15ca22f 100644
+index 7c694376..15ca22f3 100644
 --- a/src/components/video-editor/layout/EditorTimelinePanel.tsx
 +++ b/src/components/video-editor/layout/EditorTimelinePanel.tsx
 @@ -1,4 +1,6 @@
@@ -24216,7 +24216,7 @@ index 7c69437..15ca22f 100644
  				sourceAudioTrackSettings={audio.activeSourceAudioTrackSettings}
  				getSourceAudioTrackSettingsForClip={audio.getSourceAudioTrackSettingsForClip}
 diff --git a/src/components/video-editor/layout/EditorVideoPreview.tsx b/src/components/video-editor/layout/EditorVideoPreview.tsx
-index d3d63fd..bcb8bb3 100644
+index d3d63fd5..bcb8bb3b 100644
 --- a/src/components/video-editor/layout/EditorVideoPreview.tsx
 +++ b/src/components/video-editor/layout/EditorVideoPreview.tsx
 @@ -100,6 +100,7 @@ export function EditorVideoPreview({
@@ -24228,7 +24228,7 @@ index d3d63fd..bcb8bb3 100644
  			autoCaptions={timeline.autoCaptions}
  			autoCaptionSettings={timeline.autoCaptionSettings}
 diff --git a/src/components/video-editor/layout/ExportActivityCard.tsx b/src/components/video-editor/layout/ExportActivityCard.tsx
-index 7b36bd3..b03667c 100644
+index 7b36bd31..b03667cc 100644
 --- a/src/components/video-editor/layout/ExportActivityCard.tsx
 +++ b/src/components/video-editor/layout/ExportActivityCard.tsx
 @@ -15,6 +15,7 @@ type Props = {
@@ -24257,7 +24257,7 @@ index 7b36bd3..b03667c 100644
  			aria-label={label}
  			onMouseEnter={() => setHovered(true)}
 diff --git a/src/components/video-editor/layout/InlineCropEditor.tsx b/src/components/video-editor/layout/InlineCropEditor.tsx
-index 88f2939..221d772 100644
+index 88f2939a..221d7727 100644
 --- a/src/components/video-editor/layout/InlineCropEditor.tsx
 +++ b/src/components/video-editor/layout/InlineCropEditor.tsx
 @@ -9,6 +9,7 @@ import { fitCropRatio } from "../cropGeometry";
@@ -24326,7 +24326,7 @@ index 88f2939..221d772 100644
  						className="flex flex-col gap-4"
 diff --git a/src/components/video-editor/layout/useBackPreview.ts b/src/components/video-editor/layout/useBackPreview.ts
 new file mode 100644
-index 0000000..60b5081
+index 00000000..60b50812
 --- /dev/null
 +++ b/src/components/video-editor/layout/useBackPreview.ts
 @@ -0,0 +1,19 @@
@@ -24350,7 +24350,7 @@ index 0000000..60b5081
 +	return active;
 +}
 diff --git a/src/components/video-editor/library/RecordingLibraryPanel.tsx b/src/components/video-editor/library/RecordingLibraryPanel.tsx
-index a40f69c..f346f4d 100644
+index a40f69c7..f346f4de 100644
 --- a/src/components/video-editor/library/RecordingLibraryPanel.tsx
 +++ b/src/components/video-editor/library/RecordingLibraryPanel.tsx
 @@ -18,8 +18,10 @@ import type { useRecordingLibrary } from "./useRecordingLibrary";
@@ -24388,7 +24388,7 @@ index a40f69c..f346f4d 100644
  				<SearchField
  					aria-label={te("searchVideos", "Search videos")}
 diff --git a/src/components/video-editor/library/useRecordingLibrary.ts b/src/components/video-editor/library/useRecordingLibrary.ts
-index 5ca23e1..656f8c5 100644
+index 5ca23e1d..656f8c57 100644
 --- a/src/components/video-editor/library/useRecordingLibrary.ts
 +++ b/src/components/video-editor/library/useRecordingLibrary.ts
 @@ -32,12 +32,21 @@ export function useRecordingLibrary(
@@ -24445,7 +24445,7 @@ index 5ca23e1..656f8c5 100644
  			setSelected(new Set());
  		} catch (error) {
 diff --git a/src/components/video-editor/mp4ExportRouting.ts b/src/components/video-editor/mp4ExportRouting.ts
-index 506e2b0..3d97011 100644
+index 506e2b03..3d97011c 100644
 --- a/src/components/video-editor/mp4ExportRouting.ts
 +++ b/src/components/video-editor/mp4ExportRouting.ts
 @@ -35,7 +35,7 @@ export function resolveMp4ExportRouting({
@@ -24459,7 +24459,7 @@ index 506e2b0..3d97011 100644
  				? (smokeExportConfig.backendPreference ??
 diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.css b/src/components/video-editor/onboarding/TapSwoopOnboarding.css
 new file mode 100644
-index 0000000..c4e9fdd
+index 00000000..c4e9fddd
 --- /dev/null
 +++ b/src/components/video-editor/onboarding/TapSwoopOnboarding.css
 @@ -0,0 +1,1172 @@
@@ -25637,7 +25637,7 @@ index 0000000..c4e9fdd
 +.cut-demo-account-button img { width: 12px; height: 12px; }
 diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx b/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx
 new file mode 100644
-index 0000000..62cd50a
+index 00000000..62cd50a7
 --- /dev/null
 +++ b/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx
 @@ -0,0 +1,948 @@
@@ -26590,7 +26590,7 @@ index 0000000..62cd50a
 +	);
 +}
 diff --git a/src/components/video-editor/presets/useEditorPreferencesPersistence.ts b/src/components/video-editor/presets/useEditorPreferencesPersistence.ts
-index 0df6697..4cbdcc1 100644
+index 0df66979..4cbdcc19 100644
 --- a/src/components/video-editor/presets/useEditorPreferencesPersistence.ts
 +++ b/src/components/video-editor/presets/useEditorPreferencesPersistence.ts
 @@ -17,6 +17,18 @@ type Input = {
@@ -26631,7 +26631,7 @@ index 0df6697..4cbdcc1 100644
  				);
  				if (Object.keys(webcam).length) changes.webcam = webcam;
 diff --git a/src/components/video-editor/project/useInitialEditorSource.ts b/src/components/video-editor/project/useInitialEditorSource.ts
-index 20e8cae..b1d3dfa 100644
+index 20e8cae8..b1d3dfa0 100644
 --- a/src/components/video-editor/project/useInitialEditorSource.ts
 +++ b/src/components/video-editor/project/useInitialEditorSource.ts
 @@ -2,13 +2,19 @@
@@ -26820,7 +26820,7 @@ index 20e8cae..b1d3dfa 100644
  			if (!cancelled) appearance.setResolvedWebcamVideoUrl(url);
  		});
 diff --git a/src/components/video-editor/project/useProjectLibraryController.ts b/src/components/video-editor/project/useProjectLibraryController.ts
-index 4f27a1a..2f6061c 100644
+index 4f27a1a1..2f6061cc 100644
 --- a/src/components/video-editor/project/useProjectLibraryController.ts
 +++ b/src/components/video-editor/project/useProjectLibraryController.ts
 @@ -133,6 +133,9 @@ export function useProjectLibraryController({
@@ -26834,7 +26834,7 @@ index 4f27a1a..2f6061c 100644
  		const previewVideo = previewHandle?.video ?? null;
  
 diff --git a/src/components/video-editor/project/useProjectLifecycle.ts b/src/components/video-editor/project/useProjectLifecycle.ts
-index 24479e6..a9d3972 100644
+index 24479e67..a9d3972e 100644
 --- a/src/components/video-editor/project/useProjectLifecycle.ts
 +++ b/src/components/video-editor/project/useProjectLifecycle.ts
 @@ -25,6 +25,7 @@ import {
@@ -26874,7 +26874,7 @@ index 24479e6..a9d3972 100644
  				"zoom",
  				editor.zoomRegions.map(({ id }) => id),
 diff --git a/src/components/video-editor/project/useProjectSaveActions.ts b/src/components/video-editor/project/useProjectSaveActions.ts
-index 7cc1c0a..b5a1ea6 100644
+index 7cc1c0a5..b5a1ea65 100644
 --- a/src/components/video-editor/project/useProjectSaveActions.ts
 +++ b/src/components/video-editor/project/useProjectSaveActions.ts
 @@ -52,6 +52,8 @@ export function useProjectSaveActions({
@@ -26934,7 +26934,7 @@ index 7cc1c0a..b5a1ea6 100644
  			captureProjectThumbnail,
  			refreshProjectLibrary,
 diff --git a/src/components/video-editor/project/useProjectSnapshotModel.ts b/src/components/video-editor/project/useProjectSnapshotModel.ts
-index e59df51..e66f290 100644
+index e59df515..e66f2907 100644
 --- a/src/components/video-editor/project/useProjectSnapshotModel.ts
 +++ b/src/components/video-editor/project/useProjectSnapshotModel.ts
 @@ -43,10 +43,11 @@ export function useProjectSnapshotModel({
@@ -26952,7 +26952,7 @@ index e59df51..e66f290 100644
  		if (!project.isEditingProjectName) project.setProjectNameDraft(projectDisplayName);
 diff --git a/src/components/video-editor/project/webcamSessionSeed.test.ts b/src/components/video-editor/project/webcamSessionSeed.test.ts
 new file mode 100644
-index 0000000..06cdde2
+index 00000000..06cdde2c
 --- /dev/null
 +++ b/src/components/video-editor/project/webcamSessionSeed.test.ts
 @@ -0,0 +1,262 @@
@@ -27220,7 +27220,7 @@ index 0000000..06cdde2
 +});
 diff --git a/src/components/video-editor/project/webcamSessionSeed.ts b/src/components/video-editor/project/webcamSessionSeed.ts
 new file mode 100644
-index 0000000..1b96041
+index 00000000..1b960418
 --- /dev/null
 +++ b/src/components/video-editor/project/webcamSessionSeed.ts
 @@ -0,0 +1,203 @@
@@ -27428,7 +27428,7 @@ index 0000000..1b96041
 +	return patch;
 +}
 diff --git a/src/components/video-editor/projectTimelineNormalization.ts b/src/components/video-editor/projectTimelineNormalization.ts
-index 6a3caca..d05e521 100644
+index 6a3caca2..d05e521a 100644
 --- a/src/components/video-editor/projectTimelineNormalization.ts
 +++ b/src/components/video-editor/projectTimelineNormalization.ts
 @@ -53,6 +53,7 @@ export function normalizeProjectTimeline(editor: Partial<ProjectEditorState>) {
@@ -27440,7 +27440,7 @@ index 6a3caca..d05e521 100644
  				})
  		: [];
 diff --git a/src/components/video-editor/projectWebcamNormalization.ts b/src/components/video-editor/projectWebcamNormalization.ts
-index 1227f1a..7b4db86 100644
+index 1227f1a7..7b4db863 100644
 --- a/src/components/video-editor/projectWebcamNormalization.ts
 +++ b/src/components/video-editor/projectWebcamNormalization.ts
 @@ -22,7 +22,10 @@ export function normalizeProjectWebcam(editor: Partial<ProjectEditorState>): Web
@@ -27456,7 +27456,7 @@ index 1227f1a..7b4db86 100644
  			: undefined;
  
 diff --git a/src/components/video-editor/settings/AppSettings.tsx b/src/components/video-editor/settings/AppSettings.tsx
-index 8fa126b..a869c5a 100644
+index 8fa126bb..a869c5a1 100644
 --- a/src/components/video-editor/settings/AppSettings.tsx
 +++ b/src/components/video-editor/settings/AppSettings.tsx
 @@ -4,9 +4,10 @@ import { ApplicationSettings } from "@/components/auth/ApplicationSettings";
@@ -27582,8 +27582,80 @@ index 8fa126b..a869c5a 100644
  							/>
  						</SettingsRow>
  					</div>
+diff --git a/src/components/video-editor/settings/CursorIdleSettings.test.tsx b/src/components/video-editor/settings/CursorIdleSettings.test.tsx
+index 6f011830..e91115d8 100644
+--- a/src/components/video-editor/settings/CursorIdleSettings.test.tsx
++++ b/src/components/video-editor/settings/CursorIdleSettings.test.tsx
+@@ -92,6 +92,20 @@ describe("cursor idle controls", () => {
+ 	});
+ });
+ 
++describe("show cursor switch", () => {
++	it("is shown in advanced mode on desktop and hidden on a touch host", () => {
++		expect(render(true)).toContain('aria-label="effects.showCursor"');
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		try {
++			const markup = render(true);
++			expect(markup).not.toContain('aria-label="effects.showCursor"');
++			expect(markup).toContain('aria-label="effects.loopCursor"');
++		} finally {
++			vi.unstubAllGlobals();
++		}
++	});
++});
++
+ describe("cursor preview availability", () => {
+ 	it("keeps arrow previews and other pointer images when one optional pointer fails", async () => {
+ 		previews.get.mockImplementation(async (style: string, kind = "arrow") => {
+diff --git a/src/components/video-editor/settings/CursorSettings.tsx b/src/components/video-editor/settings/CursorSettings.tsx
+index d2970e08..b376d9d5 100644
+--- a/src/components/video-editor/settings/CursorSettings.tsx
++++ b/src/components/video-editor/settings/CursorSettings.tsx
+@@ -7,6 +7,7 @@ import {
+ 	CursorClickEffectCards,
+ 	CursorStylePreview,
+ } from "@/components/video-editor/settings/CursorAppearancePreviews";
++import { isTouchHost } from "@/components/video-editor/touchZoomPolicy";
+ import {
+ 	type CursorStyle,
+ 	DEFAULT_CURSOR_CLICK_EFFECT_COLOR,
+@@ -96,6 +97,7 @@ export function CursorSettings(props: Props) {
+ 		onCursorSwayChange,
+ 	} = props;
+ 	const { te, tSettings, formatNumber } = useSettingsTranslations();
++	const touchHost = isTouchHost();
+ 	const { lastCursorBounceStrength, cursorPreviewUrls, cursorStyleOptions } = props.cursor;
+ 	const renderCursorChoice = (option: (typeof cursorStyleOptions)[number]) => (
+ 		<ChoiceItem
+@@ -119,14 +121,18 @@ export function CursorSettings(props: Props) {
+ 		<section className="flex flex-col gap-4">
+ 			{advanced && (
+ 				<div className="flex flex-col gap-3">
+-					<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+-						<span>{tSettings("effects.showCursor")}</span>
+-						<Switch
+-							aria-label={tSettings("effects.showCursor")}
+-							checked={showCursor}
+-							onCheckedChange={onShowCursorChange}
+-						/>
+-					</label>
++					{/* Android shows tap pulses, never a cursor sprite, and coerces
++						showCursor off on save, so the switch would be inert there. */}
++					{!touchHost && (
++						<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
++							<span>{tSettings("effects.showCursor")}</span>
++							<Switch
++								aria-label={tSettings("effects.showCursor")}
++								checked={showCursor}
++								onCheckedChange={onShowCursorChange}
++							/>
++						</label>
++					)}
+ 					<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+ 						<span>{tSettings("effects.loopCursor")}</span>
+ 						<Switch
 diff --git a/src/components/video-editor/settings/DeveloperMotionSettings.tsx b/src/components/video-editor/settings/DeveloperMotionSettings.tsx
-index 54d12c0..b956c96 100644
+index 54d12c0c..b956c96b 100644
 --- a/src/components/video-editor/settings/DeveloperMotionSettings.tsx
 +++ b/src/components/video-editor/settings/DeveloperMotionSettings.tsx
 @@ -1,11 +1,12 @@
@@ -27729,7 +27801,7 @@ index 54d12c0..b956c96 100644
  							value={cursorSpringMassMultiplier}
  							min={0.25}
 diff --git a/src/components/video-editor/settings/FrameSettings.tsx b/src/components/video-editor/settings/FrameSettings.tsx
-index bea6039..c1dffbc 100644
+index bea60398..c1dffbc6 100644
 --- a/src/components/video-editor/settings/FrameSettings.tsx
 +++ b/src/components/video-editor/settings/FrameSettings.tsx
 @@ -6,6 +6,7 @@ import { BackgroundDetails, backgroundDetailsKeys } from "./BackgroundDetails";
@@ -28034,7 +28106,7 @@ index bea6039..c1dffbc 100644
  		</section>
  	);
 diff --git a/src/components/video-editor/settings/SettingsPanelShell.tsx b/src/components/video-editor/settings/SettingsPanelShell.tsx
-index 7ab5d36..4a92f22 100644
+index 7ab5d360..4a92f222 100644
 --- a/src/components/video-editor/settings/SettingsPanelShell.tsx
 +++ b/src/components/video-editor/settings/SettingsPanelShell.tsx
 @@ -52,6 +52,7 @@ export function SettingsPanelShell(props: Props) {
@@ -28047,7 +28119,7 @@ index 7ab5d36..4a92f22 100644
  			>
 diff --git a/src/components/video-editor/settings/WakeSlider.tsx b/src/components/video-editor/settings/WakeSlider.tsx
 new file mode 100644
-index 0000000..b98f855
+index 00000000..b98f8557
 --- /dev/null
 +++ b/src/components/video-editor/settings/WakeSlider.tsx
 @@ -0,0 +1,221 @@
@@ -28273,7 +28345,7 @@ index 0000000..b98f855
 +	);
 +}
 diff --git a/src/components/video-editor/settings/WebcamSettings.tsx b/src/components/video-editor/settings/WebcamSettings.tsx
-index 771d2fc..4a06d51 100644
+index 771d2fc4..4a06d511 100644
 --- a/src/components/video-editor/settings/WebcamSettings.tsx
 +++ b/src/components/video-editor/settings/WebcamSettings.tsx
 @@ -2,7 +2,8 @@ import { Label } from "@heroui/react";
@@ -28460,7 +28532,7 @@ index 771d2fc..4a06d51 100644
  					<SliderControl
  						label={tSettings("effects.webcamMargin", "Margin")}
 diff --git a/src/components/video-editor/settings/settingsPanelProps.ts b/src/components/video-editor/settings/settingsPanelProps.ts
-index 9619d46..6dee396 100644
+index 9619d46f..6dee396a 100644
 --- a/src/components/video-editor/settings/settingsPanelProps.ts
 +++ b/src/components/video-editor/settings/settingsPanelProps.ts
 @@ -25,7 +25,7 @@ export interface SettingsPanelProps {
@@ -28473,7 +28545,7 @@ index 9619d46..6dee396 100644
  	selected: string;
  	onWallpaperChange: (path: string) => void;
 diff --git a/src/components/video-editor/settings/useScrollFade.ts b/src/components/video-editor/settings/useScrollFade.ts
-index ffd6630..6a2e7e0 100644
+index ffd66300..6a2e7e03 100644
 --- a/src/components/video-editor/settings/useScrollFade.ts
 +++ b/src/components/video-editor/settings/useScrollFade.ts
 @@ -1,10 +1,18 @@
@@ -28505,7 +28577,7 @@ index ffd6630..6a2e7e0 100644
  	return overflow ? "auto" : undefined;
  }
 diff --git a/src/components/video-editor/state/useAppearanceState.ts b/src/components/video-editor/state/useAppearanceState.ts
-index 8bddf99..9267e78 100644
+index 8bddf99b..9267e780 100644
 --- a/src/components/video-editor/state/useAppearanceState.ts
 +++ b/src/components/video-editor/state/useAppearanceState.ts
 @@ -9,6 +9,7 @@ import {
@@ -28528,7 +28600,7 @@ index 8bddf99..9267e78 100644
  	const [cursorClickEffect, setCursorClickEffect] = useState<CursorClickEffectStyle>(
  		preferences.cursorClickEffect,
 diff --git a/src/components/video-editor/state/useProjectState.ts b/src/components/video-editor/state/useProjectState.ts
-index 295d1c1..b3991e0 100644
+index 295d1c17..b3991e0f 100644
 --- a/src/components/video-editor/state/useProjectState.ts
 +++ b/src/components/video-editor/state/useProjectState.ts
 @@ -6,6 +6,8 @@ export function useProjectState() {
@@ -28551,7 +28623,7 @@ index 295d1c1..b3991e0 100644
  		projectLibraryLoading,
 diff --git a/src/components/video-editor/tapFocusStatus.ts b/src/components/video-editor/tapFocusStatus.ts
 new file mode 100644
-index 0000000..aeaced5
+index 00000000..aeaced5b
 --- /dev/null
 +++ b/src/components/video-editor/tapFocusStatus.ts
 @@ -0,0 +1,119 @@
@@ -28675,7 +28747,7 @@ index 0000000..aeaced5
 +	return { status, state, opening, refresh, openSettings };
 +}
 diff --git a/src/components/video-editor/timeline/Row.tsx b/src/components/video-editor/timeline/Row.tsx
-index 818b0fc..6e44eb3 100644
+index 818b0fcb..6e44eb34 100644
 --- a/src/components/video-editor/timeline/Row.tsx
 +++ b/src/components/video-editor/timeline/Row.tsx
 @@ -1,6 +1,7 @@
@@ -28734,7 +28806,7 @@ index 818b0fc..6e44eb3 100644
  				onMouseEnter={onMouseEnter}
  				onMouseMove={onMouseMove}
 diff --git a/src/components/video-editor/timeline/TimelineEditor.tsx b/src/components/video-editor/timeline/TimelineEditor.tsx
-index 80dba98..70861ef 100644
+index 80dba986..70861ef6 100644
 --- a/src/components/video-editor/timeline/TimelineEditor.tsx
 +++ b/src/components/video-editor/timeline/TimelineEditor.tsx
 @@ -9,6 +9,7 @@ import type {
@@ -28763,7 +28835,7 @@ index 80dba98..70861ef 100644
  		trackIndex?: number,
  		type?: AnnotationRegion["type"],
 diff --git a/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx b/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx
-index 82469ff..cce2e0a 100644
+index 82469ff4..cce2e0ab 100644
 --- a/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx
 +++ b/src/components/video-editor/timeline/components/filmstrip/ClipFilmstrip.tsx
 @@ -1,4 +1,5 @@
@@ -28820,7 +28892,7 @@ index 82469ff..cce2e0a 100644
  	return (
  		<div
 diff --git a/src/components/video-editor/timeline/components/filmstrip/frameCache.ts b/src/components/video-editor/timeline/components/filmstrip/frameCache.ts
-index 4b100eb..f0cf54a 100644
+index 4b100eb3..f0cf54ab 100644
 --- a/src/components/video-editor/timeline/components/filmstrip/frameCache.ts
 +++ b/src/components/video-editor/timeline/components/filmstrip/frameCache.ts
 @@ -1,9 +1,11 @@
@@ -28845,7 +28917,7 @@ index 4b100eb..f0cf54a 100644
  		video.addEventListener("error", failed, { once: true });
  		signal.addEventListener("abort", failed, { once: true });
 diff --git a/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx b/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx
-index 3d1a97c..38669b5 100644
+index 3d1a97c0..38669b58 100644
 --- a/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx
 +++ b/src/components/video-editor/timeline/components/playhead/PlaybackCursor.tsx
 @@ -1,5 +1,5 @@
@@ -29074,7 +29146,7 @@ index 3d1a97c..38669b5 100644
  				</button>
  			</div>
 diff --git a/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx b/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx
-index d85dca2..0a57390 100644
+index d85dca25..0a573904 100644
 --- a/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx
 +++ b/src/components/video-editor/timeline/components/viewport/TimelineCanvas.tsx
 @@ -1,10 +1,15 @@
@@ -29305,7 +29377,7 @@ index d85dca2..0a57390 100644
  			>
  				<TimelineCanvasRows
 diff --git a/src/components/video-editor/timeline/components/viewport/TimelineCanvasRows.tsx b/src/components/video-editor/timeline/components/viewport/TimelineCanvasRows.tsx
-index 66e718a..1bee18d 100644
+index 66e718a2..1bee18d7 100644
 --- a/src/components/video-editor/timeline/components/viewport/TimelineCanvasRows.tsx
 +++ b/src/components/video-editor/timeline/components/viewport/TimelineCanvasRows.tsx
 @@ -5,7 +5,9 @@ import { MagicWand, MinusIcon, Plus } from "@/components/ui/icons";
@@ -29381,7 +29453,7 @@ index 66e718a..1bee18d 100644
  					hint={index === 0 ? hintAudio : undefined}
  				>
 diff --git a/src/components/video-editor/timeline/cursorInteractionCandidates.ts b/src/components/video-editor/timeline/cursorInteractionCandidates.ts
-index 2e1dbdc..f2a446d 100644
+index 2e1dbdc1..f2a446df 100644
 --- a/src/components/video-editor/timeline/cursorInteractionCandidates.ts
 +++ b/src/components/video-editor/timeline/cursorInteractionCandidates.ts
 @@ -78,6 +78,22 @@ export function detectInteractionCandidates(
@@ -29417,7 +29489,7 @@ index 2e1dbdc..f2a446d 100644
  	}
  
 diff --git a/src/components/video-editor/timeline/hooks/actions/useTimelineZoomActions.ts b/src/components/video-editor/timeline/hooks/actions/useTimelineZoomActions.ts
-index fb6ebfd..36dec9a 100644
+index fb6ebfdd..36dec9a7 100644
 --- a/src/components/video-editor/timeline/hooks/actions/useTimelineZoomActions.ts
 +++ b/src/components/video-editor/timeline/hooks/actions/useTimelineZoomActions.ts
 @@ -1,6 +1,7 @@
@@ -29504,7 +29576,7 @@ index fb6ebfd..36dec9a 100644
  
  		timelineNotifications.success(
 diff --git a/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts b/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts
-index 030e9de..a040465 100644
+index 030e9def..a0404651 100644
 --- a/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts
 +++ b/src/components/video-editor/timeline/hooks/useTimelineEditorRuntime.ts
 @@ -31,7 +31,11 @@ interface UseTimelineEditorRuntimeParams {
@@ -29535,7 +29607,7 @@ index 030e9de..a040465 100644
  			handleAddAudio,
  			handleAddZoom,
 diff --git a/src/components/video-editor/timeline/timelineLayout.ts b/src/components/video-editor/timeline/timelineLayout.ts
-index 344d35b..66f9096 100644
+index 344d35b5..66f90966 100644
 --- a/src/components/video-editor/timeline/timelineLayout.ts
 +++ b/src/components/video-editor/timeline/timelineLayout.ts
 @@ -1,6 +1,16 @@
@@ -29559,7 +29631,7 @@ index 344d35b..66f9096 100644
  function normalizeRowCount(rowCount: number) {
  	if (!Number.isFinite(rowCount)) {
 diff --git a/src/components/video-editor/timeline/zoomSuggestionUtils.ts b/src/components/video-editor/timeline/zoomSuggestionUtils.ts
-index 41ab1d2..531cf3d 100644
+index 41ab1d2c..531cf3d2 100644
 --- a/src/components/video-editor/timeline/zoomSuggestionUtils.ts
 +++ b/src/components/video-editor/timeline/zoomSuggestionUtils.ts
 @@ -5,6 +5,13 @@ import {
@@ -29864,7 +29936,7 @@ index 41ab1d2..531cf3d 100644
  		const canExpand = duration >= window.end - window.start && minStart <= maxStart;
 diff --git a/src/components/video-editor/touchZoomPolicy.test.ts b/src/components/video-editor/touchZoomPolicy.test.ts
 new file mode 100644
-index 0000000..4e57a1d
+index 00000000..4e57a1d4
 --- /dev/null
 +++ b/src/components/video-editor/touchZoomPolicy.test.ts
 @@ -0,0 +1,523 @@
@@ -30393,7 +30465,7 @@ index 0000000..4e57a1d
 +});
 diff --git a/src/components/video-editor/touchZoomPolicy.ts b/src/components/video-editor/touchZoomPolicy.ts
 new file mode 100644
-index 0000000..f3b92bd
+index 00000000..f3b92bdf
 --- /dev/null
 +++ b/src/components/video-editor/touchZoomPolicy.ts
 @@ -0,0 +1,93 @@
@@ -30491,7 +30563,7 @@ index 0000000..f3b92bd
 +	return 2;
 +}
 diff --git a/src/components/video-editor/types.ts b/src/components/video-editor/types.ts
-index 3087174..ed4d444 100644
+index 3087174c..ed4d4442 100644
 --- a/src/components/video-editor/types.ts
 +++ b/src/components/video-editor/types.ts
 @@ -16,6 +16,8 @@ export interface ZoomRegion {
@@ -30525,7 +30597,7 @@ index 3087174..ed4d444 100644
  export type WebcamCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
  export type WebcamPositionPreset =
 diff --git a/src/components/video-editor/videoPlayback/PlaybackView.tsx b/src/components/video-editor/videoPlayback/PlaybackView.tsx
-index c5f9e77..626e723 100644
+index c5f9e778..626e7236 100644
 --- a/src/components/video-editor/videoPlayback/PlaybackView.tsx
 +++ b/src/components/video-editor/videoPlayback/PlaybackView.tsx
 @@ -49,6 +49,11 @@ export type PlaybackViewInput = Pick<
@@ -30657,7 +30729,7 @@ index c5f9e77..626e723 100644
  					<PlaybackCaptions {...input} />
  					<div
 diff --git a/src/components/video-editor/videoPlayback/cursorClickEffects.ts b/src/components/video-editor/videoPlayback/cursorClickEffects.ts
-index 3b82d16..3d94624 100644
+index 3b82d160..3d94624c 100644
 --- a/src/components/video-editor/videoPlayback/cursorClickEffects.ts
 +++ b/src/components/video-editor/videoPlayback/cursorClickEffects.ts
 @@ -1,4 +1,6 @@
@@ -30704,7 +30776,7 @@ index 3b82d16..3d94624 100644
  	cursorSize: number,
  	clickProgress: number,
 diff --git a/src/components/video-editor/videoPlayback/cursorPress.test.ts b/src/components/video-editor/videoPlayback/cursorPress.test.ts
-index a16e10a..911ce3e 100644
+index a16e10aa..911ce3ed 100644
 --- a/src/components/video-editor/videoPlayback/cursorPress.test.ts
 +++ b/src/components/video-editor/videoPlayback/cursorPress.test.ts
 @@ -1,6 +1,6 @@
@@ -30781,7 +30853,7 @@ index a16e10a..911ce3e 100644
  	it("holds for an arbitrarily long drag and releases at the recorded up position", () => {
  		const samples = [point(100, "click", 1), point(4000, "move"), point(5000, "mouseup", 1)];
 diff --git a/src/components/video-editor/videoPlayback/cursorPress.ts b/src/components/video-editor/videoPlayback/cursorPress.ts
-index 8602713..3edac98 100644
+index 86027132..3edac98f 100644
 --- a/src/components/video-editor/videoPlayback/cursorPress.ts
 +++ b/src/components/video-editor/videoPlayback/cursorPress.ts
 @@ -1,7 +1,18 @@
@@ -30914,7 +30986,7 @@ index 8602713..3edac98 100644
  	if (cached?.length === samples.length) return cached;
  	const presses: Press[] = [];
 diff --git a/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts b/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts
-index 6af10c1..e05ff52 100644
+index 6af10c13..e05ff52b 100644
 --- a/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts
 +++ b/src/components/video-editor/videoPlayback/pixiCursorOverlay.ts
 @@ -15,7 +15,9 @@ import {
@@ -30990,7 +31062,7 @@ index 6af10c1..e05ff52 100644
  		samples = prepareCinematicCursorTelemetry(
  			samples,
 diff --git a/src/components/video-editor/videoPlayback/playbackProps.ts b/src/components/video-editor/videoPlayback/playbackProps.ts
-index 1a2756a..faab464 100644
+index 1a2756a6..faab464e 100644
 --- a/src/components/video-editor/videoPlayback/playbackProps.ts
 +++ b/src/components/video-editor/videoPlayback/playbackProps.ts
 @@ -58,6 +58,7 @@ export function resolveVideoPlaybackProps({
@@ -31010,7 +31082,7 @@ index 1a2756a..faab464 100644
  		annotationRegions,
  		autoCaptions,
 diff --git a/src/components/video-editor/videoPlayback/playbackTypes.ts b/src/components/video-editor/videoPlayback/playbackTypes.ts
-index da2b1d1..493f6d5 100644
+index da2b1d1d..493f6d52 100644
 --- a/src/components/video-editor/videoPlayback/playbackTypes.ts
 +++ b/src/components/video-editor/videoPlayback/playbackTypes.ts
 @@ -80,6 +80,8 @@ export interface VideoPlaybackProps {
@@ -31023,7 +31095,7 @@ index da2b1d1..493f6d5 100644
  	annotationRegions?: AnnotationRegion[];
  	autoCaptions?: CaptionCue[];
 diff --git a/src/components/video-editor/videoPlayback/previewFrameTexture.test.ts b/src/components/video-editor/videoPlayback/previewFrameTexture.test.ts
-index bb13469..87c0f16 100644
+index bb134690..87c0f169 100644
 --- a/src/components/video-editor/videoPlayback/previewFrameTexture.test.ts
 +++ b/src/components/video-editor/videoPlayback/previewFrameTexture.test.ts
 @@ -27,7 +27,7 @@ const annotation: AnnotationRegion = {
@@ -31155,7 +31227,7 @@ index bb13469..87c0f16 100644
  		const { owner, video, canvas } = setup();
  		const texture = owner.update(video, options);
 diff --git a/src/components/video-editor/videoPlayback/previewFrameTexture.ts b/src/components/video-editor/videoPlayback/previewFrameTexture.ts
-index 25ba7d4..a6bc632 100644
+index 25ba7d4a..a6bc632b 100644
 --- a/src/components/video-editor/videoPlayback/previewFrameTexture.ts
 +++ b/src/components/video-editor/videoPlayback/previewFrameTexture.ts
 @@ -14,6 +14,14 @@ export class PreviewFrameTexture {
@@ -31222,7 +31294,7 @@ index 25ba7d4..a6bc632 100644
  		this.redactedTexture.source.update();
  		return this.redactedTexture;
 diff --git a/src/components/video-editor/videoPlayback/sceneMotion.test.ts b/src/components/video-editor/videoPlayback/sceneMotion.test.ts
-index 1da29f8..9558a61 100644
+index 1da29f8f..9558a61d 100644
 --- a/src/components/video-editor/videoPlayback/sceneMotion.test.ts
 +++ b/src/components/video-editor/videoPlayback/sceneMotion.test.ts
 @@ -103,6 +103,35 @@ describe("resolveSceneZoomTarget", () => {
@@ -31262,7 +31334,7 @@ index 1da29f8..9558a61 100644
  		const args = { zoomRegions: [croppedRegion], timeMs: 2000 };
  		expect(
 diff --git a/src/components/video-editor/videoPlayback/sceneMotion.ts b/src/components/video-editor/videoPlayback/sceneMotion.ts
-index c2e520e..ec30c39 100644
+index c2e520ee..ec30c398 100644
 --- a/src/components/video-editor/videoPlayback/sceneMotion.ts
 +++ b/src/components/video-editor/videoPlayback/sceneMotion.ts
 @@ -125,6 +125,11 @@ export function resolveSceneZoomTarget({
@@ -31278,7 +31350,7 @@ index c2e520e..ec30c39 100644
  		if (camera?.key !== transition.key) {
  			if (camera) Object.assign(cursorFollowCamera, camera.endCamera);
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts b/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts
-index 160062f..3efb3e2 100644
+index 160062f5..3efb3e2f 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts
 +++ b/src/components/video-editor/videoPlayback/usePlaybackOptionEffects.ts
 @@ -1,4 +1,5 @@
@@ -31315,7 +31387,7 @@ index 160062f..3efb3e2 100644
  	return {};
  }
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackRenderer.ts b/src/components/video-editor/videoPlayback/usePlaybackRenderer.ts
-index 2b2f700..070d18c 100644
+index 2b2f7004..070d18ce 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackRenderer.ts
 +++ b/src/components/video-editor/videoPlayback/usePlaybackRenderer.ts
 @@ -96,6 +96,8 @@ export function usePlaybackRenderer(input: usePlaybackRendererInput) {
@@ -31328,7 +31400,7 @@ index 2b2f700..070d18c 100644
  
  			if (!mounted) {
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackTicker.ts b/src/components/video-editor/videoPlayback/usePlaybackTicker.ts
-index d85cfcb..e36c112 100644
+index d85cfcb7..e36c1124 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackTicker.ts
 +++ b/src/components/video-editor/videoPlayback/usePlaybackTicker.ts
 @@ -318,6 +318,7 @@ export function usePlaybackTicker(input: usePlaybackTickerInput) {
@@ -31340,7 +31412,7 @@ index d85cfcb..e36c112 100644
  			}
  
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackTransport.ts b/src/components/video-editor/videoPlayback/usePlaybackTransport.ts
-index df626d2..5e24509 100644
+index df626d23..5e245099 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackTransport.ts
 +++ b/src/components/video-editor/videoPlayback/usePlaybackTransport.ts
 @@ -1,5 +1,6 @@
@@ -31469,7 +31541,7 @@ index df626d2..5e24509 100644
  			clipPlaybackRef.current = null;
  
 diff --git a/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts b/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts
-index 45f78ad..472e3a6 100644
+index 45f78adc..472e3a65 100644
 --- a/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts
 +++ b/src/components/video-editor/videoPlayback/usePlaybackWebcamLayout.ts
 @@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
@@ -31736,7 +31808,7 @@ index 45f78ad..472e3a6 100644
  		webcamMargin,
  		webcamWidth,
 diff --git a/src/components/video-editor/videoPlayback/usePreviewMediaState.ts b/src/components/video-editor/videoPlayback/usePreviewMediaState.ts
-index 97597eb..97a4551 100644
+index 97597eb3..97a45517 100644
 --- a/src/components/video-editor/videoPlayback/usePreviewMediaState.ts
 +++ b/src/components/video-editor/videoPlayback/usePreviewMediaState.ts
 @@ -1,4 +1,5 @@
@@ -31755,7 +31827,7 @@ index 97597eb..97a4551 100644
  	}, [onError, timelineTime]);
  
 diff --git a/src/components/video-editor/videoPlayback/zoomRegionUtils.ts b/src/components/video-editor/videoPlayback/zoomRegionUtils.ts
-index f56d012..bf5fb37 100644
+index f56d012c..bf5fb37d 100644
 --- a/src/components/video-editor/videoPlayback/zoomRegionUtils.ts
 +++ b/src/components/video-editor/videoPlayback/zoomRegionUtils.ts
 @@ -1,4 +1,10 @@
@@ -32269,7 +32341,7 @@ index f56d012..bf5fb37 100644
  		? { ...activeRegion, transition: null }
  		: { region: null, strength: 0, zoomingOut: false, blendedScale: null, transition: null };
 diff --git a/src/components/video-editor/videoPlayback/zoomTransform.ts b/src/components/video-editor/videoPlayback/zoomTransform.ts
-index 7365034..f9eab1a 100644
+index 73650345..f9eab1a0 100644
 --- a/src/components/video-editor/videoPlayback/zoomTransform.ts
 +++ b/src/components/video-editor/videoPlayback/zoomTransform.ts
 @@ -1,4 +1,5 @@
@@ -32294,7 +32366,7 @@ index 7365034..f9eab1a 100644
  		scale: transform.scale,
  		x: transform.x,
 diff --git a/src/components/video-editor/webcamOverlay.test.ts b/src/components/video-editor/webcamOverlay.test.ts
-index 2cd535d..d025e88 100644
+index 2cd535d6..d025e886 100644
 --- a/src/components/video-editor/webcamOverlay.test.ts
 +++ b/src/components/video-editor/webcamOverlay.test.ts
 @@ -6,6 +6,7 @@ import {
@@ -32363,7 +32435,7 @@ index 2cd535d..d025e88 100644
  	const crop = { x: 0, y: 0, width: 0.5, height: 1 };
  	expect(getCropMatchedWebcamHeightPercent(40, 40, 1920, 1080, crop, "squircle")).toBe(40);
 diff --git a/src/components/video-editor/webcamOverlay.ts b/src/components/video-editor/webcamOverlay.ts
-index 3b04634..95fa357 100644
+index 3b046343..95fa3571 100644
 --- a/src/components/video-editor/webcamOverlay.ts
 +++ b/src/components/video-editor/webcamOverlay.ts
 @@ -38,6 +38,46 @@ export function getWebcamShapeExponent(shape?: WebcamShape): number {
@@ -32428,7 +32500,7 @@ index 3b04634..95fa357 100644
  		return `inset(0 round ${getWebcamCornerRadiusPx(roundness, width, height, shape)}px)`;
  	return `path('${getSquircleSvgPath({
 diff --git a/src/components/video-editor/webcamShapePath.ts b/src/components/video-editor/webcamShapePath.ts
-index d425dbc..15a4a35 100644
+index d425dbcd..15a4a35a 100644
 --- a/src/components/video-editor/webcamShapePath.ts
 +++ b/src/components/video-editor/webcamShapePath.ts
 @@ -1,6 +1,6 @@
@@ -32497,7 +32569,7 @@ index d425dbc..15a4a35 100644
  	if (!points.length) return;
  	ctx.moveTo(points[0].x, points[0].y);
 diff --git a/src/hooks/startNativeRecorder.ts b/src/hooks/startNativeRecorder.ts
-index 263f196..3d04cf8 100644
+index 263f196d..3d04cf8d 100644
 --- a/src/hooks/startNativeRecorder.ts
 +++ b/src/hooks/startNativeRecorder.ts
 @@ -1,4 +1,6 @@
@@ -32543,7 +32615,7 @@ index 263f196..3d04cf8 100644
  			console.warn(
  				"Native Windows capture failed, falling back to browser capture:",
 diff --git a/src/hooks/useRecorderStop.ts b/src/hooks/useRecorderStop.ts
-index c019b54..7ff00c3 100644
+index c019b547..7ff00c36 100644
 --- a/src/hooks/useRecorderStop.ts
 +++ b/src/hooks/useRecorderStop.ts
 @@ -1,5 +1,6 @@
@@ -32566,7 +32638,7 @@ index c019b54..7ff00c3 100644
  					nativeScreenRecording.current = false;
 diff --git a/src/i18n/androidBranding.test.ts b/src/i18n/androidBranding.test.ts
 new file mode 100644
-index 0000000..9a228db
+index 00000000..9a228db1
 --- /dev/null
 +++ b/src/i18n/androidBranding.test.ts
 @@ -0,0 +1,25 @@
@@ -32596,7 +32668,7 @@ index 0000000..9a228db
 +	expect(translateForLocale("en", "app.editorTitle")).toBe("Recordly Editor");
 +});
 diff --git a/src/i18n/locales/de/common.json b/src/i18n/locales/de/common.json
-index 02f3161..a5743fd 100644
+index 02f31612..a5743fde 100644
 --- a/src/i18n/locales/de/common.json
 +++ b/src/i18n/locales/de/common.json
 @@ -46,7 +46,7 @@
@@ -32609,7 +32681,7 @@ index 02f3161..a5743fd 100644
  		"errors": {
  			"unavailable": "Feedback ist erst verfügbar, wenn die Kontodienste eingerichtet sind.",
 diff --git a/src/i18n/locales/en/common.json b/src/i18n/locales/en/common.json
-index 01af732..fc60113 100644
+index 01af732c..fc601137 100644
 --- a/src/i18n/locales/en/common.json
 +++ b/src/i18n/locales/en/common.json
 @@ -51,8 +51,9 @@
@@ -32634,7 +32706,7 @@ index 01af732..fc60113 100644
  	},
  	"announcements": {
 diff --git a/src/i18n/locales/es/common.json b/src/i18n/locales/es/common.json
-index d11baf4..dc89508 100644
+index d11baf46..dc895083 100644
 --- a/src/i18n/locales/es/common.json
 +++ b/src/i18n/locales/es/common.json
 @@ -46,7 +46,7 @@
@@ -32647,7 +32719,7 @@ index d11baf4..dc89508 100644
  		"errors": {
  			"unavailable": "Los comentarios no están disponibles hasta que se configuren los servicios de cuenta.",
 diff --git a/src/i18n/locales/fr/common.json b/src/i18n/locales/fr/common.json
-index a541735..fb0f6eb 100644
+index a5417358..fb0f6eba 100644
 --- a/src/i18n/locales/fr/common.json
 +++ b/src/i18n/locales/fr/common.json
 @@ -46,7 +46,7 @@
@@ -32660,7 +32732,7 @@ index a541735..fb0f6eb 100644
  		"errors": {
  			"unavailable": "Les commentaires seront disponibles une fois les services de compte configurés.",
 diff --git a/src/i18n/locales/it/common.json b/src/i18n/locales/it/common.json
-index 2c1a388..2068960 100644
+index 2c1a388c..20689608 100644
 --- a/src/i18n/locales/it/common.json
 +++ b/src/i18n/locales/it/common.json
 @@ -46,7 +46,7 @@
@@ -32673,7 +32745,7 @@ index 2c1a388..2068960 100644
  		"errors": {
  			"unavailable": "I commenti saranno disponibili dopo la configurazione dei servizi dell’account.",
 diff --git a/src/i18n/locales/ja/common.json b/src/i18n/locales/ja/common.json
-index 5f15fa7..6455841 100644
+index 5f15fa75..64558418 100644
 --- a/src/i18n/locales/ja/common.json
 +++ b/src/i18n/locales/ja/common.json
 @@ -51,7 +51,7 @@
@@ -32686,7 +32758,7 @@ index 5f15fa7..6455841 100644
  		"errors": {
  			"unavailable": "アカウントサービスが設定されるまで、フィードバックは利用できません。",
 diff --git a/src/i18n/locales/ko/common.json b/src/i18n/locales/ko/common.json
-index 8e5d323..a331587 100644
+index 8e5d323f..a3315877 100644
 --- a/src/i18n/locales/ko/common.json
 +++ b/src/i18n/locales/ko/common.json
 @@ -46,7 +46,7 @@
@@ -32699,7 +32771,7 @@ index 8e5d323..a331587 100644
  		"errors": {
  			"unavailable": "계정 서비스가 구성되어야 피드백을 보낼 수 있습니다.",
 diff --git a/src/i18n/locales/nl/common.json b/src/i18n/locales/nl/common.json
-index 129e8ab..152d461 100644
+index 129e8aba..152d4611 100644
 --- a/src/i18n/locales/nl/common.json
 +++ b/src/i18n/locales/nl/common.json
 @@ -46,7 +46,7 @@
@@ -32712,7 +32784,7 @@ index 129e8ab..152d461 100644
  		"errors": {
  			"unavailable": "Feedback is pas beschikbaar nadat de accountdiensten zijn ingesteld.",
 diff --git a/src/i18n/locales/pt-BR/common.json b/src/i18n/locales/pt-BR/common.json
-index 0568ec4..e892f51 100644
+index 0568ec49..e892f516 100644
 --- a/src/i18n/locales/pt-BR/common.json
 +++ b/src/i18n/locales/pt-BR/common.json
 @@ -46,7 +46,7 @@
@@ -32725,7 +32797,7 @@ index 0568ec4..e892f51 100644
  		"errors": {
  			"unavailable": "O envio de comentários ficará disponível após a configuração dos serviços da conta.",
 diff --git a/src/i18n/locales/zh-CN/common.json b/src/i18n/locales/zh-CN/common.json
-index 6f7ea15..3df49cb 100644
+index 6f7ea156..3df49cb6 100644
 --- a/src/i18n/locales/zh-CN/common.json
 +++ b/src/i18n/locales/zh-CN/common.json
 @@ -46,7 +46,7 @@
@@ -32738,7 +32810,7 @@ index 6f7ea15..3df49cb 100644
  		"errors": {
  			"unavailable": "配置账户服务后才能使用反馈功能。",
 diff --git a/src/i18n/locales/zh-TW/common.json b/src/i18n/locales/zh-TW/common.json
-index 32b0590..8f6d5f3 100644
+index 32b05906..8f6d5f37 100644
 --- a/src/i18n/locales/zh-TW/common.json
 +++ b/src/i18n/locales/zh-TW/common.json
 @@ -46,7 +46,7 @@
@@ -32751,7 +32823,7 @@ index 32b0590..8f6d5f3 100644
  		"errors": {
  			"unavailable": "設定帳號服務後才能使用意見回饋功能。",
 diff --git a/src/i18n/messages.ts b/src/i18n/messages.ts
-index b647e9d..2ccfa49 100644
+index b647e9d2..2ccfa498 100644
 --- a/src/i18n/messages.ts
 +++ b/src/i18n/messages.ts
 @@ -1,3 +1,4 @@
@@ -32800,7 +32872,7 @@ index b647e9d..2ccfa49 100644
  }
 diff --git a/src/lib/analytics.ts b/src/lib/analytics.ts
 new file mode 100644
-index 0000000..9feb496
+index 00000000..9feb496b
 --- /dev/null
 +++ b/src/lib/analytics.ts
 @@ -0,0 +1,54 @@
@@ -32860,7 +32932,7 @@ index 0000000..9feb496
 +}
 diff --git a/src/lib/appDisplayName.ts b/src/lib/appDisplayName.ts
 new file mode 100644
-index 0000000..ca249ac
+index 00000000..ca249acd
 --- /dev/null
 +++ b/src/lib/appDisplayName.ts
 @@ -0,0 +1,3 @@
@@ -32868,7 +32940,7 @@ index 0000000..ca249ac
 +export const androidDisplayName: string | undefined = import.meta.env.VITE_ANDROID_DISPLAY_NAME;
 +export const appDisplayName = androidDisplayName ?? "Recordly";
 diff --git a/src/lib/auth/authDiagnostics.ts b/src/lib/auth/authDiagnostics.ts
-index e4dd246..110e870 100644
+index e4dd2465..110e8709 100644
 --- a/src/lib/auth/authDiagnostics.ts
 +++ b/src/lib/auth/authDiagnostics.ts
 @@ -4,6 +4,7 @@ export type SignInAction =
@@ -32881,7 +32953,7 @@ index e4dd246..110e870 100644
  	| "azure"
 diff --git a/src/lib/auth/firebaseAndroid.ts b/src/lib/auth/firebaseAndroid.ts
 new file mode 100644
-index 0000000..4e2fa16
+index 00000000..4e2fa160
 --- /dev/null
 +++ b/src/lib/auth/firebaseAndroid.ts
 @@ -0,0 +1,150 @@
@@ -33036,7 +33108,7 @@ index 0000000..4e2fa16
 +	} as User;
 +}
 diff --git a/src/lib/auth/recordlyAuth.test.ts b/src/lib/auth/recordlyAuth.test.ts
-index 470ffdc..7651211 100644
+index 470ffdcf..7651211d 100644
 --- a/src/lib/auth/recordlyAuth.test.ts
 +++ b/src/lib/auth/recordlyAuth.test.ts
 @@ -141,7 +141,10 @@ it.each([
@@ -33112,7 +33184,7 @@ index 470ffdc..7651211 100644
  	const { sendSignInCode, signInWithEmail } = await import("./recordlyAuth");
  	await sendSignInCode("owner@example.test", { legalAccepted: true }, "captcha-code-token");
 diff --git a/src/lib/auth/recordlyAuth.ts b/src/lib/auth/recordlyAuth.ts
-index 3da02a9..e40fa24 100644
+index 3da02a93..e40fa240 100644
 --- a/src/lib/auth/recordlyAuth.ts
 +++ b/src/lib/auth/recordlyAuth.ts
 @@ -1,5 +1,7 @@
@@ -33221,7 +33293,7 @@ index 3da02a9..e40fa24 100644
  	if (error) throw error;
 diff --git a/src/lib/exporter/androidAacPriming.ts b/src/lib/exporter/androidAacPriming.ts
 new file mode 100644
-index 0000000..b9d7a76
+index 00000000..b9d7a764
 --- /dev/null
 +++ b/src/lib/exporter/androidAacPriming.ts
 @@ -0,0 +1,87 @@
@@ -33314,7 +33386,7 @@ index 0000000..b9d7a76
 +}
 diff --git a/src/lib/exporter/androidAudio.test.ts b/src/lib/exporter/androidAudio.test.ts
 new file mode 100644
-index 0000000..dc2d006
+index 00000000..dc2d0062
 --- /dev/null
 +++ b/src/lib/exporter/androidAudio.test.ts
 @@ -0,0 +1,101 @@
@@ -33420,7 +33492,7 @@ index 0000000..dc2d006
 +	expect(addAudioChunk).toHaveBeenCalledTimes(23);
 +});
 diff --git a/src/lib/exporter/audioEncoder.ts b/src/lib/exporter/audioEncoder.ts
-index 82afbb6..914def2 100644
+index 82afbb6a..914def2f 100644
 --- a/src/lib/exporter/audioEncoder.ts
 +++ b/src/lib/exporter/audioEncoder.ts
 @@ -1,5 +1,7 @@
@@ -33548,7 +33620,7 @@ index 82afbb6..914def2 100644
  
  	async renderEditedAudioTrack(
 diff --git a/src/lib/exporter/audioMediaProcessor.ts b/src/lib/exporter/audioMediaProcessor.ts
-index 3e4e11a..93433fe 100644
+index 3e4e11ac..93433fef 100644
 --- a/src/lib/exporter/audioMediaProcessor.ts
 +++ b/src/lib/exporter/audioMediaProcessor.ts
 @@ -117,6 +117,7 @@ export class AudioMediaProcessor extends AudioTimelineProcessor {
@@ -33560,7 +33632,7 @@ index 3e4e11a..93433fe 100644
  
  			const audioStream = demuxer.read("audio");
 diff --git a/src/lib/exporter/audioProcessorBase.ts b/src/lib/exporter/audioProcessorBase.ts
-index 0784250..d1b0358 100644
+index 07842504..d1b03581 100644
 --- a/src/lib/exporter/audioProcessorBase.ts
 +++ b/src/lib/exporter/audioProcessorBase.ts
 @@ -1,8 +1,17 @@
@@ -33582,7 +33654,7 @@ index 0784250..d1b0358 100644
  	protected onProgress?: (progress: number) => void;
  	protected createWavHeader(
 diff --git a/src/lib/exporter/audioTranscodeProcessor.ts b/src/lib/exporter/audioTranscodeProcessor.ts
-index 209a280..e206e3e 100644
+index 209a280a..e206e3ec 100644
 --- a/src/lib/exporter/audioTranscodeProcessor.ts
 +++ b/src/lib/exporter/audioTranscodeProcessor.ts
 @@ -15,6 +15,7 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
@@ -33674,7 +33746,7 @@ index 209a280..e206e3e 100644
  				}
  			}
 diff --git a/src/lib/exporter/exportSavePolicy.ts b/src/lib/exporter/exportSavePolicy.ts
-index c48516e..a2071e2 100644
+index c48516ed..a2071e2c 100644
 --- a/src/lib/exporter/exportSavePolicy.ts
 +++ b/src/lib/exporter/exportSavePolicy.ts
 @@ -1,3 +1,5 @@
@@ -33695,7 +33767,7 @@ index c48516e..a2071e2 100644
 +	return `The ${normalizedExtension.toUpperCase()} export could not be saved through the temp-file streaming path, and ${appDisplayName} will not fall back to the legacy in-memory path for MP4 exports. Please retry the export.`;
  }
 diff --git a/src/lib/exporter/gifExporterConfig.ts b/src/lib/exporter/gifExporterConfig.ts
-index 4078de4..d0a4161 100644
+index 4078de49..d0a41613 100644
 --- a/src/lib/exporter/gifExporterConfig.ts
 +++ b/src/lib/exporter/gifExporterConfig.ts
 @@ -127,6 +127,7 @@ export function buildGifFrameRendererConfig(
@@ -33707,7 +33779,7 @@ index 4078de4..d0a4161 100644
  		wallpaper: config.wallpaper,
  		zoomRegions: config.zoomRegions,
 diff --git a/src/lib/exporter/legacyFramePipeline.ts b/src/lib/exporter/legacyFramePipeline.ts
-index 24a7e23..4aeaea4 100644
+index 24a7e237..4aeaea49 100644
 --- a/src/lib/exporter/legacyFramePipeline.ts
 +++ b/src/lib/exporter/legacyFramePipeline.ts
 @@ -129,6 +129,8 @@ export async function renderFrame(
@@ -33720,7 +33792,7 @@ index 24a7e23..4aeaea4 100644
  	}
  
 diff --git a/src/lib/exporter/legacyFrameRendererContext.ts b/src/lib/exporter/legacyFrameRendererContext.ts
-index 734a5aa..886790a 100644
+index 734a5aaf..886790a2 100644
 --- a/src/lib/exporter/legacyFrameRendererContext.ts
 +++ b/src/lib/exporter/legacyFrameRendererContext.ts
 @@ -6,6 +6,7 @@ import type {
@@ -33740,7 +33812,7 @@ index 734a5aa..886790a 100644
  	height: number;
  	preferredRenderBackend?: "webgl" | "webgpu";
 diff --git a/src/lib/exporter/legacyVideoExportPipeline.ts b/src/lib/exporter/legacyVideoExportPipeline.ts
-index 5889862..46a35ad 100644
+index 58898624..46a35ad9 100644
 --- a/src/lib/exporter/legacyVideoExportPipeline.ts
 +++ b/src/lib/exporter/legacyVideoExportPipeline.ts
 @@ -1,4 +1,4 @@
@@ -33798,7 +33870,7 @@ index 5889862..46a35ad 100644
  						),
  						"audio processing",
 diff --git a/src/lib/exporter/modernExportFinalize.ts b/src/lib/exporter/modernExportFinalize.ts
-index 50c003e..17a2a64 100644
+index 50c003e2..17a2a64c 100644
 --- a/src/lib/exporter/modernExportFinalize.ts
 +++ b/src/lib/exporter/modernExportFinalize.ts
 @@ -1,4 +1,4 @@
@@ -33869,7 +33941,7 @@ index 50c003e..17a2a64 100644
  					),
  					"audio processing",
 diff --git a/src/lib/exporter/modernExportFlowControl.ts b/src/lib/exporter/modernExportFlowControl.ts
-index 13fbad4..32c9e6f 100644
+index 13fbad48..32c9e6f3 100644
 --- a/src/lib/exporter/modernExportFlowControl.ts
 +++ b/src/lib/exporter/modernExportFlowControl.ts
 @@ -105,8 +105,9 @@ export class ModernExportFlowControl {
@@ -33885,7 +33957,7 @@ index 13fbad4..32c9e6f 100644
  				clearTimeout(timer);
  				this.encodeCapacityWaiters.delete(wake);
 diff --git a/src/lib/exporter/modernExportFrames.ts b/src/lib/exporter/modernExportFrames.ts
-index 8c6797e..80d15ad 100644
+index 8c6797e9..80d15ad8 100644
 --- a/src/lib/exporter/modernExportFrames.ts
 +++ b/src/lib/exporter/modernExportFrames.ts
 @@ -1,4 +1,5 @@
@@ -33948,7 +34020,7 @@ index 8c6797e..80d15ad 100644
  		session.metrics.decodeLoopTimeMs = getNowMs() - decodeLoopStartedAt;
  	}
 diff --git a/src/lib/exporter/modernExportPipeline.ts b/src/lib/exporter/modernExportPipeline.ts
-index 17bb89f..3c0c732 100644
+index 17bb89f0..3c0c732f 100644
 --- a/src/lib/exporter/modernExportPipeline.ts
 +++ b/src/lib/exporter/modernExportPipeline.ts
 @@ -115,7 +115,7 @@ export async function runModernExport(session: Session, hooks: Hooks): Promise<E
@@ -33970,7 +34042,7 @@ index 17bb89f..3c0c732 100644
  				return {
  					success: false,
 diff --git a/src/lib/exporter/modernExportPrepare.ts b/src/lib/exporter/modernExportPrepare.ts
-index fdd8395..9a75c5b 100644
+index fdd83956..9a75c5bb 100644
 --- a/src/lib/exporter/modernExportPrepare.ts
 +++ b/src/lib/exporter/modernExportPrepare.ts
 @@ -1,4 +1,5 @@
@@ -34050,7 +34122,7 @@ index fdd8395..9a75c5b 100644
  
  	console.log("[VideoExporter] Original duration:", videoInfo.duration, "s");
 diff --git a/src/lib/exporter/modernExportResources.ts b/src/lib/exporter/modernExportResources.ts
-index 31e2b78..f826298 100644
+index 31e2b780..f8262984 100644
 --- a/src/lib/exporter/modernExportResources.ts
 +++ b/src/lib/exporter/modernExportResources.ts
 @@ -10,8 +10,14 @@ export class ModernBrowserResources {
@@ -34081,7 +34153,7 @@ index 31e2b78..f826298 100644
  
  		if (this.streamingDecoder) {
 diff --git a/src/lib/exporter/modernFrameRenderer.ts b/src/lib/exporter/modernFrameRenderer.ts
-index da549a4..8bf9e6b 100644
+index da549a47..8bf9e6b4 100644
 --- a/src/lib/exporter/modernFrameRenderer.ts
 +++ b/src/lib/exporter/modernFrameRenderer.ts
 @@ -1,4 +1,5 @@
@@ -34221,7 +34293,7 @@ index da549a4..8bf9e6b 100644
  
  	getCanvas(): HTMLCanvasElement {
 diff --git a/src/lib/exporter/modernFrameTypes.ts b/src/lib/exporter/modernFrameTypes.ts
-index ee9bb9d..592f237 100644
+index ee9bb9db..592f2371 100644
 --- a/src/lib/exporter/modernFrameTypes.ts
 +++ b/src/lib/exporter/modernFrameTypes.ts
 @@ -5,6 +5,7 @@ import type {
@@ -34241,7 +34313,7 @@ index ee9bb9d..592f237 100644
  	height: number;
  	preferredRenderBackend?: ExportRenderBackend;
 diff --git a/src/lib/exporter/modernWebCodecsBackend.ts b/src/lib/exporter/modernWebCodecsBackend.ts
-index 8976793..5810aee 100644
+index 89767938..5810aee1 100644
 --- a/src/lib/exporter/modernWebCodecsBackend.ts
 +++ b/src/lib/exporter/modernWebCodecsBackend.ts
 @@ -53,7 +53,11 @@ export async function encodeRenderedFrame(
@@ -34297,7 +34369,7 @@ index 8976793..5810aee 100644
  					route: "webcodecs",
  					status: "selected",
 diff --git a/src/lib/exporter/muxer.ts b/src/lib/exporter/muxer.ts
-index 54e551c..84d71b0 100644
+index 54e551c9..84d71b04 100644
 --- a/src/lib/exporter/muxer.ts
 +++ b/src/lib/exporter/muxer.ts
 @@ -9,6 +9,7 @@ import {
@@ -34337,7 +34409,7 @@ index 54e551c..84d71b0 100644
  
  		if (this.mode === "stream") {
 diff --git a/src/lib/exporter/offlineAudioProcessor.ts b/src/lib/exporter/offlineAudioProcessor.ts
-index 0221de3..8ad2179 100644
+index 0221de3c..8ad21798 100644
 --- a/src/lib/exporter/offlineAudioProcessor.ts
 +++ b/src/lib/exporter/offlineAudioProcessor.ts
 @@ -12,6 +12,7 @@ import {
@@ -34489,7 +34561,7 @@ index 0221de3..8ad2179 100644
  		}
  	}
 diff --git a/src/lib/exporter/sourceRedaction.ts b/src/lib/exporter/sourceRedaction.ts
-index dcdcfd7..6e9c1c7 100644
+index dcdcfd71..6e9c1c7a 100644
 --- a/src/lib/exporter/sourceRedaction.ts
 +++ b/src/lib/exporter/sourceRedaction.ts
 @@ -11,6 +11,8 @@ export interface SourceRedactionOptions {
@@ -34511,7 +34583,7 @@ index dcdcfd7..6e9c1c7 100644
  		const height = Math.floor(options.height);
  		if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
 diff --git a/src/lib/exporter/streamingDecodeAttempt.ts b/src/lib/exporter/streamingDecodeAttempt.ts
-index 15320d0..081d16d 100644
+index 15320d05..081d16d7 100644
 --- a/src/lib/exporter/streamingDecodeAttempt.ts
 +++ b/src/lib/exporter/streamingDecodeAttempt.ts
 @@ -1,4 +1,5 @@
@@ -34571,7 +34643,7 @@ index 15320d0..081d16d 100644
  				const segmentFrameCount = segmentOutputFrameCounts[segmentIdx];
  				if (segmentFrameIndex >= segmentFrameCount) {
 diff --git a/src/lib/exporter/streamingDecoder.test.ts b/src/lib/exporter/streamingDecoder.test.ts
-index 32c2dcb..db6bddb 100644
+index 32c2dcbe..db6bddb0 100644
 --- a/src/lib/exporter/streamingDecoder.test.ts
 +++ b/src/lib/exporter/streamingDecoder.test.ts
 @@ -1,4 +1,5 @@
@@ -34652,7 +34724,7 @@ index 32c2dcb..db6bddb 100644
  		const info = await mockDemuxerGetMediaInfo();
  		mockDemuxerGetMediaInfo.mockResolvedValueOnce({
 diff --git a/src/lib/exporter/streamingDecoder.ts b/src/lib/exporter/streamingDecoder.ts
-index 3e8415e..29b5924 100644
+index 3e8415e5..29b59240 100644
 --- a/src/lib/exporter/streamingDecoder.ts
 +++ b/src/lib/exporter/streamingDecoder.ts
 @@ -171,6 +171,10 @@ export class StreamingVideoDecoder {
@@ -34692,7 +34764,7 @@ index 3e8415e..29b5924 100644
  		}
  		await emitGapsUntil(
 diff --git a/src/lib/exporter/streamingDecoderSupport.ts b/src/lib/exporter/streamingDecoderSupport.ts
-index 80b6a07..963a943 100644
+index 80b6a07e..963a943b 100644
 --- a/src/lib/exporter/streamingDecoderSupport.ts
 +++ b/src/lib/exporter/streamingDecoderSupport.ts
 @@ -12,6 +12,8 @@ export interface DecodedVideoInfo {
@@ -34705,7 +34777,7 @@ index 80b6a07..963a943 100644
  
  export interface VideoDecodeFailureContext {
 diff --git a/src/lib/feedback/diagnostics.test.ts b/src/lib/feedback/diagnostics.test.ts
-index 1bc3ed6..65dbafe 100644
+index 1bc3ed6c..65dbafe5 100644
 --- a/src/lib/feedback/diagnostics.test.ts
 +++ b/src/lib/feedback/diagnostics.test.ts
 @@ -44,3 +44,61 @@ it("bounds final JSON bytes for Unicode, escapes, and oversized metadata", async
@@ -34771,7 +34843,7 @@ index 1bc3ed6..65dbafe 100644
 +	}
 +});
 diff --git a/src/lib/feedback/diagnostics.ts b/src/lib/feedback/diagnostics.ts
-index ebf37b8..cb9cc8e 100644
+index ebf37b81..cb9cc8e6 100644
 --- a/src/lib/feedback/diagnostics.ts
 +++ b/src/lib/feedback/diagnostics.ts
 @@ -1,10 +1,23 @@
@@ -35132,7 +35204,7 @@ index ebf37b8..cb9cc8e 100644
 +	return buildBugReport(exportLogs, nativeSection);
 +}
 diff --git a/src/lib/feedback/exportDiagnostics.ts b/src/lib/feedback/exportDiagnostics.ts
-index 3fba636..3659b65 100644
+index 3fba6362..3659b656 100644
 --- a/src/lib/feedback/exportDiagnostics.ts
 +++ b/src/lib/feedback/exportDiagnostics.ts
 @@ -155,6 +155,7 @@ export function createExportDiagnostics(
@@ -35145,7 +35217,7 @@ index 3fba636..3659b65 100644
  				});
 diff --git a/src/lib/feedback/sessionSnapshot.ts b/src/lib/feedback/sessionSnapshot.ts
 new file mode 100644
-index 0000000..789a7ac
+index 00000000..789a7acd
 --- /dev/null
 +++ b/src/lib/feedback/sessionSnapshot.ts
 @@ -0,0 +1,35 @@
@@ -35185,7 +35257,7 @@ index 0000000..789a7ac
 +	return snapshots;
 +}
 diff --git a/src/lib/feedback/submitFeedback.ts b/src/lib/feedback/submitFeedback.ts
-index 01cf37d..1db56c2 100644
+index 01cf37d2..1db56c28 100644
 --- a/src/lib/feedback/submitFeedback.ts
 +++ b/src/lib/feedback/submitFeedback.ts
 @@ -1,5 +1,7 @@
@@ -35309,7 +35381,7 @@ index 01cf37d..1db56c2 100644
  		throw new FeedbackError("Feedback is unavailable until account services are configured.");
 diff --git a/src/lib/feedback/submitFeedbackAndroid.test.ts b/src/lib/feedback/submitFeedbackAndroid.test.ts
 new file mode 100644
-index 0000000..870d42c
+index 00000000..870d42c9
 --- /dev/null
 +++ b/src/lib/feedback/submitFeedbackAndroid.test.ts
 @@ -0,0 +1,67 @@
@@ -35382,7 +35454,7 @@ index 0000000..870d42c
 +});
 diff --git a/vite.android.config.mjs b/vite.android.config.mjs
 new file mode 100644
-index 0000000..95c4c27
+index 00000000..95c4c27f
 --- /dev/null
 +++ b/vite.android.config.mjs
 @@ -0,0 +1,64 @@

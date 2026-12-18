@@ -130,6 +130,10 @@ class NativeBridge(
 
     init {
         migrateLegacyRecordings(File(context.filesDir, "recordings"))
+        // Reclaim scratch imports and imported wallpapers left unreferenced by a
+        // process death, off the main thread and throttled to once an hour;
+        // the sweep itself also only touches files older than an hour.
+        worker.execute { sweepOrphanMediaFiles(force = false) }
     }
 
     /**
@@ -1904,6 +1908,12 @@ class NativeBridge(
                 deleted.put(raw)
             }
         }
+        // Library cleanup is the other moment orphans are minted (a project
+        // trashed without its sources, a wallpaper since replaced), so sweep
+        // here too. The sweep adds nothing to this answer's shape, and the
+        // age/protection rules still apply in full — `force` only bypasses
+        // the hourly throttle.
+        sweepOrphanMediaFiles(force = true)
         return JSONObject().apply {
             put("success", true)
             put("value", JSONObject().apply {
@@ -2519,6 +2529,126 @@ class NativeBridge(
                     Log.w(TAG, "could not delete the staged bundle ${bundle.name}")
                 }
             }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Orphan scratch / imported-wallpaper sweep
+    // ------------------------------------------------------------------ //
+
+    /**
+     * Deletes `.recordly-media/` import outputs and `imported-wallpapers/`
+     * files that nothing references any more — the remains of imports the
+     * process died before `finishRecordingImport`, projects deleted without
+     * their sources, and wallpapers since replaced in the saved projects and
+     * editor preferences.
+     *
+     * A file is only ever deleted when *all* of these hold (enforced in
+     * [ProjectStore.sweepOrphanMedia]): no surviving project references it,
+     * it is not in [orphanProtectedPaths], and its whole sidecar group is
+     * older than [ORPHAN_MIN_AGE_MS]. The age rule is what protects a file in
+     * the gap between its creation and the renderer persisting a reference to
+     * it. Runs at most once per [ORPHAN_SWEEP_INTERVAL_MS] unless [force], and
+     * never while a take is in progress.
+     */
+    private fun sweepOrphanMediaFiles(force: Boolean) {
+        if (CaptureSession.isRecording()) return
+        if (!orphanSweepInFlight.compareAndSet(false, true)) return
+        try {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastOrphanSweepMs.get() < ORPHAN_SWEEP_INTERVAL_MS) return
+            // Stamp before sweeping so a failed pass throttles retries too.
+            lastOrphanSweepMs.set(now)
+            val deleted = projects.sweepOrphanMedia(
+                directories = listOf(
+                    media.ownedFile(IMPORT_DIR),
+                    media.ownedFile(WALLPAPER_DIR),
+                ),
+                extraProtected = ::orphanProtectedPaths,
+                minAgeMs = ORPHAN_MIN_AGE_MS,
+                nowMs = now,
+            )
+            if (deleted > 0) Log.i(TAG, "orphan media sweep removed $deleted file(s)")
+        } catch (error: Throwable) {
+            Log.w(TAG, "orphan media sweep failed", error)
+        } finally {
+            orphanSweepInFlight.set(false)
+        }
+    }
+
+    /**
+     * Live paths a sweep must never touch, canonical: import outputs the
+     * renderer has not accepted yet, the currently open video (which an import
+     * makes current, so a committed-but-unsaved join stays covered), and every
+     * media file the editor preferences reference. Re-queried by the sweep
+     * inside the project store's monitor, so it reflects the moment of
+     * deletion rather than the moment the sweep was scheduled.
+     */
+    private fun orphanProtectedPaths(): Set<String> {
+        val result = mutableSetOf<String>()
+        fun protect(file: File?) {
+            file ?: return
+            runCatching { file.canonicalPath }.getOrNull()?.let(result::add)
+        }
+        protect(currentVideo)
+        for (path in pendingImports) protect(File(path))
+        result += editorPreferencesProtectedPaths()
+        return result
+    }
+
+    private fun editorPreferencesProtectedPaths(): Set<String> {
+        val result = mutableSetOf<String>()
+        fun visit(value: Any?) {
+            when (value) {
+                is String -> resolveProtectedMedia(value)?.let(result::add)
+                is JSONArray -> for (index in 0 until value.length()) visit(value.opt(index))
+                is JSONObject -> {
+                    val keys = value.keys()
+                    while (keys.hasNext()) visit(value.opt(keys.next()))
+                }
+            }
+        }
+        visit(settings.get(TouchPresentation.EDITOR_PREFERENCES_KEY))
+        return result
+    }
+
+    /**
+     * Resolves a stored preference string (a served `/media/...` URL, a
+     * `file://` URL, or a plain absolute path) to its canonical path, but only
+     * inside the media root — bundled assets such as `/wallpapers/x.jpg` are
+     * not ours to protect or to delete.
+     */
+    private fun resolveProtectedMedia(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val base = baseUrl()
+        val relative = when {
+            base.isNotEmpty() && trimmed.startsWith(base + MediaRegistry.MEDIA_PREFIX) ->
+                trimmed.removePrefix(base + MediaRegistry.MEDIA_PREFIX)
+            trimmed.startsWith(MediaRegistry.MEDIA_PREFIX) ->
+                trimmed.removePrefix(MediaRegistry.MEDIA_PREFIX)
+            trimmed.startsWith("http://127.0.0.1") || trimmed.startsWith("http://localhost") -> {
+                val path = trimmed.substringAfter("://").substringAfter('/', "")
+                if (!path.startsWith("media/")) return null
+                path.removePrefix("media/")
+            }
+            trimmed.startsWith("file://") -> {
+                val file = runCatching { File(java.net.URI(trimmed)) }.getOrNull() ?: return null
+                return protectedCanonical(file)
+            }
+            trimmed.startsWith("/") -> return protectedCanonical(File(trimmed))
+            else -> return null
+        }
+        val decoded = runCatching {
+            java.net.URLDecoder.decode(relative.substringBefore('?').replace("+", "%2B"), "UTF-8")
+        }.getOrNull() ?: return null
+        val file = media.resolve(decoded) ?: return null
+        return protectedCanonical(file)
+    }
+
+    private fun protectedCanonical(file: File): String? {
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return null
+        val root = runCatching { media.ownedFile("").canonicalFile }.getOrNull() ?: return null
+        return canonical.path.takeIf { it.startsWith(root.path + File.separator) }
     }
 
     /** Renames across the same filesystem; falls back to copy + delete. */
@@ -3235,5 +3365,20 @@ class NativeBridge(
          * strand the user's files in a hidden directory.
          */
         val undoBatches = ConcurrentHashMap<String, TrashBatch>()
+
+        /**
+         * Orphan scratch/wallpaper younger than this is never swept, however
+         * unreferenced it looks: between an import finishing and the renderer
+         * saving the project or preferences that reference it, the file is
+         * legitimately unreferenced on disk.
+         */
+        const val ORPHAN_MIN_AGE_MS = 60L * 60L * 1000L
+
+        /** Background sweeps run at most this often; `force` bypasses only this. */
+        const val ORPHAN_SWEEP_INTERVAL_MS = ORPHAN_MIN_AGE_MS
+
+        /** Process-wide like [undoBatches]: a bridge is built per activity. */
+        val lastOrphanSweepMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val orphanSweepInFlight = AtomicBoolean(false)
     }
 }
