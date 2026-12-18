@@ -371,30 +371,25 @@ most every 100 ms. Export diagnostics include the audio processing time.
 
 ## Open work
 
-- Floating controls **during** capture reuse the recorder WebView (its host
-  is reparented into a system overlay window on capture start) but
-  render an **HTML pill**, not Sileo's SVG silhouette: the overlay WebView
-  painted the SVG goo shape from a stale, shrunken raster (a 138x40 rect
-  painting at ~60x18 in measured frames), while HTML layers painted
-  correctly — that mismatch read as the dots/timer popping out of the pill.
-  The pill is a flat 94x40dp capsule (1px outline, no shadow) matching the
-  reference Halogen timer, with the dot-wave + pause-aware timer inside one
-  fixed-size graphic; it never resizes or reflows during a take. Tapping it
-  opens a **separate controls panel window** (Pause/Resume, Stop, Hide)
-  anchored below/above the pill and clamped to the display, which fades and
-  scales in inside its fixed-size window — the pill's window is untouched,
-  so opening controls cannot move or wiggle it. The pill is draggable:
-  `OverlayRoot` treats it as a drag handle and applies at most one window
-  move per animation frame; its position persists as display fractions
-  (`hudCenterX/Y`) across takes and app restarts, and dragging dismisses an
-  open panel. The HUD windows deliberately do **not** use `FLAG_SECURE`:
-  both the API 37 emulator and the tested Nord 5 paint secure overlay
-  windows as a window-sized black patch inside MediaProjection recordings,
-  which looked like a hole punched through the captured content. Without
-  the flag the take shows the counter exactly as it floats (the real
-  pill/panel over the content). A counter-free take is available by
-  choosing the single app in the Android consent dropdown. **Hide**
-  dismisses the HUD for a take (the notification remains as fallback).
+- Floating controls **during** capture destroy the Sileo setup `WebView` and
+  mount the native `HalogenTimerView` inside the compact system overlay window
+  (40dp pill height, 1px `#535159` outline, `#19171F` capsule, 30 fps Halogen
+  dot wave and pause-aware `m:ss` timer; zero Chromium renderer or JS heap
+  resident during the take). Tapping it opens a **separate controls panel
+  window** (Pause/Resume, Stop, Hide) anchored below/above the pill and clamped
+  to the display, which fades and scales in inside its fixed-size window — the
+  pill's window is untouched, so opening controls cannot move or wiggle it. The
+  pill is draggable: `OverlayRoot` treats it as a drag handle and applies at
+  most one window move per animation frame; its position persists as display
+  fractions (`hudCenterX/Y`) across takes and app restarts, and dragging
+  dismisses an open panel. The HUD windows deliberately do **not** use
+  `FLAG_SECURE`: both the API 37 emulator and the tested Nord 5 paint secure
+  overlay windows as a window-sized black patch inside MediaProjection
+  recordings, which looked like a hole punched through the captured content.
+  Without the flag the take shows the counter exactly as it floats (the real
+  pill/panel over the content). A counter-free take is available by choosing
+  the single app in the Android consent dropdown. **Hide** dismisses the HUD
+  for a take (the notification remains as fallback).
 - Camera capture is verified on the API 37 emulator and the Nord 5: a valid
   1280×720 H.264 `<take>-webcam.mp4` with rotation −90, the `-webcam.json`
   offset, and a decoded 720×1280 bubble in the editor (including after the

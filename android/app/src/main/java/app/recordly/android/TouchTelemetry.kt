@@ -114,6 +114,8 @@ object TouchTelemetry {
     private var sessionStartUptime = 0L
     private var collectingSinceUptime = 0L
     private var started = false
+    @Volatile
+    private var activeSegmentFast: Long? = null
 
     /**
      * Pause state. A recording pause removes a span from the video, so it has to
@@ -183,6 +185,7 @@ object TouchTelemetry {
             paused = false
             pauseStartedUptime = 0L
             pausedTotalMs = 0L
+            activeSegmentFast = collectingSinceUptime
             pressDownUptime = 0L
             pendingClick = null
             lastAcceptedClick = null
@@ -200,6 +203,7 @@ object TouchTelemetry {
         started = false
         paused = false
         pauseStartedUptime = 0L
+        activeSegmentFast = null
     }
 
     fun isStarted(): Boolean = synchronized(lock) { started }
@@ -228,6 +232,7 @@ object TouchTelemetry {
             pressDownUptime = 0L
             paused = true
             pauseStartedUptime = atUptime
+            activeSegmentFast = null
             lastAcceptedClick = null
             lastAcceptedClickSample = null
             pausedTotalMs
@@ -248,6 +253,7 @@ object TouchTelemetry {
             pauseStartedUptime = 0L
             collectingSinceUptime = atUptime
             paused = false
+            activeSegmentFast = collectingSinceUptime
             pausedTotalMs
         }
 
@@ -304,9 +310,7 @@ object TouchTelemetry {
     fun hasSession(): Boolean = synchronized(lock) { started }
 
     /** Distinguish delayed callbacks from different takes and pause segments. */
-    fun activeSegment(): Long? = synchronized(lock) {
-        if (started && !paused) collectingSinceUptime else null
-    }
+    fun activeSegment(): Long? = activeSegmentFast
 
     fun currentPausedTotalMs(): Long = synchronized(lock) { pausedTotalMs }
 
@@ -700,7 +704,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private val subscriptionWatch = object : Runnable {
         override fun run() {
             watchSubscription()
-            handler.postDelayed(this, SUBSCRIPTION_WATCH_MS)
+            val interval = if (segment != null) SUBSCRIPTION_WATCH_MS else SUBSCRIPTION_WATCH_IDLE_MS
+            handler.postDelayed(this, interval)
         }
     }
 
@@ -812,12 +817,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         // Warm the launcher-label cache now, on a background thread, so the
         // first Home event of a take never pays the loading cost inline.
         resolveLaunchLabels()
-        beatRunning = true
-        lastBeatUptime = SystemClock.uptimeMillis()
+        beatRunning = false
         handler.removeCallbacks(beat)
-        handler.post(beat)
         handler.removeCallbacks(subscriptionWatch)
-        handler.postDelayed(subscriptionWatch, SUBSCRIPTION_WATCH_MS)
+        handler.postDelayed(subscriptionWatch, SUBSCRIPTION_WATCH_IDLE_MS)
         // The session boundary belongs to capture, not to this service: taps
         // only become telemetry while a recording is running, and their times
         // are relative to the first encoded frame. Connecting here used to open
@@ -864,7 +867,20 @@ class TelemetryAccessibilityService : AccessibilityService() {
             }
             // Rebuild the visible controls if recording resumed or the system
             // rebound us while an app was already open on a static screen.
-            if (active != null) scheduleClickCacheRefresh()
+            if (active != null) {
+                val metrics = resources.displayMetrics
+                TouchTelemetry.setScreenSize(metrics.widthPixels, metrics.heightPixels)
+                scheduleClickCacheRefresh()
+                if (!beatRunning) {
+                    beatRunning = true
+                    lastBeatUptime = SystemClock.uptimeMillis()
+                    handler.removeCallbacks(beat)
+                    handler.post(beat)
+                }
+            } else {
+                beatRunning = false
+                handler.removeCallbacks(beat)
+            }
         }
     }
 
@@ -874,8 +890,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         // Even bounds and control IDs are read only during active capture.
         if (active == null) return
         TouchTelemetry.countSignal("events")
-        val metrics = resources.displayMetrics
-        TouchTelemetry.setScreenSize(metrics.widthPixels, metrics.heightPixels)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val metrics = resources.displayMetrics
+            TouchTelemetry.setScreenSize(metrics.widthPixels, metrics.heightPixels)
+        }
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ||
             event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END
         ) {
@@ -982,7 +1000,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
         Thread({
             while (!serviceDestroyed) {
                 try {
-                    Thread.sleep(1_000L)
+                    Thread.sleep(if (beatRunning) 1_000L else 2_500L)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
@@ -1573,8 +1591,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
 
         fun visit(node: AccessibilityNodeInfo) {
-            if (visited++ >= MAX_HOME_ICON_NODES) return
-            if (node.isClickable && node.isVisibleToUser) {
+            if (visited++ >= MAX_HOME_ICON_NODES || !node.isVisibleToUser) return
+            if (node.isClickable) {
                 val rect = Rect().also(node::getBoundsInScreen)
                 if (TouchTelemetry.isLauncherIcon(rect)) {
                     val directText = node.text?.toString()?.trim()
@@ -2159,25 +2177,26 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val PIXEL_PREDICTED_PREFIX = "Predicted app:"
         private const val DOCK_SPLASH_TIMEOUT_MS = 3500L
         private const val SUBSCRIPTION_WATCH_MS = 1_000L
+        private const val SUBSCRIPTION_WATCH_IDLE_MS = 5_000L
         private const val RECOVERY_RETRY_MS = 3_000L
-        private const val BEAT_MS = 400L
+        private const val BEAT_MS = 1_000L
         private const val STALL_THRESHOLD_MS = 2_500L
         private const val CLICK_CACHE_QUIET_MS = 180L
         private const val CLICK_CACHE_MIN_INTERVAL_MS = 650L
         private const val CLICK_CACHE_MAX_WAIT_MS = 850L
-        private const val CONTENT_QUIET_MS = 300L
-        private const val CONTENT_MIN_INTERVAL_MS = 1_200L
-        private const val CONTENT_MAX_WAIT_MS = 2_400L
+        private const val CONTENT_QUIET_MS = 450L
+        private const val CONTENT_MIN_INTERVAL_MS = 2_500L
+        private const val CONTENT_MAX_WAIT_MS = 6_000L
         private const val CLICK_CACHE_RETRY_MS = 100L
         private const val CLICK_CACHE_RETRY2_MS = 450L
         private const val CLICK_CACHE_MAX_AGE_MS = 15_000L
-        private const val CLICK_CACHE_BUILD_BUDGET_MS = 800L
+        private const val CLICK_CACHE_BUILD_BUDGET_MS = 180L
         private const val CLICK_CACHE_SEARCH_BUDGET_MS = 2_000L
         private const val MAX_CONCURRENT_CACHE_BUILDS = 1
-        private const val MAX_CLICK_CACHE_NODES = 1_500
+        private const val MAX_CLICK_CACHE_NODES = 450
         private const val MAX_CLICK_CACHE_SEARCH_NODES = 3_000
-        private const val MAX_CLICK_CACHE_ENTRIES = 200
-        private const val MAX_CLICK_CACHE_CHILDREN = 64
+        private const val MAX_CLICK_CACHE_ENTRIES = 120
+        private const val MAX_CLICK_CACHE_CHILDREN = 32
         private const val INVALID_NODE_ID = 0x7fffffff7fffffffL
         private val SOURCE_NODE_ID_METHOD: Method? = try {
             AccessibilityRecord::class.java.getMethod("getSourceNodeId")
@@ -2195,7 +2214,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val TAB_SETTLE_AFTER_WINDOW_MS = 150L
         private const val FOCUS_WINDOW_SETTLE_MS = 350L
         private const val FOCUS_REPEAT_WINDOW_MS = 2000L
-        private const val MAX_HOME_ICON_NODES = 1500
+        private const val MAX_HOME_ICON_NODES = 500
         private val KNOWN_HOME_PACKAGES = setOf(OXYGEN_HOME, PIXEL_HOME, AOSP_LAUNCHER)
 
         /**

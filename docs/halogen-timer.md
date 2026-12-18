@@ -27,14 +27,14 @@ The wave math lives in the pure-Kotlin `HalogenWave` object at the bottom of
 
 ## Live recording HUD
 
-The production timer is `HalogenDots` in the `recorder.html` WebView
-(`recordly-upstream/src/components/launch/RecorderSetup.tsx`). It samples the
-same wave at the reference's 36 steps per 1.2 s loop. All dots change on the
-same boundaries: Web Animations plays the opacity tracks without a JavaScript
-loop rewriting 21 SVG nodes at panel refresh rate. Only the timer text needs
-a wakeup on each whole recording second. Pause freezes both; reduced motion
-holds the dots still while elapsed time continues. This cadence applies only
-to the indicator, independent of capture and export.
+During an Android screen recording, `SileoOverlay` destroys the `recorder.html`
+setup `WebView` and mounts `HalogenTimerView` natively inside the system
+overlay window (40dp pill height, 30 fps `Choreographer` cadence matching the
+36-step / 1200 ms wave). `HalogenDots` in `recorder.html`
+(`recordly-upstream/src/components/launch/RecorderSetup.tsx`) retains the same
+36-step Web Animations implementation for web/UI verifier coverage. Pause
+freezes both the dot wave and elapsed timer; reduced motion holds the dots
+still while elapsed time continues.
 
 ## Using the View (this app)
 

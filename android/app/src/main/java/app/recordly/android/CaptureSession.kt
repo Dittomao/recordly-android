@@ -235,6 +235,8 @@ object CaptureSession {
          * is attached, in which case the toggle simply stays off.
          */
         val requestCameraPermission: (() -> CompletableFuture<Boolean>)? = null,
+        /** Wakes a background-paused WebView if a non-overlay HUD stop needs JS. */
+        val wakeRenderer: (() -> Unit)? = null,
     )
 
     @Volatile
@@ -716,6 +718,7 @@ object CaptureSession {
             stopAsync()
             return
         }
+        hooks?.wakeRenderer?.invoke()
         emit(EVENT_STOP_FROM_TRAY, JSONObject())
         scheduleFallbackStop()
     }
@@ -737,6 +740,7 @@ object CaptureSession {
             stopAsync()
             return
         }
+        hooks?.wakeRenderer?.invoke()
         emit(
             EVENT_RECORDING_INTERRUPTED,
             JSONObject().apply {

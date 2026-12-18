@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var overlayHost: FrameLayout
     private lateinit var rendererBack: OnBackPressedCallback
     private var atHomeRoot = false
+    private var webViewPaused = false
 
     // On an unobstructed Home screen the system must own the entire gesture
     // (including the preview of the launcher or the previous activity).
@@ -200,15 +201,12 @@ class MainActivity : ComponentActivity() {
             settings.configureForApp()
             webChromeClient = consoleClient()
             webViewClient = navigationClient()
-            // Recording deliberately backgrounds the app, and the renderer is
-            // what drives the stop path: `onStopRecordingFromTray` arrives as an
-            // evaluateJavascript call. Chromium's default policy waives a hidden
-            // renderer and suspends its JS, so the tray event sat unprocessed
-            // until the app came back — and the take ended via the native
-            // fallback instead of the intended sequence. Keeping the renderer
-            // IMPORTANT and un-waived while hidden is what lets the stop, the
-            // session finalization and the editor handoff run in the background.
-            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            // Keep the renderer IMPORTANT while visible, but waive that pin when
+            // backgrounded so an 8 GB device does not thrash zRAM holding an
+            // idle editor WebView above foreground apps. Overlay takes finalize
+            // natively; fallback HUD takes wake the WebView on stop if alive,
+            // and fall back natively if the OS reclaimed it.
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
         }
 
         // True edge-to-edge: WebView fills 100% of the physical display so the
@@ -366,8 +364,21 @@ class MainActivity : ComponentActivity() {
         applyWindowChrome()
     }
 
+    private fun pauseWebViewForBackground() {
+        if (!::webView.isInitialized || isDestroyed || webViewPaused) return
+        webViewPaused = true
+        webView.onPause()
+    }
+
+    private fun resumeWebView() {
+        if (!::webView.isInitialized || isDestroyed || !webViewPaused) return
+        webViewPaused = false
+        webView.onResume()
+    }
+
     override fun onResume() {
         super.onResume()
+        resumeWebView()
         applyWindowChrome()
         // Revoking "Display over other apps" from system settings removes the
         // window on some builds and leaves our state pointing at it on others.
@@ -385,7 +396,11 @@ class MainActivity : ComponentActivity() {
         // appears only from Home's New recording and must not follow the user
         // out of TapSwoop or greet them on the next launch. A live capture is
         // owned by the foreground service and keeps its notification.
-        if (!CaptureSession.isRecording()) SileoOverlay.hide()
+        if (CaptureSession.isRecording()) {
+            pauseWebViewForBackground()
+        } else {
+            SileoOverlay.hide()
+        }
     }
 
     /** Prompt for the microphone from the activity that can show the dialog. */
@@ -492,6 +507,7 @@ class MainActivity : ComponentActivity() {
                 onRecordingStopped = {
                     runOnUiThread {
                         SileoOverlay.hide()
+                        resumeWebView()
                         exitRecordingChrome()
                         returnToForeground()
                     }
@@ -499,6 +515,7 @@ class MainActivity : ComponentActivity() {
                 onRecordingFinished = { file ->
                     runOnUiThread {
                         SileoOverlay.hide()
+                        resumeWebView()
                         if (isFinishing || isDestroyed) {
                             Log.w(TAG, "recording finished after the activity was destroyed")
                             CaptureSession.retainRecoverable(file)
@@ -520,6 +537,7 @@ class MainActivity : ComponentActivity() {
                 },
                 bringAppToFront = { runOnUiThread { returnToForeground() } },
                 requestCameraPermission = ::requestCameraAccess,
+                wakeRenderer = { runOnUiThread { resumeWebView() } },
             )
         captureHooks = hooks
         CaptureSession.attach(hooks)

@@ -44,6 +44,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Screen recording: MediaProjection → VirtualDisplay → MediaCodec(H.264) → MP4.
@@ -1145,18 +1146,31 @@ class ScreenCaptureService : Service() {
     }
 
     private fun resolveSupportedEncodeSize(rawW: Int, rawH: Int): Pair<Int, Int> {
-        val caps = findAvcVideoCapabilities() ?: return rawW to rawH
-        if (caps.isSizeSupported(rawW, rawH)) return rawW to rawH
-        val wAlign = caps.widthAlignment.coerceAtLeast(2)
-        val hAlign = caps.heightAlignment.coerceAtLeast(2)
+        val caps = findAvcVideoCapabilities()
+        val wAlign = (caps?.widthAlignment ?: 2).coerceAtLeast(2)
+        val hAlign = (caps?.heightAlignment ?: 2).coerceAtLeast(2)
+        val longEdge = max(rawW, rawH)
+        // Cap capture longest edge to FHD (1920 px), matching phone export
+        // output so 1.5K+ displays do not encode >2x redundant pixels/frame.
+        val (targetW, targetH) = if (longEdge > MAX_CAPTURE_LONG_EDGE) {
+            val scale = MAX_CAPTURE_LONG_EDGE.toDouble() / longEdge.toDouble()
+            val w = ((rawW * scale).roundToInt() / wAlign * wAlign).coerceAtLeast(wAlign)
+            val h = ((rawH * scale).roundToInt() / hAlign * hAlign).coerceAtLeast(hAlign)
+            w to h
+        } else {
+            (rawW / wAlign * wAlign).coerceAtLeast(wAlign) to
+                (rawH / hAlign * hAlign).coerceAtLeast(hAlign)
+        }
+        if (caps == null) return targetW to targetH
+        if (caps.isSizeSupported(targetW, targetH)) return targetW to targetH
         for (pct in intArrayOf(90, 80, 75, 67, 50)) {
-            val w = ((rawW * pct / 100) / wAlign * wAlign).coerceAtLeast(wAlign)
-            val h = ((rawH * pct / 100) / hAlign * hAlign).coerceAtLeast(hAlign)
+            val w = ((targetW * pct / 100) / wAlign * wAlign).coerceAtLeast(wAlign)
+            val h = ((targetH * pct / 100) / hAlign * hAlign).coerceAtLeast(hAlign)
             if (caps.isSizeSupported(w, h)) return w to h
         }
         val maxW = (caps.supportedWidths.upper / wAlign * wAlign).coerceAtLeast(wAlign)
         val maxH = (caps.supportedHeights.upper / hAlign * hAlign).coerceAtLeast(hAlign)
-        return minOf(rawW, maxW) to minOf(rawH, maxH)
+        return minOf(targetW, maxW) to minOf(targetH, maxH)
     }
 
     private fun findAvcVideoCapabilities(): MediaCodecInfo.VideoCapabilities? = runCatching {
@@ -1660,6 +1674,7 @@ class ScreenCaptureService : Service() {
         private const val SAVED_NOTIFICATION_ID = 0x5246
 
         private const val TARGET_FRAME_RATE = 60
+        private const val MAX_CAPTURE_LONG_EDGE = 1920
         private const val STATIC_FRAME_REPEAT_US = 250_000L
         private const val KEYFRAME_REQUEST_INTERVAL_US = 2_000_000L
         private const val DEQUEUE_TIMEOUT_US = 10_000L

@@ -78,7 +78,8 @@ object SileoOverlay {
     private class Host(
         val activityRoot: FrameLayout,
         val root: OverlayRoot,
-        val webView: WebView,
+        val webView: WebView?,
+        val hudTimer: HalogenTimerView? = null,
         val baseUrl: String,
         /** Width of the expanded body, in pixels. */
         val bodyWidth: Int,
@@ -88,15 +89,9 @@ object SileoOverlay {
         var ready = false
         var expanded = false
         val finished = AtomicBoolean(false)
-        /** True once reparented into a system overlay window for a take. */
+        /** True once mounted as the native system overlay HUD for a take. */
         var systemWindow = false
         var windowManager: WindowManager? = null
-        /** Page not ready yet: dispatch recording-started from `ready()`. */
-        var pendingRecordingStart = false
-        /** Last system-window size applied (resizes are boundary-only). */
-        var hudLastW = -1
-        var hudLastH = -1
-        var hudReadyRetries = 0
         /** System-window position (px); MIN_VALUE until placed. */
         var windowX = Int.MIN_VALUE
         var windowY = Int.MIN_VALUE
@@ -179,12 +174,10 @@ object SileoOverlay {
             activityRef = WeakReference(activity)
             activityRootRef = WeakReference(root)
             // Activity recreated mid-take (e.g. main-renderer death): if the
-            // system HUD is gone, recreate it; the native clock and the
-            // started-event detail reconcile the page timer/paused state.
-            if (host == null && CaptureSession.isRecording()) {
-                val baseUrl = lastBaseUrl
-                if (baseUrl != null && canDraw(activity)) {
-                    createSystemHostLocked(activity.applicationContext, baseUrl)
+            // system HUD is gone and not dismissed for this take, recreate it.
+            if (host == null && CaptureSession.isRecording() && !hudDismissedForTake) {
+                if (canDraw(activity)) {
+                    createNativeHudHostLocked(activity.applicationContext)
                 }
             }
         }
@@ -214,7 +207,7 @@ object SileoOverlay {
 
     fun canDraw(context: Context): Boolean = Settings.canDrawOverlays(context)
 
-    fun isShowing(): Boolean = host != null
+    fun isShowing(): Boolean = host?.let { !it.systemWindow } == true
 
     fun isStarting(): Boolean = starting
 
@@ -222,12 +215,14 @@ object SileoOverlay {
         (activityRef?.get() as? ComponentActivity)?.lifecycle?.currentState
             ?.isAtLeast(Lifecycle.State.STARTED) == true
 
-    /** Routes Activity Back to an open overlay before leaving or backing out of the app. */
+    /** Routes Activity Back to an open setup overlay before leaving or backing out of the app. */
     fun handleBack(): Boolean {
         val current = host ?: return false
+        val webView = current.webView ?: return false
+        if (current.systemWindow) return false
         main.post {
             if (host !== current || current.finished.get()) return@post
-            current.webView.evaluate("window.dispatchEvent(new Event('tapswoop-recorder-back'))")
+            webView.evaluate("window.dispatchEvent(new Event('tapswoop-recorder-back'))")
         }
         return true
     }
@@ -257,7 +252,7 @@ object SileoOverlay {
             val current = host
             if (current != null) {
                 if (!current.expanded && !current.finished.get()) {
-                    current.webView.evaluate("window.dispatchEvent(new Event('tapswoop-recorder-ping'))")
+                    current.webView?.evaluate("window.dispatchEvent(new Event('tapswoop-recorder-ping'))")
                 }
                 return@post
             }
@@ -275,9 +270,9 @@ object SileoOverlay {
     // ------------------------------------------------------------------ //
 
     /**
-     * Brings the recorder page into its recording phase for a take: the
-     * fixed Halogen pill, floating over other apps, with the separate
-     * Pause/Stop/Hide panel on tap.
+     * Shows the lightweight native Halogen timer pill floating over other apps,
+     * destroying the Sileo setup [WebView] so no second Chromium renderer stays
+     * resident during capture.
      *
      * The pill and panel do NOT use `FLAG_SECURE`: both tested platforms
      * (the API 37 emulator and the Nord 5) paint secure overlay windows as
@@ -296,23 +291,18 @@ object SileoOverlay {
             hudPausedUi = false
             if (!canDraw(app)) {
                 Log.w(TAG, "recording HUD skipped: overlay permission missing")
+                hideLocked()
                 return@post
             }
             val current = host
-            if (current != null && !current.finished.get()) {
-                if (current.systemWindow) {
-                    dispatchRecordingEventLocked(current, "tapswoop-recording-started")
-                } else {
-                    migrateToSystemWindow(current, app)
-                }
+            if (current != null && !current.finished.get() && current.systemWindow && current.hudTimer != null) {
+                dispatchRecordingEventLocked(current, "tapswoop-recording-started")
                 return@post
             }
-            val baseUrl = lastBaseUrl
-            if (baseUrl == null) {
-                Log.w(TAG, "recording HUD skipped: renderer origin unknown")
-                return@post
-            }
-            createSystemHostLocked(app, baseUrl)
+            // Destroy the Sileo setup WebView before mounting the native pill so
+            // capture never holds a second WebView renderer in RAM.
+            hideLocked()
+            createNativeHudHostLocked(app)
         }
     }
 
@@ -492,149 +482,66 @@ object SileoOverlay {
 
     private fun dispatchRecordingEventLocked(entry: Host, name: String) {
         adjustHudClock(name)
-        if (!entry.ready) {
-            if (name == "tapswoop-recording-started") entry.pendingRecordingStart = true
+        val timer = entry.hudTimer
+        if (timer != null) {
+            val elapsed = hudElapsedNowMs()
+            when (name) {
+                "tapswoop-recording-started" -> {
+                    timer.elapsedMs = elapsed
+                    if (hudPausedUi) timer.pause() else timer.start()
+                }
+                "tapswoop-recording-paused" -> {
+                    timer.pause()
+                    timer.elapsedMs = elapsed
+                }
+                "tapswoop-recording-resumed" -> {
+                    timer.elapsedMs = elapsed
+                    timer.start()
+                }
+                "tapswoop-recording-stopped" -> timer.pause()
+            }
             return
         }
+        val webView = entry.webView ?: return
+        if (!entry.ready) return
         val elapsed = hudElapsedNowMs()
-        entry.webView.evaluate(
+        webView.evaluate(
             "window.dispatchEvent(new CustomEvent('$name'," +
                 "{detail:{elapsedMs:$elapsed,paused:$hudPausedUi}}))",
         )
     }
 
-    private fun migrateToSystemWindow(entry: Host, app: Context) {
+    private fun createNativeHudHostLocked(app: Context) {
         val wm = app.getSystemService(WindowManager::class.java) ?: return
-        runCatching { entry.activityRoot.removeView(entry.root) }
-        // The window now drives the WebView's size (it was fixed to the
-        // setup body size in the activity). MATCH_PARENT makes the page
-        // viewport track the window, so the pill re-centres on the next
-        // page resize instead of clipping at the window edge. Elevation
-        // goes away too: its shadow would render outside the secure
-        // window's bounds.
-        entry.webView.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        )
-        entry.root.elevation = 0f
-        entry.systemWindow = true
-        entry.windowManager = wm
-        ensureHudStartPosition(entry, app)
-        val windowParams = hudWindowParams(entry)
-        try {
-            wm.addView(entry.root, windowParams)
-            entry.hudLastW = windowParams.width
-            entry.hudLastH = windowParams.height
-            entry.windowX = windowParams.x
-            entry.windowY = windowParams.y
-            configureHudDrag(entry, app)
-        } catch (error: Throwable) {
-            Log.w(TAG, "recording HUD window failed; restoring setup surface", error)
-            entry.systemWindow = false
-            entry.windowManager = null
-            entry.webView.layoutParams = FrameLayout.LayoutParams(
-                entry.bodyWidth,
-                entry.webViewHeight,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-            ).apply { topMargin = dp(app, 12) }
-            entry.root.elevation = dp(app, 16).toFloat()
-            runCatching {
-                entry.activityRoot.addView(
-                    entry.root,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    ),
-                )
-            }
-            entry.webView.evaluate(
-                "window.dispatchEvent(new Event('tapswoop-recorder-start-failed'))",
-            )
-            return
-        }
-        dispatchRecordingEventLocked(entry, "tapswoop-recording-started")
-    }
+        val hudWidth = dp(app, HUD_COMPACT_WIDTH_DP)
+        val hudHeight = dp(app, 64)
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createSystemHostLocked(app: Context, baseUrl: String) {
-        val wm = app.getSystemService(WindowManager::class.java) ?: return
-        val screenWidth = app.resources.displayMetrics.widthPixels
-        // Same body width as the activity-hosted setup, so a standalone HUD
-        // host lays the page out identically (no width-driven relayout).
-        val bodyWidth = minOf(dp(app, 374), screenWidth - dp(app, 24))
-            .coerceAtLeast(dp(app, 260))
-        val compactWidth = minOf(dp(app, 214), bodyWidth)
-        val webViewHeight = dp(app, FIXED_WEBVIEW_HEIGHT_DP)
-
-        var entryRef: Host? = null
-
-        val webView = WebView(app).apply {
-            settings.configureForOverlay()
-            setBackgroundColor(Color.TRANSPARENT)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isVerticalScrollBarEnabled = false
-            isHorizontalScrollBarEnabled = false
+        val timer = HalogenTimerView(app).apply {
+            isClickable = true
             isFocusable = true
-            isFocusableInTouchMode = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            setOnLongClickListener { true }
-            webChromeClient = object : WebChromeClient() {
-                override fun onConsoleMessage(message: ConsoleMessage): Boolean {
-                    Log.d(TAG, "recorder console: ${message.message()}")
-                    return true
-                }
-            }
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView,
-                    request: WebResourceRequest,
-                ): Boolean = !request.url.toString().startsWith(baseUrl)
-
-                override fun onRenderProcessGone(
-                    view: WebView,
-                    detail: RenderProcessGoneDetail,
-                ): Boolean {
-                    Log.w(TAG, "recorder WebView renderer exited (crashed=${detail.didCrash()})")
-                    val created = entryRef
-                    if (created != null && created.systemWindow) {
-                        // Mid-take renderer death: reload in place. ready()
-                        // re-dispatches recording-started with the native
-                        // clock's accumulated elapsed, so the timer (and
-                        // paused state) reconciles instead of restarting.
-                        created.pendingRecordingStart = true
-                        view?.reload()
-                    } else {
-                        hide()
-                    }
-                    return true
-                }
-            }
+            setOnClickListener { toggleHudPanel() }
+            elapsedMs = hudElapsedNowMs()
+            if (hudPausedUi) pause() else start()
         }
 
-        lateinit var root: OverlayRoot
-        root = OverlayRoot(
+        val root = OverlayRoot(
             context = app,
-            bodyWidth = bodyWidth,
-            topMarginPx = dp(app, 12),
-            compactHeightPx = dp(app, 64),
-            initialCompactWidthPx = compactWidth,
-            initialExpandedHeightPx = dp(app, 200),
-            onOutside = {
-                host?.let { active ->
-                    active.expanded = false
-                    root.updateGeometry(compactWidth = null, expandedHeight = null, expanded = false)
-                }
-                webView.evaluate("window.dispatchEvent(new Event('tapswoop-recorder-outside'))")
-            },
+            bodyWidth = hudWidth,
+            topMarginPx = 0,
+            compactHeightPx = hudHeight,
+            initialCompactWidthPx = hudWidth,
+            initialExpandedHeightPx = hudHeight,
+            onOutside = {},
         ).apply {
             elevation = 0f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             addView(
-                webView,
+                timer,
                 FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(app, 40),
+                    Gravity.CENTER,
                 ),
             )
         }
@@ -642,52 +549,29 @@ object SileoOverlay {
         val entry = Host(
             activityRoot = FrameLayout(app),
             root = root,
-            webView = webView,
-            baseUrl = baseUrl,
-            bodyWidth = bodyWidth,
-            webViewHeight = webViewHeight,
+            webView = null,
+            hudTimer = timer,
+            baseUrl = lastBaseUrl.orEmpty(),
+            bodyWidth = hudWidth,
+            webViewHeight = hudHeight,
         ).apply {
+            ready = true
             systemWindow = true
             windowManager = wm
-            pendingRecordingStart = true
         }
         host = entry
-        entryRef = entry
-        webView.addJavascriptInterface(RecorderBridge(entry), "TapswoopRecorder")
         ensureHudStartPosition(entry, app)
         try {
             val windowParams = hudWindowParams(entry)
             wm.addView(root, windowParams)
-            entry.hudLastW = windowParams.width
-            entry.hudLastH = windowParams.height
             entry.windowX = windowParams.x
             entry.windowY = windowParams.y
             configureHudDrag(entry, app)
         } catch (error: Throwable) {
             Log.w(TAG, "recording HUD window failed", error)
             host = null
-            runCatching { entry.webView.destroy() }
             return
         }
-        webView.loadUrl("$baseUrl/recorder.html")
-        val readyTimeout = object : Runnable {
-            override fun run() {
-                if (host !== entry || entry.ready || entry.finished.get()) return
-                if (CaptureSession.isRecording() && entry.hudReadyRetries < 1) {
-                    // One bounded reload: the started event re-dispatches
-                    // from ready() with the native clock's elapsed/paused.
-                    entry.hudReadyRetries++
-                    entry.pendingRecordingStart = true
-                    Log.w(TAG, "recording HUD page not ready; reloading once")
-                    entry.webView.reload()
-                    main.postDelayed(this, READY_TIMEOUT_MS)
-                } else {
-                    Log.w(TAG, "recording HUD page did not become ready")
-                    hideLocked()
-                }
-            }
-        }
-        main.postDelayed(readyTimeout, READY_TIMEOUT_MS)
     }
 
     private fun hudWindowParams(entry: Host): WindowManager.LayoutParams {
@@ -750,7 +634,7 @@ object SileoOverlay {
         val metrics = app.resources.displayMetrics
         entry.root.configureDrag(
             enabled = true,
-            zoneHeightPx = dp(app, 42),
+            zoneHeightPx = dp(app, 64),
             slopPx = 10f * metrics.density,
             onStart = {
                 // Dragging the pill dismisses the controls panel; it would
@@ -963,9 +847,9 @@ object SileoOverlay {
         } else {
             runCatching { current.activityRoot.removeView(current.root) }
         }
-        runCatching { current.webView.stopLoading() }
+        current.webView?.let { runCatching { it.stopLoading() } }
         current.root.removeAllViews()
-        runCatching { current.webView.destroy() }
+        current.webView?.let { runCatching { it.destroy() } }
     }
 
     private fun fallbackToHud(message: String) {
@@ -996,16 +880,10 @@ object SileoOverlay {
                 entry.ready = true
                 // The pill is already at the top. This only tells the page
                 // which phase it is in; there is no window travel to animate.
-                // A standalone HUD host goes straight to its recording phase.
-                if (entry.pendingRecordingStart) {
-                    entry.pendingRecordingStart = false
-                    dispatchRecordingEventLocked(entry, "tapswoop-recording-started")
-                } else {
-                    entry.webView.evaluateJavascript(
-                        "window.dispatchEvent(new Event('tapswoop-recorder-arrived'))",
-                        null,
-                    )
-                }
+                entry.webView?.evaluateJavascript(
+                    "window.dispatchEvent(new Event('tapswoop-recorder-arrived'))",
+                    null,
+                )
             }
         }
 
@@ -1212,7 +1090,7 @@ object SileoOverlay {
                     } catch (error: Throwable) {
                         starting = false
                         CaptureSession.clearOverlayTake()
-                        entry.webView.evaluate(
+                        entry.webView?.evaluate(
                             "window.dispatchEvent(new Event('tapswoop-recorder-start-failed'))",
                         )
                         Toast.makeText(
@@ -1233,7 +1111,7 @@ object SileoOverlay {
                         val canceled = result?.optBoolean("canceled", false) == true
                         main.post {
                             starting = false
-                            entry.webView.evaluate(
+                            entry.webView?.evaluate(
                                 "window.dispatchEvent(new Event('tapswoop-recorder-start-failed'))",
                             )
                             if (!canceled && result?.optBoolean("userNotified") != true) {

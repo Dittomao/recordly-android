@@ -118,18 +118,24 @@ class HalogenTimerView @JvmOverloads constructor(
     private var reduceMotion = false
     private var paused = false
     private var frameLoopPosted = false
+    private var lastWaveDrawMs = 0L
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             frameLoopPosted = false
             if (!isAttachedToWindow) return
-            if (waveAdvancing) invalidate()
+            val nowMs = frameTimeMs()
+            if (waveAdvancing && nowMs - lastWaveDrawMs >= WAVE_FRAME_INTERVAL_MS - 4L) {
+                lastWaveDrawMs = nowMs
+                invalidate()
+            }
             if (isRunning) {
-                val formatted = formatElapsed(currentElapsedMs(frameTimeMs()))
+                val formatted = formatElapsed(currentElapsedMs(nowMs))
                 if (formatted != lastFormatted) {
+                    val lengthChanged = formatted.length != lastFormatted?.length
                     lastFormatted = formatted
                     updateContentDescription()
-                    requestLayout()
+                    if (lengthChanged) requestLayout()
                     if (!waveAdvancing) invalidate()
                 }
             }
@@ -338,12 +344,17 @@ class HalogenTimerView @JvmOverloads constructor(
         waveAdvancing = false
     }
 
-    /** Posts the frame loop while there is something to animate or count. */
+    /** Posts the frame loop at 30 fps while the wave runs, or 1 Hz for text only. */
     private fun syncFrameLoop() {
         val shouldRun = isAttachedToWindow && (waveAdvancing || isRunning)
         if (shouldRun && !frameLoopPosted) {
             frameLoopPosted = true
-            Choreographer.getInstance().postFrameCallback(frameCallback)
+            val delayMs = if (waveAdvancing) {
+                WAVE_FRAME_INTERVAL_MS
+            } else {
+                (1000L - (currentElapsedMs(frameTimeMs()) % 1000L)).coerceIn(16L, 1000L)
+            }
+            Choreographer.getInstance().postFrameCallbackDelayed(frameCallback, delayMs)
         } else if (!shouldRun && frameLoopPosted) {
             frameLoopPosted = false
             Choreographer.getInstance().removeFrameCallback(frameCallback)
@@ -421,6 +432,9 @@ class HalogenTimerView @JvmOverloads constructor(
     companion object {
         private const val GRID = 5
         private const val DEFAULT_HEIGHT_DP = 56f
+        // Reference video cadence (36 frames per 1200 ms loop): avoids 120 Hz
+        // redundant redraws on high-refresh displays while keeping the wave smooth.
+        private const val WAVE_FRAME_INTERVAL_MS = 33L
 
         // Geometry fractions of pill height, measured from the reference video.
         private const val LEFT_PAD_FRACTION = 0.240f

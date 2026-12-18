@@ -202,11 +202,22 @@ The reference measurements and the verified outputs are in
   state and Settings frame deltas. Compare equivalent scrolls on the same
   device. The API 37 emulator uses software encoding; see `android/README.md`
   for the timer isolation and before/after results.
-- Keep the in-take WebView's Halogen wave on synchronized 30 fps opacity
-  keyframes, independent of capture/export. Don't pause all WebView timers:
-  the notification stop path needs the background renderer. Coalesce ordinary
-  content changes only after the current window has cached bounds; retain
-  fast priming after transitions, reconnect and resume.
+- Keep Sileo 0.1.6 (`recorder.html`) strictly for pre-recording setup; on
+  capture start, `SileoOverlay.showRecordingHud` destroys that `WebView` and
+  mounts the native `HalogenTimerView` (30 fps wave) in the system overlay
+  window so no second Chromium renderer stays resident during a take.
+- `MainActivity` calls `webView.onPause()` when backgrounded during capture
+  and waives background renderer priority (`waivedWhenNotVisible = true`) so
+  an 8 GB device does not hold an unwaived WebGL/video renderer above
+  foreground apps (`CaptureSession.Hooks.wakeRenderer` resumes it if a
+  non-overlay fallback HUD stop needs JS).
+- `ScreenCaptureService` caps capture longest edge at `1920 px`
+  (`MAX_CAPTURE_LONG_EDGE`), matching phone FHD export while normalizing
+  `TouchTelemetry` against raw display bounds.
+- `TouchTelemetry` bounds click-cache snapshots (`450` nodes / `180 ms`) and
+  debounces `contentOnly` updates (`450 / 2500 / 6000 ms`) so active
+  scrolling settles before querying the foreground app; idle heartbeat and
+  subscription checks back off when no capture is active.
 - Keep Chrome toolbar/popup lookups off the accessibility main thread and the
   snapshot worker; target the concrete window, require a confirmed menu list
   and real toolbar bounds, and never guess tap coordinates.
@@ -343,17 +354,16 @@ The reference measurements and the verified outputs are in
 ## Open work and known limits
 
 - **The in-take HUD is visible in full-display recordings.** During the
-  take, the recorder WebView renders a fixed-size HTML pill (system overlay
-  window, Halogen dot-wave timer, draggable with a persisted
-  position; Sileo's SVG silhouette is not used there — the overlay WebView
-  painted it from a stale raster) and a separate small panel window for
-  Pause/Stop/Hide, so opening controls never resizes or moves the pill.
-  The HUD does not use `FLAG_SECURE`: both the API 37 emulator and the
-  Nord 5 paint secure overlay windows as a window-sized black patch inside
-  MediaProjection recordings, so the flag is dropped and the take shows the
-  real pill/panel exactly as it floats. Single-app capture in the Android
-  consent dropdown yields a counter-free take on any device, and the
-  foreground notification remains the fallback for the take.
+  take, `SileoOverlay` destroys the setup `WebView` and mounts the native
+  `HalogenTimerView` inside a compact system overlay window (40dp pill, 30 fps
+  Halogen dot-wave timer, draggable with persisted `hudCenterX/Y`) plus a
+  separate small panel window for Pause/Stop/Hide, so opening controls never
+  resizes or moves the pill. The HUD does not use `FLAG_SECURE`: both the
+  API 37 emulator and the Nord 5 paint secure overlay windows as a window-sized
+  black patch inside MediaProjection recordings, so the flag is dropped and the
+  take shows the real pill/panel exactly as it floats. Single-app capture in
+  the Android consent dropdown yields a counter-free take on any device, and
+  the foreground notification remains the fallback for the take.
   Front-camera capture records a separate `<take>-webcam.mp4` track plus a
   `-webcam.json` placement/sync sidecar (see `android/README.md`); the setup
   bubble is preview-only. The preview arrives display-oriented from the HAL,
