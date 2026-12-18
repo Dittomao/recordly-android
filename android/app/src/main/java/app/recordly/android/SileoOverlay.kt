@@ -40,6 +40,32 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
+ * Setup guidance when the camera permission is denied.
+ *
+ * The denial must be visible, not a silent toggle flip: the camera is off,
+ * and re-enabling it depends on whether Android will ask again. A
+ * rationale-available denial can be re-asked next time; a permanent one
+ * ("don't ask again" / denied twice) can only be granted from App
+ * Settings. [shouldShowRationale] is null when no activity is available to
+ * ask, which gets the App Settings wording. Free of Android types for JVM
+ * tests.
+ */
+object CameraPermissionNotice {
+
+    fun message(shouldShowRationale: Boolean?): String = when (shouldShowRationale) {
+        true ->
+            "Camera permission denied. Camera is off — you can allow it again " +
+                "the next time you turn Camera on."
+        false ->
+            "Camera permission denied. Camera is off — enable Camera in " +
+                "App Settings to use it."
+        null ->
+            "Camera permission denied. Camera is off — allow Camera in " +
+                "App Settings to use it."
+    }
+}
+
+/**
  * The floating recorder setup, rendered with the actual Sileo component.
  *
  * A native Canvas copy of Sileo's silhouette was never the interaction: the
@@ -994,6 +1020,18 @@ object SileoOverlay {
                                 SettingsStore.KEY_CAMERA_ENABLED,
                                 false,
                             )
+                            // A silent toggle-off reads as a broken switch;
+                            // say the camera is off because permission was
+                            // denied, and where to grant it permanently.
+                            val rationale = (entry.root.context as? Activity)
+                                ?.shouldShowRequestPermissionRationale(
+                                    Manifest.permission.CAMERA,
+                                )
+                            Toast.makeText(
+                                context,
+                                CameraPermissionNotice.message(rationale),
+                                Toast.LENGTH_LONG,
+                            ).show()
                         }
                     }
                 }

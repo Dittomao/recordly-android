@@ -359,6 +359,12 @@ try {
 			});
 			if (width === 360 && process.argv.includes("--save-recovery")) {
 				await verifySaveRecovery(page, editor, back);
+				// Closing the export card remounts its trigger with a HeroUI
+				// scale-in; measure the header only once it has settled.
+				await page.waitForFunction(() => {
+					const header = document.querySelector(".editor-header");
+					return Boolean(header) && header.getAnimations({ subtree: true }).every((animation) => animation.playState !== "running");
+				});
 			}
 			const zoom = editor.locator('[data-timeline-row="row-zoom"]');
 			assert.equal(await screen.locator(".cut-track-label").textContent(), "Screen");

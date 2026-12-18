@@ -3,6 +3,7 @@ package app.recordly.android
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.StatFs
 import android.provider.MediaStore
 import android.util.Log
 import org.json.JSONArray
@@ -97,11 +98,23 @@ object ExportStreams {
         }
     }
 
-    /** `{success, streamId, tempPath}` — the temp file is created but empty. */
-    fun open(extension: String): JSONObject {
+    /**
+     * `{success, streamId, tempPath}` — the temp file is created but empty.
+     *
+     * [expectedBytes] is an optional size estimate from the caller; the
+     * preflight always enforces [ExportStoragePolicy.MIN_FREE_BYTES] of free
+     * space so a doomed multi-minute render fails immediately instead of
+     * mid-stream.
+     */
+    fun open(extension: String, expectedBytes: Long = 0L): JSONObject {
         val context = appContext ?: return failure("The app is not running")
         if (!EXTENSION.matches(extension)) {
             return failure("Invalid export stream extension: $extension")
+        }
+        val required = ExportStoragePolicy.requiredBytes(expectedBytes)
+        val available = availableBytes(File(context.filesDir, TEMP_DIR))
+        if (available != null && !ExportStoragePolicy.hasEnoughSpace(available, required)) {
+            return failure(ExportStoragePolicy.NOT_ENOUGH_STORAGE_MESSAGE)
         }
         val dir = File(context.filesDir, TEMP_DIR).apply { mkdirs() }
         val streamId = UUID.randomUUID().toString()
@@ -148,7 +161,11 @@ object ExportStreams {
                 JSONObject().put("success", true)
             } catch (error: Throwable) {
                 Log.w(TAG, "export write failed", error)
-                failure(error.message ?: "Export write failed")
+                if (ExportStoragePolicy.isOutOfSpaceError(error)) {
+                    failure(ExportStoragePolicy.NOT_ENOUGH_STORAGE_MESSAGE)
+                } else {
+                    failure(error.message ?: "Export write failed")
+                }
             }
         }
     }
@@ -251,8 +268,21 @@ object ExportStreams {
             return failure(error.message ?: "Could not resolve the export destination")
         }
 
-        val galleryUri = publishToGallery(context, temp, destination.name)
-            ?: return failure("Android could not save to your gallery. Use Save Again to retry without re-rendering.")
+        // Preflight BEFORE the MediaStore copy: the gallery copy needs the
+        // finalized file's size free on the external volume. Failing here
+        // keeps the temp file intact (Save Again can retry unchanged) and
+        // avoids an ENOSPC halfway through the copy. The temp itself already
+        // occupies its bytes on the internal volume, and the destination is
+        // a rename of it, so only the gallery copy needs new space.
+        val galleryFree = availableBytes(context.getExternalFilesDir(null) ?: context.filesDir)
+        val tempSize = temp.length()
+        if (galleryFree != null && ExportStoragePolicy.isInsufficientFor(galleryFree, tempSize)) {
+            return failure(ExportStoragePolicy.NOT_ENOUGH_STORAGE_MESSAGE)
+        }
+
+        val published = publishToGallery(context, temp, destination.name)
+        val galleryUri = published.uri
+            ?: return failure(ExportStoragePolicy.galleryFailureMessage(published.error))
 
         try {
             destination.parentFile?.mkdirs()
@@ -265,7 +295,7 @@ object ExportStreams {
             return JSONObject().apply {
                 put("success", false)
                 put("canceled", false)
-                put("message", "Failed to save exported video")
+                put("message", ExportStoragePolicy.finalizeFailureMessage(error))
                 put("error", error.message ?: "Could not save the export")
             }
         }
@@ -362,9 +392,11 @@ object ExportStreams {
      * Makes the finished file visible outside the app.
      *
      * API 29+ MediaStore: insert pending, stream the bytes in, then clear the
-     * pending flag so no half-written video is ever indexed.
+     * pending flag so no half-written video is ever indexed. The failure
+     * cause rides along so `finalize` can tell a full disk from any other
+     * gallery problem instead of reporting one generic message.
      */
-    private fun publishToGallery(context: Context, file: File, displayName: String): Uri? {
+    private fun publishToGallery(context: Context, file: File, displayName: String): GalleryResult {
         val isGif = displayName.endsWith(".gif", ignoreCase = true)
         val album = context.getString(R.string.app_name)
         val collection =
@@ -383,11 +415,11 @@ object ExportStreams {
         val uri: Uri = try {
             resolver.insert(collection, values) ?: run {
                 Log.w(TAG, "MediaStore refused the export entry")
-                return null
+                return GalleryResult(null, IllegalStateException("MediaStore refused the export entry"))
             }
         } catch (error: Throwable) {
             Log.w(TAG, "cannot insert into MediaStore", error)
-            return null
+            return GalleryResult(null, error)
         }
         try {
             val wrote = resolver.openOutputStream(uri)?.use { output ->
@@ -396,11 +428,11 @@ object ExportStreams {
             if (!wrote) throw IllegalStateException("MediaStore stream unavailable")
             val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(resolver.update(uri, ready, null, null) == 1) { "MediaStore did not publish the export entry" }
-            return uri
+            return GalleryResult(uri, null)
         } catch (error: Throwable) {
             Log.w(TAG, "cannot publish the export to the gallery", error)
             removeGalleryEntry(context, uri)
-            return null
+            return GalleryResult(null, error)
         }
     }
 
@@ -408,6 +440,24 @@ object ExportStreams {
         runCatching { context.contentResolver.delete(uri, null, null) }
             .onFailure { Log.w(TAG, "cannot remove an unfinished gallery export", it) }
     }
+
+    /**
+     * Free bytes on the volume holding [path], or null when the volume
+     * cannot be stat'ed. Null means "unknown": callers fail open and rely
+     * on the ENOSPC classification of the actual write instead.
+     */
+    private fun availableBytes(path: File): Long? {
+        // `path` may not exist yet (the temp dir on a first export); stat its
+        // nearest existing ancestor, which is on the same volume.
+        var candidate: File? = path
+        while (candidate != null && !candidate.exists()) candidate = candidate.parentFile
+        val target = candidate ?: return null
+        return runCatching { StatFs(target.absolutePath).availableBytes }
+            .getOrNull()
+            ?.takeIf { it >= 0L }
+    }
+
+    private class GalleryResult(val uri: Uri?, val error: Throwable?)
 
     /** A canonical file inside the temp directory, or null. */
     private fun withinTemp(context: Context, raw: String): File? {
@@ -465,4 +515,74 @@ object ExportStreams {
     private const val PROTECTION_REFRESH_MS = 60_000L
     private const val TEMP_DIR = "export-temp"
     private const val EXPORTED_MESSAGE = "Video exported successfully"
+}
+
+/**
+ * Storage thresholds and ENOSPC classification for exports.
+ *
+ * Pure (byte counts and throwables only) so the policy is unit-testable on
+ * the JVM. The Android-side [ExportStreams] supplies `StatFs` numbers and
+ * caught exceptions; this object decides what they mean.
+ *
+ * Failure contract preserved from Tier 2: every failure path in `finalize`
+ * leaves the temp file untouched, so the renderer's **Save Again** retry
+ * re-publishes the same rendered bytes. Only the *message* changes when
+ * the cause is a full disk.
+ */
+internal object ExportStoragePolicy {
+
+    const val NOT_ENOUGH_STORAGE_MESSAGE =
+        "Not enough storage space on this device to save the export."
+
+    /** Floor enforced when opening a stream: below this a render cannot finish. */
+    const val MIN_FREE_BYTES: Long = 64L * 1024 * 1024
+
+    /** Bytes an export stream needs free: the caller's estimate, floored. */
+    fun requiredBytes(expectedBytes: Long): Long =
+        maxOf(expectedBytes.coerceAtLeast(0L), MIN_FREE_BYTES)
+
+    fun hasEnoughSpace(availableBytes: Long, requiredBytes: Long): Boolean =
+        availableBytes >= requiredBytes
+
+    /** True when [availableBytes] cannot hold a copy of [requiredBytes]. */
+    fun isInsufficientFor(availableBytes: Long, requiredBytes: Long): Boolean =
+        requiredBytes > 0L && availableBytes < requiredBytes
+
+    /**
+     * Whether [error] (or a cause in its chain) reports a full disk.
+     * Android surfaces ENOSPC as an `IOException` ("No space left on
+     * device"), a `FileSystemException` reason, or a SQLite full-database
+     * error from MediaStore internals — match on the observable text and
+     * type name rather than on Android classes, which keeps this pure.
+     */
+    fun isOutOfSpaceError(error: Throwable?): Boolean {
+        var current: Throwable? = error
+        var hops = 0
+        while (current != null && hops < 16) {
+            val simpleName = current.javaClass.simpleName.lowercase()
+            if (simpleName == "sqlitefullexception") return true
+            val message = current.message?.lowercase().orEmpty()
+            if (message.contains("no space left") ||
+                message.contains("enospc") ||
+                message.contains("not enough space") ||
+                message.contains("disk full") ||
+                message.contains("database or disk is full")
+            ) {
+                return true
+            }
+            current = current.cause
+            hops++
+        }
+        return false
+    }
+
+    /** Message for a failed publish/move in `finalize`. */
+    fun finalizeFailureMessage(error: Throwable?): String =
+        if (isOutOfSpaceError(error)) NOT_ENOUGH_STORAGE_MESSAGE
+        else "Failed to save exported video"
+
+    /** Message for a failed gallery publish in `finalize`. */
+    fun galleryFailureMessage(error: Throwable?): String =
+        if (isOutOfSpaceError(error)) NOT_ENOUGH_STORAGE_MESSAGE
+        else "Android could not save to your gallery. Use Save Again to retry without re-rendering."
 }

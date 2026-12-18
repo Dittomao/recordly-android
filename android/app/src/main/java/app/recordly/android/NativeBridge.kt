@@ -975,6 +975,9 @@ class NativeBridge(
 
         "cancelRecordingImport" -> {
             importCancelled = true
+            // Also abort a SAF document copy in flight (video/audio picker):
+            // its chunked copy polls this flag and deletes the partial file.
+            DocumentPicker.cancelActiveCopy()
             JSONObject().put("success", true)
         }
 
@@ -1071,6 +1074,7 @@ class NativeBridge(
 
         "openExportStream" -> ExportStreams.open(
             args.optJSONObject(0)?.optString("extension") ?: "mp4",
+            args.optJSONObject(0)?.optLong("expectedBytes", 0L) ?: 0L,
         )
 
         "closeExportStream" -> ExportStreams.close(
@@ -1123,8 +1127,10 @@ class NativeBridge(
         "sendFeedbackEmail" -> sendFeedbackEmail(args)
         "openExternalUrl" -> {
             val raw = args.optString(0, "")
-            val scheme = runCatching { Uri.parse(raw).scheme?.lowercase() }.getOrNull()
-            val allowed = (scheme == "http" || scheme == "https") || raw in SUPPORT_MAILTO
+            val parsed = runCatching { Uri.parse(raw) }.getOrNull()
+            val scheme = parsed?.scheme?.lowercase()
+            val allowed = ((scheme == "http" || scheme == "https") &&
+                !ExternalUrlPolicy.isLoopbackHost(parsed?.host)) || raw in SUPPORT_MAILTO
             if (!allowed) {
                 JSONObject().apply {
                     put("success", false)
@@ -2178,6 +2184,16 @@ class NativeBridge(
 
         synchronized(importLock) {
             val dir = media.ownedFile(IMPORT_DIR).apply { mkdirs() }
+            // Storage preflight: the joined output is roughly the sum of its
+            // inputs, so fail before transcoding starts if that cannot fit.
+            val requiredBytes =
+                current.length().coerceAtLeast(0L) + recording.length().coerceAtLeast(0L)
+            val available = availableBytesFor(dir)
+            if (available != null &&
+                ExportStoragePolicy.isInsufficientFor(available, requiredBytes)
+            ) {
+                return failure(ExportStoragePolicy.NOT_ENOUGH_STORAGE_MESSAGE)
+            }
             val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
                 .format(java.util.Date())
             val output = File(dir, "import-$stamp-${java.util.UUID.randomUUID().toString().take(6)}.mp4")
@@ -2187,11 +2203,23 @@ class NativeBridge(
                 RecordingImport.combine(appContext, current, recording, output) { importCancelled }
             } catch (error: RecordingImport.Failure) {
                 discardImportOutput(output)
-                return failure(error.message ?: "Could not combine the recordings")
+                return failure(
+                    if (ExportStoragePolicy.isOutOfSpaceError(error)) {
+                        ExportStoragePolicy.NOT_ENOUGH_STORAGE_MESSAGE
+                    } else {
+                        error.message ?: "Could not combine the recordings"
+                    },
+                )
             } catch (error: Throwable) {
                 Log.w(TAG, "could not combine recordings", error)
                 discardImportOutput(output)
-                return failure(error.message ?: "Could not combine the recordings")
+                return failure(
+                    if (ExportStoragePolicy.isOutOfSpaceError(error)) {
+                        ExportStoragePolicy.NOT_ENOUGH_STORAGE_MESSAGE
+                    } else {
+                        error.message ?: "Could not combine the recordings"
+                    },
+                )
             }
 
             val url = urlFor(result.file)
@@ -2240,6 +2268,20 @@ class NativeBridge(
         if (file.exists() && !file.delete()) Log.w(TAG, "could not delete ${file.name}")
         val sidecar = File(file.path + CURSOR_SIDECAR_SUFFIX)
         if (sidecar.exists()) sidecar.delete()
+    }
+
+    /**
+     * Free bytes on the volume holding [dir] (stat'ing its nearest existing
+     * ancestor), or null when the volume cannot be stat'ed — callers treat
+     * null as unknown and proceed.
+     */
+    private fun availableBytesFor(dir: File): Long? {
+        var candidate: File? = dir
+        while (candidate != null && !candidate.exists()) candidate = candidate.parentFile
+        val target = candidate ?: return null
+        return runCatching { android.os.StatFs(target.absolutePath).availableBytes }
+            .getOrNull()
+            ?.takeIf { it >= 0L }
     }
 
     // ------------------------------------------------------------------ //
@@ -3179,7 +3221,7 @@ class NativeBridge(
         val extension = name.substringAfterLast('.', "").lowercase()
         if (extension !in WALLPAPER_VIDEO_EXTENSIONS) {
             ExportStreams.close(streamId, abort = true)
-            return failure("Unsupported wallpaper video format")
+            return failure(MediaImportValidation.UNSUPPORTED_VIDEO_MESSAGE)
         }
         val closed = ExportStreams.close(streamId, abort = false)
         if (!closed.optBoolean("success", false)) return closed
@@ -3200,7 +3242,8 @@ class NativeBridge(
             target.delete()
             return failure(error.message ?: "Could not save the wallpaper")
         }
-        if (extractorTracks(target).none { (mime, _) -> mime.startsWith("video/") }) {
+        val trackMimes = extractorTracks(target).map { (mime, _) -> mime }
+        if (!MediaImportValidation.hasUsableVideoTrack(trackMimes)) {
             target.delete()
             return failure("That file is not a readable video")
         }
@@ -3349,7 +3392,13 @@ class NativeBridge(
 
         /** Videos chosen as custom backgrounds (`importWallpaperVideo`). */
         const val WALLPAPER_DIR = "imported-wallpapers"
-        val WALLPAPER_VIDEO_EXTENSIONS = setOf("webm", "mp4", "mov", "m4v", "avi", "mkv")
+
+        /**
+         * Same container allowlist as SAF video imports: `.avi`/`.mkv` are
+         * refused up front (see [MediaImportValidation]) instead of being
+         * uploaded and stored only to fail in WebCodecs.
+         */
+        val WALLPAPER_VIDEO_EXTENSIONS = setOf("webm", "mp4", "mov", "m4v")
         const val DELETE_REJECTED = "Only auto-generated recordings can be deleted"
 
         // `isRecording` in `recording/library.ts`: playable media, minus the

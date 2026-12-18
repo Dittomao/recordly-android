@@ -843,10 +843,26 @@ class MainActivity : ComponentActivity() {
             val expectedPort = android.net.Uri.parse(baseUrl).port
             val local = url.scheme == "http" && url.host == "127.0.0.1" &&
                 expectedPort > 0 && url.port == expectedPort
-            if (!local) {
+            if (local) return false
+            // Non-local main-frame navigations to a safe external scheme open
+            // in the user's browser/mail app; the WebView itself stays on the
+            // loopback origin, so always report the load as handled. All
+            // other schemes (`intent:`, `javascript:`, `file:`, …) and
+            // subframe loads are blocked outright.
+            if (ExternalUrlPolicy.shouldOpenExternally(url.scheme, url.host, request.isForMainFrame)) {
+                val opened = runCatching {
+                    startActivity(
+                        Intent(Intent.ACTION_VIEW, url)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.onFailure { error ->
+                    Log.i(TAG, "cannot open external link in the browser: $url (${error.message})")
+                }.isSuccess
+                if (!opened) Log.i(TAG, "blocking external navigation: $url")
+            } else {
                 Log.i(TAG, "blocking external navigation: $url")
             }
-            return !local
+            return true
         }
 
         override fun onRenderProcessGone(
@@ -916,5 +932,36 @@ class MainActivity : ComponentActivity() {
                 "methods: window.__recordlyBridge ? window.__recordlyBridge.methods.length : -1," +
                 "inlineBridge: document.documentElement.innerHTML.indexOf('recordly-android-bridge') >= 0" +
                 "})"
+    }
+}
+
+/**
+ * Which non-loopback URLs may leave the WebView for the user's browser.
+ *
+ * Pure (scheme/host strings only) so the safety filter is unit-testable on
+ * the JVM. Only `http`/`https` to a non-loopback host and `mailto:` qualify;
+ * everything else — `intent:`, `javascript:`, `file:`, `data:`, … — is
+ * blocked, and the caller still reports the navigation as handled so the
+ * WebView never leaves the loopback origin.
+ */
+internal object ExternalUrlPolicy {
+
+    fun isLoopbackHost(host: String?): Boolean {
+        val normalized = host?.trim()?.lowercase() ?: return false
+        return normalized == "127.0.0.1" || normalized == "localhost" ||
+            normalized == "::1" || normalized == "[::1]"
+    }
+
+    fun isSafeExternalScheme(scheme: String?): Boolean = when (scheme?.trim()?.lowercase()) {
+        "http", "https", "mailto" -> true
+        else -> false
+    }
+
+    fun shouldOpenExternally(scheme: String?, host: String?, isForMainFrame: Boolean): Boolean {
+        if (!isForMainFrame || !isSafeExternalScheme(scheme)) return false
+        return when (scheme?.trim()?.lowercase()) {
+            "mailto" -> true
+            else -> !host.isNullOrBlank() && !isLoopbackHost(host)
+        }
     }
 }

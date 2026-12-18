@@ -14,6 +14,35 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 
+/**
+ * Pure classification of a negative `AudioRecord.read` result.
+ *
+ * `read` returns a negative error code instead of a sample count when the
+ * device is gone or in a bad state (`ERROR_INVALID_OPERATION` -3,
+ * `ERROR_DEAD_OBJECT` -6, `ERROR_BAD_VALUE` -2, `ERROR` -1). Naming the
+ * code keeps the segment failure diagnosable, and [isFatal] is the gate the
+ * encode loop uses instead of retrying a dead recorder. Raw codes are used
+ * (not `AudioRecord` constants) so this stays free of Android types for JVM
+ * tests; the values mirror the platform constants.
+ */
+object MicrophoneReadFailure {
+
+    const val ERROR = -1
+    const val ERROR_BAD_VALUE = -2
+    const val ERROR_INVALID_OPERATION = -3
+    const val ERROR_DEAD_OBJECT = -6
+
+    fun isFatal(code: Int): Boolean = code < 0
+
+    fun describe(code: Int): String = when (code) {
+        ERROR_BAD_VALUE -> "Microphone read failed (ERROR_BAD_VALUE, $code)"
+        ERROR_INVALID_OPERATION -> "Microphone read failed (ERROR_INVALID_OPERATION, $code)"
+        ERROR_DEAD_OBJECT -> "Microphone read failed (ERROR_DEAD_OBJECT, $code)"
+        ERROR -> "Microphone read failed (ERROR, $code)"
+        else -> "Microphone read failed ($code)"
+    }
+}
+
 /** One microphone segment. Its timestamps use the same monotonic clock as screen frames. */
 internal class MicrophoneCapture private constructor(
     val file: File,
@@ -60,14 +89,34 @@ internal class MicrophoneCapture private constructor(
         var framesRead = 0L
         var originUs = -1L
         var endPtsUs = 0L
+        var consecutiveEmptyReads = 0
         try {
             while (!stopping) {
                 val count = recorder.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
-                if (count <= 0) {
+                if (count < 0) {
+                    // A deliberate stop() from requestStop also surfaces
+                    // here; only an unsolicited error is a failure.
                     if (stopping) break
-                    if (count < 0) throw IOException("Microphone read failed ($count)")
+                    throw IOException(MicrophoneReadFailure.describe(count))
+                }
+                if (count == 0) {
+                    if (stopping) break
+                    // A blocking read that keeps returning no audio means
+                    // the recorder stopped underneath us (permission revoked
+                    // mid-take, device error) or is wedged. Spinning on it
+                    // silently loses the rest of the take's audio, so fail
+                    // the segment loudly instead; the service keeps whatever
+                    // samples already muxed and tells the user at save time.
+                    consecutiveEmptyReads++
+                    if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        throw IOException("Microphone stopped unexpectedly during recording")
+                    }
+                    if (consecutiveEmptyReads >= MAX_CONSECUTIVE_EMPTY_READS) {
+                        throw IOException("Microphone read returned no audio")
+                    }
                     continue
                 }
+                consecutiveEmptyReads = 0
                 val frames = count / BYTES_PER_FRAME
                 if (originUs < 0L) {
                     originUs = if (
@@ -117,7 +166,10 @@ internal class MicrophoneCapture private constructor(
             runCatching { codec.stop() }
             runCatching { codec.release() }
             if (muxerStarted) {
-                runCatching { muxer.stop() }.onFailure { failure = it }
+                // Keep the first failure: a read error is the root cause,
+                // and a cleanup error overwriting it would hide why audio
+                // actually stopped.
+                runCatching { muxer.stop() }.onFailure { if (failure == null) failure = it }
             }
             runCatching { muxer.release() }
             finished.countDown()
@@ -182,6 +234,9 @@ internal class MicrophoneCapture private constructor(
         private const val BIT_RATE = 128_000
         private const val DEQUEUE_TIMEOUT_US = 10_000L
         private const val DRAIN_TIMEOUT_MS = 3_000L
+
+        /** Blocking reads return 0 only from a stopped/wedged recorder; bound the spin. */
+        const val MAX_CONSECUTIVE_EMPTY_READS = 50
 
         /** Called before the capture activity backgrounds, while microphone access is available. */
         fun start(file: File): MicrophoneCapture {

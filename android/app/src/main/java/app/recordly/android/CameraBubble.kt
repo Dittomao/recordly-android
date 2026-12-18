@@ -174,6 +174,15 @@ object CameraBubble {
         @Volatile
         var failed = false
 
+        /**
+         * First failure reason, when known ("Camera disconnected", "Camera
+         * error (2)", ...). The capture service logs it in the segment
+         * outcome and folds it into the saved-recording notice, so a track
+         * that died mid-take is distinguishable from one that never started.
+         */
+        @Volatile
+        var failureReason: String? = null
+
         /** MP4 display turn the segment recorder wrote; the join re-applies it. */
         @Volatile
         var orientationHint = 0
@@ -222,12 +231,14 @@ object CameraBubble {
             PackageManager.PERMISSION_GRANTED
         ) {
             handle.failed = true
+            handle.failureReason = "Camera permission denied"
             handle.stopped.countDown()
             return handle
         }
         synchronized(lock) {
             if (trackActive) {
                 handle.failed = true
+                handle.failureReason = "Camera track already active"
                 handle.stopped.countDown()
                 return handle
             }
@@ -242,6 +253,7 @@ object CameraBubble {
                 trackActive = false
             }
             handle.failed = true
+            handle.failureReason = "Camera unavailable"
             handle.stopped.countDown()
             return handle
         }
@@ -260,7 +272,17 @@ object CameraBubble {
             try {
                 if (recorderStarted) {
                     runCatching { recorder?.stop() }
-                        .onFailure { Log.w(TAG, "camera recorder stop failed", it) }
+                        .onFailure { error ->
+                            Log.w(TAG, "camera recorder stop failed", error)
+                            // A recorder that will not stop cleanly usually
+                            // left no readable MP4; say so on the handle
+                            // instead of reporting a usable segment.
+                            handle.failed = true
+                            if (handle.failureReason == null) {
+                                handle.failureReason =
+                                    "Camera recorder failed to stop: ${error.message ?: error.javaClass.simpleName}"
+                            }
+                        }
                 }
             } finally {
                 releaseRecorder()
@@ -842,8 +864,14 @@ object CameraBubble {
 
                 override fun onDisconnected(camera: CameraDevice) {
                     deviceOpening = false
+                    Log.w(TAG, "camera disconnected")
                     camera.close()
                     if (device === camera) device = null
+                    // Invalidate any session configured against the dead
+                    // device before failing the track: its callbacks would
+                    // otherwise race the recorder teardown below.
+                    sessionGeneration++
+                    failActiveTrack("Camera disconnected")
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
@@ -851,6 +879,8 @@ object CameraBubble {
                     Log.w(TAG, "camera error: $error")
                     camera.close()
                     if (device === camera) device = null
+                    sessionGeneration++
+                    failActiveTrack("Camera error ($error)")
                 }
             }, handler)
         } catch (error: Throwable) {
@@ -919,8 +949,9 @@ object CameraBubble {
 
                     override fun onConfigureFailed(captureSession: CameraCaptureSession) {
                         Log.w(TAG, "camera session configure failed")
+                        runCatching { captureSession.close() }
                         if (generation == sessionGeneration && recorderSurface != null && !recorderStarted) {
-                            trackHandle?.failed = true
+                            trackHandle?.let { failTrack(it, "Camera session failed to configure") }
                         }
                     }
                 },
@@ -928,7 +959,7 @@ object CameraBubble {
             )
         } catch (error: Throwable) {
             Log.w(TAG, "camera session failed", error)
-            trackHandle?.failed = true
+            trackHandle?.let { failTrack(it, "Camera session failed: ${error.message ?: error.javaClass.simpleName}") }
         }
     }
 
@@ -970,7 +1001,7 @@ object CameraBubble {
             configureSession()
         } catch (error: Throwable) {
             Log.w(TAG, "camera track segment failed to start", error)
-            failTrack(handle)
+            failTrack(handle, "Camera recorder failed to start: ${error.message ?: error.javaClass.simpleName}")
         }
     }
 
@@ -984,7 +1015,7 @@ object CameraBubble {
             handle.startedMonoUs = System.nanoTime() / 1000L
         } catch (error: Throwable) {
             Log.w(TAG, "camera recorder start failed", error)
-            failTrack(handle)
+            failTrack(handle, "Camera recorder failed to start: ${error.message ?: error.javaClass.simpleName}")
         }
     }
 
@@ -998,8 +1029,26 @@ object CameraBubble {
         runCatching { surface?.release() }
     }
 
-    private fun failTrack(handle: TrackHandle) {
+    /**
+     * Fails the active track, if any, for a device-level loss (disconnect /
+     * HAL error). Without this the callbacks only closed the device and the
+     * segment looked successful: the handle kept `failed == false` and the
+     * service could only discover the loss as a missing/unreadable file at
+     * join time. The screen recording is never failed here — the handle is
+     * simply marked so the service can report the camera loss at save time
+     * and retry the camera on the next segment.
+     */
+    private fun failActiveTrack(reason: String) {
+        val handle = trackHandle ?: return
+        if (!trackActive) return
+        failTrack(handle, reason)
+    }
+
+    private fun failTrack(handle: TrackHandle, reason: String? = null) {
         handle.failed = true
+        if (handle.failureReason == null) {
+            handle.failureReason = reason ?: "Camera recorder reported a failure"
+        }
         releaseRecorder()
         synchronized(lock) {
             if (trackHandle === handle) {
@@ -1022,9 +1071,20 @@ object CameraBubble {
         previewSurface = null
         previewStreamSize = null
         runCatching { surface?.release() }
-        synchronized(lock) {
+        val handle = synchronized(lock) {
+            val current = trackHandle
             trackHandle = null
             trackActive = false
+            current
+        }
+        // Closing the camera under an active track (service teardown) loses
+        // that segment; record it instead of leaving a successful-looking
+        // handle whose latch nobody counts down (stopInternal reads
+        // trackHandle after closeCamera, where it is already null).
+        if (handle != null) {
+            handle.failed = true
+            if (handle.failureReason == null) handle.failureReason = "Camera closed"
+            handle.stopped.countDown()
         }
     }
 }

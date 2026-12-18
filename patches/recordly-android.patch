@@ -188,11 +188,90 @@ index d24af90e..4c910bd6 100644
  
  const HudWindow = lazy(() => import("./components/launch/HudWindow"));
  const SourceSelector = lazy(() =>
+diff --git a/src/components/auth/AccountSettings.test.tsx b/src/components/auth/AccountSettings.test.tsx
+index 5443c838..a068d3f5 100644
+--- a/src/components/auth/AccountSettings.test.tsx
++++ b/src/components/auth/AccountSettings.test.tsx
+@@ -8,6 +8,8 @@ const state = vi.hoisted(() => ({
+ 	index: 0,
+ 	effects: [] as (() => void)[],
+ 	requestEmail: vi.fn(),
++	touch: false,
++	firebaseUser: null as unknown,
+ }));
+ vi.mock("react", async (original) => ({
+ 	...(await original<typeof import("react")>()),
+@@ -81,6 +83,12 @@ vi.mock("@/lib/auth/signupConsent", () => ({
+ 	MARKETING_CONSENT_LABEL: "Email updates",
+ 	marketingEmailsEnabled: () => false,
+ }));
++vi.mock("@/components/video-editor/touchZoomPolicy", () => ({
++	isTouchHost: () => state.touch,
++}));
++vi.mock("@/lib/auth/firebaseAndroid", () => ({
++	currentFirebaseUser: () => state.firebaseUser,
++}));
+ 
+ function nodes(node: ReactNode): ReactElement<Record<string, unknown>>[] {
+ 	if (Array.isArray(node)) return node.flatMap(nodes);
+@@ -124,6 +132,44 @@ beforeEach(() => {
+ 	state.index = 0;
+ 	state.effects = [];
+ 	state.requestEmail.mockReset();
++	state.touch = false;
++	state.firebaseUser = null;
++});
++
++describe("Supabase credential forms on Firebase/Android sessions", () => {
++	function expectCredentialFormsHidden(tree: ReturnType<typeof nodes>) {
++		expect(
++			tree.find(
++				(node) => node.type === "form" && node.props["aria-label"] === "Email settings",
++			),
++		).toBeUndefined();
++		expect(tree.find((node) => node.type === "password-form")).toBeUndefined();
++		// Account status and sign-out remain available.
++		expect(
++			tree.some(
++				(node) =>
++					node.type === "button" &&
++					typeof node.props.children === "string" &&
++					node.props.children.includes("Sign out of all devices"),
++			),
++		).toBe(true);
++	}
++
++	it("shows email/password forms for a desktop Supabase session", () => {
++		const tree = render();
++		expect(emailForm()).toBeDefined();
++		expect(tree.find((node) => node.type === "password-form")).toBeDefined();
++	});
++
++	it("hides them on a touch host", () => {
++		state.touch = true;
++		expectCredentialFormsHidden(render());
++	});
++
++	it("hides them for a Firebase/Google session even off a touch host", () => {
++		state.firebaseUser = { uid: "firebase-uid", email: "current@example.com" };
++		expectCredentialFormsHidden(render());
++	});
+ });
+ 
+ describe("email update result feedback", () => {
 diff --git a/src/components/auth/AccountSettings.tsx b/src/components/auth/AccountSettings.tsx
-index 62c6a8f1..679996f3 100644
+index 62c6a8f1..222bb793 100644
 --- a/src/components/auth/AccountSettings.tsx
 +++ b/src/components/auth/AccountSettings.tsx
-@@ -19,6 +19,7 @@ import {
+@@ -11,6 +11,7 @@ import { AccountAvatar, getAccountProfile } from "@/components/ui/account-avatar
+ import { Button } from "@/components/ui/button";
+ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+ import { useI18n } from "@/contexts/I18nContext";
++import { currentFirebaseUser } from "@/lib/auth/firebaseAndroid";
+ import {
+ 	requestAccountEmailChange,
+ 	signOutRecordly,
+@@ -19,6 +20,7 @@ import {
  	updateMarketingEmailPreference,
  } from "@/lib/auth/recordlyAuth";
  import { MARKETING_CONSENT_LABEL, marketingEmailsEnabled } from "@/lib/auth/signupConsent";
@@ -200,7 +279,7 @@ index 62c6a8f1..679996f3 100644
  import "./AccountSettings.css";
  
  type AccountAction = "name" | "email" | "marketing" | "signout";
-@@ -39,10 +40,13 @@ function profileName(user: User | null): string {
+@@ -39,10 +41,18 @@ function profileName(user: User | null): string {
  export function AccountSettings({
  	user,
  	layout = "page",
@@ -211,10 +290,15 @@ index 62c6a8f1..679996f3 100644
 +	onSignIn?: () => void;
  }) {
 +	const touchHost = isTouchHost();
++	// Android signs in through Firebase/Google with no Supabase session, so the
++	// Supabase change-email/change-password forms can only fail there. Hide
++	// them on touch hosts and on any live Firebase session; account status,
++	// sign-in methods and sign-out below stay intact.
++	const hideSupabaseCredentialForms = touchHost || currentFirebaseUser() !== null;
  	const [section, setSection] = useState("profile");
  	const { t } = useI18n();
  	const { status } = useBilling();
-@@ -133,9 +137,26 @@ export function AccountSettings({
+@@ -133,9 +143,26 @@ export function AccountSettings({
  
  	if (!user)
  		return (
@@ -244,7 +328,22 @@ index 62c6a8f1..679996f3 100644
  		);
  	const profile = getAccountProfile(user);
  	const providers = [
-@@ -278,7 +299,7 @@ export function AccountSettings({
+@@ -226,6 +253,14 @@ export function AccountSettings({
+ 			{actionFeedback("email")}
+ 		</form>
+ 	);
++	const providerCredentialsNote = hideSupabaseCredentialForms ? (
++		<p className="account-settings-section text-xs leading-relaxed text-muted">
++			{t(
++				"settings.account.providerManagedCredentials",
++				"Email and password are managed by your sign-in provider.",
++			)}
++		</p>
++	) : null;
+ 	const passwordSection = (
+ 		<section className="account-settings-section account-settings-password">
+ 			<RecordlyPasswordForm
+@@ -278,7 +313,7 @@ export function AccountSettings({
  			{actionFeedback("marketing")}
  		</section>
  	);
@@ -253,7 +352,7 @@ index 62c6a8f1..679996f3 100644
  		<section
  			className="account-settings-section account-settings-cloud"
  			aria-label={t("billing.accountPlan", "Plan & billing")}
-@@ -323,10 +344,15 @@ export function AccountSettings({
+@@ -323,10 +358,15 @@ export function AccountSettings({
  		>
  			<h3>{t("settings.account.sessionsHeading", "Account sessions")}</h3>
  			<p className="text-xs leading-relaxed text-muted">
@@ -273,7 +372,7 @@ index 62c6a8f1..679996f3 100644
  			</p>
  			<Button
  				variant="destructive-soft"
-@@ -371,9 +397,11 @@ export function AccountSettings({
+@@ -371,9 +411,11 @@ export function AccountSettings({
  						<TabsTrigger value="signin">
  							{t("settings.account.signInMethods", "Sign-in methods")}
  						</TabsTrigger>
@@ -288,11 +387,26 @@ index 62c6a8f1..679996f3 100644
  					</TabsList>
  					<TabsContent value={section} className="account-settings-tab-panel">
  						<div
-@@ -399,9 +427,9 @@ export function AccountSettings({
+@@ -384,8 +426,8 @@ export function AccountSettings({
+ 							{preferencesSection}
+ 						</div>
+ 						<div hidden={section !== "signin"} className="account-settings-tab-content">
+-							{emailSection}
+-							{passwordSection}
++							{hideSupabaseCredentialForms ? providerCredentialsNote : emailSection}
++							{!hideSupabaseCredentialForms && passwordSection}
+ 							{providersSection}
+ 							{sessionsSection}
+ 						</div>
+@@ -397,11 +439,11 @@ export function AccountSettings({
+ 			) : (
+ 				<>
  					{profileSection}
- 					{emailSection}
- 					{passwordSection}
+-					{emailSection}
+-					{passwordSection}
 -					{preferencesSection}
++					{hideSupabaseCredentialForms ? providerCredentialsNote : emailSection}
++					{!hideSupabaseCredentialForms && passwordSection}
 +					{!touchHost && preferencesSection}
  					{cloudSection}
 -					{providersSection}
@@ -1002,13 +1116,195 @@ index 00000000..1131c248
 +    </div>
 +  );
 +}
+diff --git a/src/components/auth/RecordingPermissionsSettings.test.tsx b/src/components/auth/RecordingPermissionsSettings.test.tsx
+new file mode 100644
+index 00000000..19710a90
+--- /dev/null
++++ b/src/components/auth/RecordingPermissionsSettings.test.tsx
+@@ -0,0 +1,174 @@
++import type { ReactNode } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const state = vi.hoisted(() => ({
++	slots: [] as { value?: unknown }[],
++	index: 0,
++	effects: [] as (() => void | (() => void))[],
++	touch: true,
++	openMedia: vi.fn(async () => ({ success: true })),
++}));
++vi.mock("react", async (original) => ({
++	...(await original<typeof import("react")>()),
++	useState: (initial: unknown) => {
++		const index = state.index++;
++		state.slots[index] ??= { value: typeof initial === "function" ? initial() : initial };
++		return [
++			state.slots[index].value,
++			(value: unknown) => {
++				state.slots[index].value =
++					typeof value === "function" ? value(state.slots[index].value) : value;
++			},
++		];
++	},
++	useRef: (initial: unknown) => {
++		const index = state.index++;
++		state.slots[index] ??= { value: { current: initial } };
++		return state.slots[index].value;
++	},
++	useCallback: (fn: unknown) => fn,
++	useEffect: (effect: () => void | (() => void)) => {
++		state.effects.push(effect);
++	},
++}));
++vi.mock("@/components/feedback/ErrorReportButton", () => ({ ErrorReportButton: "error-report" }));
++vi.mock("@phosphor-icons/react", () => ({ CheckCircle: "icon", WarningCircle: "icon" }));
++vi.mock("@/components/ui/button", () => ({ Button: "button" }));
++vi.mock("@/components/video-editor/SettingsRow", () => ({ SettingsRow: "settings-row" }));
++vi.mock("@/components/video-editor/touchZoomPolicy", () => ({
++	isTouchHost: () => state.touch,
++}));
++vi.mock("@/contexts/I18nContext", () => ({
++	useI18n: () => ({ t: (key: string, fallback?: string) => fallback ?? key }),
++}));
++vi.mock("@/lib/appDisplayName", () => ({ androidDisplayName: "TapSwoop" }));
++
++import {
++	canOpenPermissionSettings,
++	RecordingPermissionsSettings,
++} from "./RecordingPermissionsSettings";
++
++type Element = { type: unknown; props: Record<string, unknown> };
++function nodes(node: ReactNode): Element[] {
++	if (Array.isArray(node)) return node.flatMap(nodes);
++	if (!node || typeof node !== "object") return [];
++	const element = node as Element;
++	return [element, ...nodes(element.props?.children as ReactNode)];
++}
++const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
++
++function render() {
++	state.index = 0;
++	return RecordingPermissionsSettings({});
++}
++
++beforeEach(() => {
++	state.slots = [];
++	state.index = 0;
++	state.effects = [];
++	state.touch = true;
++	state.openMedia.mockClear();
++	vi.stubGlobal("window", {
++		electronAPI: {
++			getPlatform: async () => "android",
++			getAccessibilityPermissionStatus: async () => ({
++				success: true,
++				trusted: true,
++				enabled: true,
++				connected: true,
++			}),
++			getMediaPermissionStatus: async () => ({
++				success: true,
++				microphone: "denied",
++				camera: "restricted",
++			}),
++			openMediaPermissionPreferences: state.openMedia,
++			openAccessibilityPreferences: async () => ({ success: true }),
++			openScreenRecordingPreferences: async () => ({ success: true }),
++			requestMediaPermission: async () => ({ success: true, granted: true }),
++		},
++		addEventListener: vi.fn(),
++		removeEventListener: vi.fn(),
++	});
++	vi.stubGlobal("document", {
++		visibilityState: "visible",
++		addEventListener: vi.fn(),
++		removeEventListener: vi.fn(),
++	});
++});
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++});
++
++describe("canOpenPermissionSettings", () => {
++	it("offers Android settings for denied/restricted microphone and camera", () => {
++		for (const permission of ["microphone", "camera"] as const) {
++			for (const status of ["denied", "restricted", "interrupted"] as const) {
++				expect(
++					canOpenPermissionSettings({ mac: false, android: true, permission, status }),
++				).toBe(true);
++			}
++			expect(
++				canOpenPermissionSettings({
++					mac: false,
++					android: true,
++					permission,
++					status: "granted",
++				}),
++			).toBe(false);
++		}
++	});
++
++	it("keeps the macOS rules off Android", () => {
++		expect(
++			canOpenPermissionSettings({
++				mac: true,
++				android: false,
++				permission: "microphone",
++				status: "restricted",
++			}),
++		).toBe(false);
++		expect(
++			canOpenPermissionSettings({
++				mac: true,
++				android: false,
++				permission: "screen",
++				status: "denied",
++			}),
++		).toBe(true);
++		expect(
++			canOpenPermissionSettings({
++				mac: false,
++				android: false,
++				permission: "microphone",
++				status: "denied",
++			}),
++		).toBe(false);
++	});
++});
++
++describe("RecordingPermissionsSettings on Android", () => {
++	it("shows Open Settings for denied mic / restricted camera and calls the media preferences bridge", async () => {
++		render();
++		for (const effect of state.effects.splice(0)) effect();
++		await tick();
++		await tick();
++		const tree = render();
++		const buttons = nodes(tree).filter((node) => node.type === "button");
++		const openButtons = buttons.filter(
++			(node) =>
++				typeof node.props.children === "string" && node.props.children === "Open Settings",
++		);
++		expect(openButtons.map((node) => node.props["aria-label"])).toEqual([
++			"Open Settings: Microphone",
++			"Open Settings: Camera",
++		]);
++		const microphone = openButtons.find(
++			(node) => node.props["aria-label"] === "Open Settings: Microphone",
++		)!;
++		await (microphone.props.onClick as () => Promise<void>)();
++		await tick();
++		expect(state.openMedia).toHaveBeenCalledWith("microphone");
++	});
++});
 diff --git a/src/components/auth/RecordingPermissionsSettings.tsx b/src/components/auth/RecordingPermissionsSettings.tsx
-index a1620b05..604dbe43 100644
+index a1620b05..2a5da244 100644
 --- a/src/components/auth/RecordingPermissionsSettings.tsx
 +++ b/src/components/auth/RecordingPermissionsSettings.tsx
-@@ -4,10 +4,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
+@@ -3,18 +3,60 @@ import { CheckCircle, WarningCircle } from "@phosphor-icons/react";
+ import { useCallback, useEffect, useRef, useState } from "react";
  import { Button } from "@/components/ui/button";
  import { SettingsRow } from "@/components/video-editor/SettingsRow";
++import { isTouchHost } from "@/components/video-editor/touchZoomPolicy";
  import { useI18n } from "@/contexts/I18nContext";
 +import { androidDisplayName } from "@/lib/appDisplayName";
  
@@ -1024,7 +1320,50 @@ index a1620b05..604dbe43 100644
  const normalize = (status: string): PermissionStatus =>
  	["granted", "denied", "restricted", "not-determined"].includes(status)
  		? (status as PermissionStatus)
-@@ -36,13 +41,14 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+ 		: "unknown";
+ 
++/**
++ * Whether a permission row offers a system-settings shortcut. On Android the
++ * microphone/camera rows must reach the app settings page (including
++ * denied/revoked/restricted states) instead of the macOS-only dead end; the
++ * shortcut calls `openMediaPermissionPreferences` for media rows.
++ */
++export function canOpenPermissionSettings({
++	mac,
++	android,
++	permission,
++	status,
++}: {
++	mac: boolean;
++	android: boolean;
++	permission: Permission;
++	status?: PermissionStatus;
++}): boolean {
++	if (!status || status === "granted" || status === "not-determined" || status === "unknown")
++		return false;
++	const androidMedia = android && (permission === "microphone" || permission === "camera");
++	if (androidMedia)
++		return status === "denied" || status === "interrupted" || status === "restricted";
++	if (status === "restricted") return false;
++	if (mac) {
++		if (permission === "screen" || permission === "accessibility")
++			return status === "denied" || status === "interrupted";
++		return status === "denied";
++	}
++	return (
++		android &&
++		permission === "accessibility" &&
++		(status === "denied" || status === "interrupted")
++	);
++}
++
+ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => void }) {
+ 	const { t } = useI18n();
++	const touchHost = isTouchHost();
+ 	const mounted = useRef(false);
+ 	const pending = useRef(false);
+ 	const refreshQueued = useRef(false);
+@@ -36,13 +78,14 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  				refreshQueued.current = false;
  				try {
  					const mac = (await window.electronAPI.getPlatform()) === "darwin";
@@ -1040,7 +1379,7 @@ index a1620b05..604dbe43 100644
  							? window.electronAPI.getAccessibilityPermissionStatus()
  							: Promise.resolve(null),
  						typeof window.electronAPI.getMediaPermissionStatus === "function"
-@@ -57,11 +63,17 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+@@ -57,11 +100,17 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  							values.screen = "unknown";
  							failed = true;
  						}
@@ -1062,7 +1401,7 @@ index a1620b05..604dbe43 100644
  							values.accessibility = "unknown";
  							failed = true;
  						}
-@@ -75,7 +87,7 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+@@ -75,7 +124,7 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  						failed = true;
  					}
  					if (!mounted.current) return;
@@ -1071,7 +1410,28 @@ index a1620b05..604dbe43 100644
  					setError(
  						failed
  							? t(
-@@ -211,6 +223,8 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+@@ -134,10 +183,16 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+ 			if (mounted.current)
+ 				setActionError({
+ 					permission,
+-					message: t(
+-						"settings.permissions.openFailed",
+-						"Could not open System Settings. Try again.",
+-					),
++					message:
++						androidDisplayName || touchHost
++							? t(
++									"settings.permissions.openSettingsFailed",
++									"Could not open Settings. Try again.",
++								)
++							: t(
++									"settings.permissions.openFailed",
++									"Could not open System Settings. Try again.",
++								),
+ 				});
+ 		} finally {
+ 			if (mounted.current) setOpening(undefined);
+@@ -211,6 +266,8 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  		if (status === "not-determined")
  			return t("settings.permissions.notRequested", "Not requested");
  		if (status === "restricted") return t("settings.permissions.restricted", "Restricted");
@@ -1080,7 +1440,7 @@ index a1620b05..604dbe43 100644
  		if (status === "denied")
  			return permission === "accessibility"
  				? t("settings.permissions.required", "Required")
-@@ -241,7 +255,12 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+@@ -241,7 +298,12 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  						: t("settings.permissions.checkAgain", "Check again")}
  				</Button>
  			</header>
@@ -1094,7 +1454,7 @@ index a1620b05..604dbe43 100644
  				<p className="text-xs leading-relaxed text-muted">
  					{t(
  						"settings.permissions.systemManaged",
-@@ -253,33 +272,45 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+@@ -253,33 +315,50 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  				{permissionRows
  					.filter(
  						({ id }) =>
@@ -1107,20 +1467,29 @@ index a1620b05..604dbe43 100644
  					)
  					.map(({ id, title, description }) => {
  						const status = snapshot?.values[id];
+-						const canOpen =
+-							snapshot?.mac &&
+-							status !== undefined &&
+-							status !== "granted" &&
+-							status !== "restricted" &&
+-							(id === "screen" || id === "accessibility" || status === "denied");
 +						const androidDescription =
 +							id === "accessibility" && snapshot?.android
 +								? "Let TapSwoop notice tap locations for automatic zooms. No screen text is stored."
 +								: description;
- 						const canOpen =
--							snapshot?.mac &&
- 							status !== undefined &&
- 							status !== "granted" &&
- 							status !== "restricted" &&
--							(id === "screen" || id === "accessibility" || status === "denied");
-+							(status === "denied" || status === "interrupted") &&
-+							((snapshot?.mac &&
-+								(id === "screen" || id === "accessibility" || status === "denied")) ||
-+								(snapshot?.android && id === "accessibility"));
++						const canOpen = canOpenPermissionSettings({
++							mac: Boolean(snapshot?.mac),
++							android: Boolean(snapshot?.android || touchHost),
++							permission: id,
++							status,
++						});
++						const openSettingsLabel =
++							snapshot?.android || touchHost
++								? t("settings.permissions.openSettings", "Open Settings")
++								: t(
++										"settings.permissions.openSystemSettings",
++										"Open System Settings",
++									);
  						return (
  							<div key={id} className="settings-item">
  								<SettingsRow
@@ -1147,7 +1516,24 @@ index a1620b05..604dbe43 100644
  												<WarningCircle aria-hidden size={15} />
  											) : null}
  											{statusLabel(id, status)}
-@@ -347,7 +378,7 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+@@ -310,14 +389,11 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
+ 												size="sm"
+ 												disabled={!!opening || busy}
+ 												onClick={() => void openPreferences(id)}
+-												aria-label={`${t("settings.permissions.openSystemSettings", "Open System Settings")}: ${title}`}
++												aria-label={`${openSettingsLabel}: ${title}`}
+ 											>
+ 												{opening === id
+ 													? t("settings.permissions.opening", "Opening…")
+-													: t(
+-															"settings.permissions.openSystemSettings",
+-															"Open System Settings",
+-														)}
++													: openSettingsLabel}
+ 											</Button>
+ 										)}
+ 									</div>
+@@ -347,7 +423,7 @@ export function RecordingPermissionsSettings({ onReview }: { onReview?: () => vo
  			)}
  			{onReview && (
  				<Button variant="secondary" size="sm" className="self-start" onClick={onReview}>
@@ -3109,6 +3495,83 @@ index 6332dc05..0256e596 100644
  				<Button
  					size="sm"
  					variant="ghost"
+diff --git a/src/components/billing/LegalLinks.test.tsx b/src/components/billing/LegalLinks.test.tsx
+index 477dcda8..06bbff2e 100644
+--- a/src/components/billing/LegalLinks.test.tsx
++++ b/src/components/billing/LegalLinks.test.tsx
+@@ -19,6 +19,12 @@ describe("legal links remain available independently of cloud configuration", ()
+ 		"file:///private/policies",
+ 		"javascript:alert(1)",
+ 		"https://user:pass@cloud.test/api/upload",
++		// The DEV cloud fallback and plain-http/local endpoints must never
++		// become the Terms/Privacy origin (dead links on Android).
++		"http://localhost:8787/api/upload",
++		"http://127.0.0.1:8787/api/upload",
++		"http://self-host.test/api/upload",
++		"https://localhost:8787/api/upload",
+ 	])("uses the published policies for invalid endpoint %s", (endpoint) => {
+ 		state.endpoint = endpoint;
+ 		const consent = renderToStaticMarkup(<LegalLinks consent />);
+@@ -30,8 +36,8 @@ describe("legal links remain available independently of cloud configuration", ()
+ 	});
+ 	it.each([
+ 		"https://self-host.test/api/upload",
+-		"http://localhost:8787/api/upload",
+-	])("preserves the configured policy origin for %s", (endpoint) => {
++		"https://videos.recordly.dev/api/upload",
++	])("preserves the configured https policy origin for %s", (endpoint) => {
+ 		state.endpoint = endpoint;
+ 		const origin = new URL(endpoint).origin;
+ 		expect(renderToStaticMarkup(<LegalLinks consent />)).toContain(`href="${origin}/terms"`);
+diff --git a/src/components/billing/LegalLinks.tsx b/src/components/billing/LegalLinks.tsx
+index b8160bfa..ea7865bf 100644
+--- a/src/components/billing/LegalLinks.tsx
++++ b/src/components/billing/LegalLinks.tsx
+@@ -1,20 +1,34 @@
+ import { useScopedT } from "@/contexts/I18nContext";
+ import { CLOUD_SHARE_ENDPOINT } from "@/components/video-editor/cloud/endpoint";
+ 
+-export function LegalLinks({ consent = false }: { consent?: boolean }) {
+-	const t = useScopedT("billing");
+-	let origin = "https://videos.recordly.dev";
++const PUBLISHED_LEGAL_ORIGIN = "https://videos.recordly.dev";
++
++/**
++ * Legal pages live on the published https Recordly origin. The DEV cloud
++ * fallback (http://localhost:8787) and any plain-http endpoint must never
++ * become the Terms/Privacy origin — on Android that link would be dead.
++ */
++export function resolveLegalOrigin(endpoint: string): string {
+ 	try {
+-		const endpoint = new URL(CLOUD_SHARE_ENDPOINT);
+-		if (
+-			["https:", "http:"].includes(endpoint.protocol) &&
+-			!endpoint.username &&
+-			!endpoint.password
+-		)
+-			origin = endpoint.origin;
++		const url = new URL(endpoint);
++		const host = url.hostname.toLowerCase();
++		const isLocal =
++			host === "localhost" ||
++			host.endsWith(".localhost") ||
++			host === "127.0.0.1" ||
++			host === "::1" ||
++			host === "[::1]";
++		if (url.protocol === "https:" && !url.username && !url.password && !isLocal)
++			return url.origin;
+ 	} catch {
+ 		// Account consent remains available when cloud sharing is not configured.
+ 	}
++	return PUBLISHED_LEGAL_ORIGIN;
++}
++
++export function LegalLinks({ consent = false }: { consent?: boolean }) {
++	const t = useScopedT("billing");
++	const origin = resolveLegalOrigin(CLOUD_SHARE_ENDPOINT);
+ 	if (consent) {
+ 		const parts = t(
+ 			"consent",
 diff --git a/src/components/feedback/AppErrorBoundary.tsx b/src/components/feedback/AppErrorBoundary.tsx
 index 99155dce..9a5d95fe 100644
 --- a/src/components/feedback/AppErrorBoundary.tsx
@@ -3461,10 +3924,10 @@ index d2d2af41..360fb199 100644
  	}
  }
 diff --git a/src/components/feedback/FeedbackDialog.tsx b/src/components/feedback/FeedbackDialog.tsx
-index a27f9ab3..70e9a537 100644
+index a27f9ab3..1ca3a987 100644
 --- a/src/components/feedback/FeedbackDialog.tsx
 +++ b/src/components/feedback/FeedbackDialog.tsx
-@@ -1,19 +1,14 @@
+@@ -1,37 +1,36 @@
  import { ErrorReportButton } from "@/components/feedback/ErrorReportButton";
  import { FeedbackLinks } from "@/components/feedback/FeedbackLinks";
 -import { Button, Description, Form, TextArea, TextField } from "@heroui/react";
@@ -3472,7 +3935,12 @@ index a27f9ab3..70e9a537 100644
  import { useEffect, useRef, useState, useSyncExternalStore } from "react";
  import { useI18n } from "@/contexts/I18nContext";
  import { useRecordlyAuth } from "@/components/auth/useRecordlyAuth";
--import {
++import { Paperclip, Smiley, SmileyAngry, SmileyMeh } from "@phosphor-icons/react";
++import { toast } from "@/components/ui/toast";
++import { ChatWarning, Check, X } from "@/components/ui/icons";
++import { androidDisplayName } from "@/lib/appDisplayName";
++import { collectFeedbackBundle } from "@/lib/feedback/diagnostics";
+ import {
 -	Dialog,
 -	DialogContent,
 -	DialogHeader,
@@ -3482,15 +3950,20 @@ index a27f9ab3..70e9a537 100644
 -import { Paperclip } from "@phosphor-icons/react";
 -import { ChatWarning, X } from "@/components/ui/icons";
 -import { collectFeedbackDiagnostics } from "@/lib/feedback/diagnostics";
-+import { Paperclip, Smiley, SmileyAngry, SmileyMeh } from "@phosphor-icons/react";
-+import { toast } from "@/components/ui/toast";
-+import { ChatWarning, Check, X } from "@/components/ui/icons";
-+import { androidDisplayName } from "@/lib/appDisplayName";
-+import { collectFeedbackBundle } from "@/lib/feedback/diagnostics";
- import {
+-import {
++	clearFeedbackDraft,
  	getFeedbackDraft,
  	type FeedbackSentiment,
-@@ -28,10 +23,11 @@ import {
+ 	subscribeFeedbackDraft,
+ 	updateFeedbackDraft,
+ } from "@/lib/feedback/draft";
+ import {
++	ANDROID_ATTACHMENT_CAP,
+ 	feedbackErrorMessage,
++	MAX_BYTES,
+ 	submitFeedback,
+ 	validateAttachments,
+ } from "@/lib/feedback/submitFeedback";
  
  import styles from "./FeedbackDialog.module.css";
  
@@ -3505,7 +3978,7 @@ index a27f9ab3..70e9a537 100644
  ] as const;
  
  export function FeedbackDialog({
-@@ -51,13 +47,18 @@ export function FeedbackDialog({
+@@ -51,13 +50,18 @@ export function FeedbackDialog({
  }) {
  	const auth = useRecordlyAuth();
  	const { t } = useI18n();
@@ -3525,7 +3998,26 @@ index a27f9ab3..70e9a537 100644
  	const { sentiment, message, files } = useSyncExternalStore(subscribeFeedbackDraft, () =>
  		getFeedbackDraft(userId),
  	);
-@@ -101,9 +102,13 @@ export function FeedbackDialog({
+@@ -91,9 +95,17 @@ export function FeedbackDialog({
+ 		setSent(false);
+ 		setError("");
+ 	}, [userId]);
++	// Android mail handoff caps attachments at 6 MB; warn at selection time
++	// instead of letting an 8 MB pick sail through and get dropped at send.
++	const attachmentLimit = androidDisplayName ? ANDROID_ATTACHMENT_CAP : MAX_BYTES;
++	const hasDraft = Boolean(message.trim() || files.length > 0 || sentiment);
++	const discardDraft = () => {
++		if (userId) clearFeedbackDraft(userId);
++		setError("");
++	};
+ 	function addFiles(incoming: File[]) {
+ 		const next = [...files, ...incoming];
+-		const issue = validateAttachments(next);
++		const issue = validateAttachments(next, attachmentLimit);
+ 		if (issue) {
+ 			setError(issue);
+ 			return;
+@@ -101,9 +113,13 @@ export function FeedbackDialog({
  		setFiles(next);
  		setError("");
  	}
@@ -3541,7 +4033,7 @@ index a27f9ab3..70e9a537 100644
  			onOpenChange={(value) => {
  				if (sendingRef.current) return;
  				setOpen(value);
-@@ -114,40 +119,81 @@ export function FeedbackDialog({
+@@ -114,40 +130,86 @@ export function FeedbackDialog({
  					className="inline-flex"
  					title={!showLabel ? t("common.feedback.trigger", "Feedback") : undefined}
  				>
@@ -3635,6 +4127,11 @@ index a27f9ab3..70e9a537 100644
 +						<Button variant="primary" className={styles.submit} onPress={() => setOpen(false)}>
 +							{t("common.actions.done", "Done")}
 +						</Button>
++						{androidDisplayName && hasDraft && (
++							<Button variant="ghost" size="sm" onPress={discardDraft}>
++								{t("common.feedback.discardDraft", "Discard draft")}
++							</Button>
++						)}
 +					</div>
 +				) : !auth.user && !androidDisplayName ? (
  					<div className="flex flex-col gap-4">
@@ -3648,7 +4145,7 @@ index a27f9ab3..70e9a537 100644
  								onPress={() => {
  									setOpen(false);
  									onSignIn();
-@@ -180,13 +226,29 @@ export function FeedbackDialog({
+@@ -180,13 +242,29 @@ export function FeedbackDialog({
  							setSending(true);
  							setError("");
  							try {
@@ -3679,7 +4176,7 @@ index a27f9ab3..70e9a537 100644
  								setSent(true);
  								if (userId)
  									updateFeedbackDraft(userId, {
-@@ -220,9 +282,11 @@ export function FeedbackDialog({
+@@ -220,9 +298,11 @@ export function FeedbackDialog({
  										setSentiment(sentiment === item.value ? null : item.value)
  									}
  								>
@@ -3694,7 +4191,7 @@ index a27f9ab3..70e9a537 100644
  									<span className={styles.sentimentLabel}>
  										{t(`common.feedback.${item.value}`, item.label)}
  									</span>
-@@ -243,7 +307,7 @@ export function FeedbackDialog({
+@@ -243,7 +323,7 @@ export function FeedbackDialog({
  						>
  							<TextArea
  								maxLength={10000}
@@ -3703,7 +4200,7 @@ index a27f9ab3..70e9a537 100644
  								className={styles.message}
  								placeholder={t(
  									"common.feedback.descriptionPlaceholder",
-@@ -270,17 +334,22 @@ export function FeedbackDialog({
+@@ -270,17 +350,27 @@ export function FeedbackDialog({
  								event.target.value = "";
  							}}
  						/>
@@ -3731,13 +4228,18 @@ index a27f9ab3..70e9a537 100644
 +								{t("common.feedback.attachFiles", "Attach files")}
 +							</Button>
 +							<span className={styles.attachHint}>
-+								{t("common.feedback.attachHint", "Up to 5 files · 10 MB total")}
++								{androidDisplayName
++									? t(
++											"common.feedback.attachHintAndroid",
++											"Up to 5 files · 6 MB total",
++										)
++									: t("common.feedback.attachHint", "Up to 5 files · 10 MB total")}
 +							</span>
 +						</div>
  						{files.length > 0 && (
  							<div className="flex flex-col gap-1">
  								{files.map((file, index) => (
-@@ -313,7 +382,7 @@ export function FeedbackDialog({
+@@ -313,7 +403,7 @@ export function FeedbackDialog({
  						<Description className={styles.diagnostics}>
  							{t(
  								"common.feedback.diagnostics",
@@ -3746,8 +4248,22 @@ index a27f9ab3..70e9a537 100644
  							)}
  						</Description>
  						{error && (
-@@ -323,8 +392,9 @@ export function FeedbackDialog({
+@@ -321,10 +411,23 @@ export function FeedbackDialog({
+ 								{error} <ErrorReportButton error={error} />
+ 							</Description>
  						)}
++						{hasDraft && (
++							<Button
++								type="button"
++								variant="ghost"
++								size="sm"
++								className="self-start"
++								isDisabled={sending}
++								onPress={discardDraft}
++							>
++								{t("common.feedback.discardDraft", "Discard draft")}
++							</Button>
++						)}
  						<Button
  							type="submit"
 -							size="sm"
@@ -3757,7 +4273,7 @@ index a27f9ab3..70e9a537 100644
  							className={styles.submit}
  						>
  							{sending
-@@ -336,7 +406,10 @@ export function FeedbackDialog({
+@@ -336,7 +439,10 @@ export function FeedbackDialog({
  				<div className={styles.footer}>
  					<FeedbackLinks />
  				</div>
@@ -4095,10 +4611,10 @@ index 00000000..b861ad58
 +}
 diff --git a/src/components/launch/RecorderSetup.tsx b/src/components/launch/RecorderSetup.tsx
 new file mode 100644
-index 00000000..ab194c94
+index 00000000..7503c1ba
 --- /dev/null
 +++ b/src/components/launch/RecorderSetup.tsx
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,604 @@
 +import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 +import { createRoot } from "react-dom/client";
 +import { motion, useReducedMotion } from "motion/react";
@@ -4642,12 +5158,23 @@ index 00000000..ab194c94
 +												? "on"
 +												: tapFocus.state === "checking"
 +													? "checking…"
-+													: "off"}
++													: tapFocus.state === "error"
++														? "unavailable"
++														: "off"}
 +										</span>
 +									</span>
 +								</span>
 +								{tapFocus.state === "active" ? (
 +									<span className="recorder-option-static-state">Service connected</span>
++								) : tapFocus.state === "error" ? (
++									<button
++										type="button"
++										className="recorder-tap-action"
++										disabled={tapFocus.opening}
++										onClick={() => void tapFocus.refresh()}
++									>
++										Try again
++									</button>
 +								) : tapFocus.state === "off" || tapFocus.state === "unresponsive" ? (
 +									<button
 +										type="button"
@@ -4669,11 +5196,15 @@ index 00000000..ab194c94
 +							<button type="button" className="recorder-close" disabled={busy}
 +								onClick={() => { closingExpandedRef.current = expanded; setExpanded(false); setPhase("closing"); }}>Cancel</button>
 +						</div>
-+						{(tapFocus.state === "off" || tapFocus.state === "unresponsive") && (
++						{(tapFocus.state === "off" ||
++							tapFocus.state === "unresponsive" ||
++							tapFocus.state === "error") && (
 +							<p className="recorder-note recorder-tap-warning" role="alert">
-+								{tapFocus.state === "unresponsive"
-+									? "Tap focus isn't responding. Open Settings, turn it off and on again so automatic zooms work."
-+									: "Tap focus is off. Turn it on so this recording gets automatic zooms."}
++								{tapFocus.state === "error"
++									? "Tap focus status is unavailable. Tap Try again, or turn it on in Settings so automatic zooms work."
++									: tapFocus.state === "unresponsive"
++										? "Tap focus isn't responding. Open Settings, turn it off and on again so automatic zooms work."
++										: "Tap focus is off. Turn it on so this recording gets automatic zooms."}
 +							</p>
 +						)}
 +						<p className="recorder-note" role={error ? "alert" : undefined}>
@@ -17830,7 +18361,7 @@ index bc2a5404..f4b96291 100644
  		<SettingsPanelShell
  			{...pickSettingsProps(props, settingsPanelShellKeys)}
 diff --git a/src/components/video-editor/SettingsSections.tsx b/src/components/video-editor/SettingsSections.tsx
-index 117af100..049b9bf7 100644
+index 117af100..6b3b0999 100644
 --- a/src/components/video-editor/SettingsSections.tsx
 +++ b/src/components/video-editor/SettingsSections.tsx
 @@ -1,6 +1,7 @@
@@ -17841,16 +18372,22 @@ index 117af100..049b9bf7 100644
  	type ReactNode,
  	useContext,
  	useEffect,
-@@ -11,6 +12,7 @@ import {
+@@ -11,7 +12,9 @@ import {
  import { ChoiceGroup, ChoiceItem } from "@/components/ui/choice-group";
  import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
  import { useI18n } from "@/contexts/I18nContext";
 +import { androidDisplayName } from "@/lib/appDisplayName";
  import { useScrollFade } from "./settings/useScrollFade";
++import { isTouchHost } from "./touchZoomPolicy";
  
  export type SettingsSection =
-@@ -72,12 +74,58 @@ export function SettingsSections({
- 		(category) => category !== "developer" || import.meta.env.DEV,
+ 	| "appearance"
+@@ -69,15 +72,61 @@ export function SettingsSections({
+ 	}, []);
+ 	const panel = useRef<HTMLDivElement>(null);
+ 	const available = categories.filter(
+-		(category) => category !== "developer" || import.meta.env.DEV,
++		(category) => category !== "developer" || (import.meta.env.DEV && !isTouchHost()),
  	);
  	const active = available.includes(selected) ? selected : available[0];
 -	const CategoryList = narrow ? TabsList : HeroTabs.List;
@@ -17910,7 +18447,7 @@ index 117af100..049b9bf7 100644
  	if (variant === "tabs") {
  		return (
  			<SettingsCategoryContext.Provider value={active}>
-@@ -161,10 +209,11 @@ export function SettingsCategory({
+@@ -161,10 +210,11 @@ export function SettingsCategory({
  	const visible = Array.isArray(category)
  		? active !== null && category.includes(active)
  		: active === category;
@@ -17998,6 +18535,73 @@ index 1ff2ebb6..378bd655 100644
  	if (!target) {
  		return null;
  	}
+diff --git a/src/components/video-editor/cloud/endpoint.test.ts b/src/components/video-editor/cloud/endpoint.test.ts
+new file mode 100644
+index 00000000..316c7a0e
+--- /dev/null
++++ b/src/components/video-editor/cloud/endpoint.test.ts
+@@ -0,0 +1,38 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const state = vi.hoisted(() => ({ touch: false }));
++vi.mock("../touchZoomPolicy", () => ({
++	isTouchHost: () => state.touch,
++}));
++
++beforeEach(() => {
++	vi.resetModules();
++	state.touch = false;
++	vi.stubEnv("VITE_CLOUD_SHARE_ENDPOINT", "");
++});
++
++afterEach(() => {
++	vi.unstubAllEnvs();
++});
++
++describe("cloud share endpoint DEV fallback", () => {
++	it("uses the localhost dev fallback on a non-touch host", async () => {
++		const { CLOUD_SHARE_ENDPOINT, isCloudShareConfigured } = await import("./endpoint");
++		expect(CLOUD_SHARE_ENDPOINT).toBe("http://localhost:8787/api/upload");
++		expect(isCloudShareConfigured()).toBe(true);
++	});
++
++	it("never falls back to localhost on a touch (Android) host", async () => {
++		state.touch = true;
++		const { CLOUD_SHARE_ENDPOINT, isCloudShareConfigured } = await import("./endpoint");
++		expect(CLOUD_SHARE_ENDPOINT).toBe("");
++		expect(isCloudShareConfigured()).toBe(false);
++	});
++
++	it("keeps an explicitly configured endpoint on either host", async () => {
++		vi.stubEnv("VITE_CLOUD_SHARE_ENDPOINT", "https://cloud.example.test/api/upload");
++		state.touch = true;
++		const { CLOUD_SHARE_ENDPOINT } = await import("./endpoint");
++		expect(CLOUD_SHARE_ENDPOINT).toBe("https://cloud.example.test/api/upload");
++	});
++});
+diff --git a/src/components/video-editor/cloud/endpoint.ts b/src/components/video-editor/cloud/endpoint.ts
+index d8f419ba..3362139d 100644
+--- a/src/components/video-editor/cloud/endpoint.ts
++++ b/src/components/video-editor/cloud/endpoint.ts
+@@ -1,3 +1,17 @@
++import { isTouchHost } from "../touchZoomPolicy";
++
++/**
++ * The Android build forces Vite DEV (recorder preferences and the bridge
++ * depend on it), so the localhost cloud fallback must never apply on a touch
++ * host: there is no loopback cloud worker in the WebView, and signed-in users
++ * would otherwise get a permanently failing shared-videos card.
++ */
+ export const CLOUD_SHARE_ENDPOINT =
+ 	import.meta.env.VITE_CLOUD_SHARE_ENDPOINT?.trim() ||
+-	(import.meta.env.DEV ? "http://localhost:8787/api/upload" : "");
++	(!isTouchHost() && import.meta.env.DEV ? "http://localhost:8787/api/upload" : "");
++
++export function isCloudShareConfigured(
++	endpoint: string | undefined = CLOUD_SHARE_ENDPOINT,
++): boolean {
++	return Boolean(endpoint?.trim());
++}
 diff --git a/src/components/video-editor/dashboard/CutRoomBottomNav.tsx b/src/components/video-editor/dashboard/CutRoomBottomNav.tsx
 new file mode 100644
 index 00000000..77a2dcbf
@@ -18068,10 +18672,10 @@ index 00000000..77a2dcbf
 +}
 diff --git a/src/components/video-editor/dashboard/CutRoomLibrary.tsx b/src/components/video-editor/dashboard/CutRoomLibrary.tsx
 new file mode 100644
-index 00000000..df22166b
+index 00000000..23a4dce6
 --- /dev/null
 +++ b/src/components/video-editor/dashboard/CutRoomLibrary.tsx
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,212 @@
 +import { useId, useState } from "react";
 +import { CutRoomRecordButton } from "@/components/ui/CutRoomRecordButton";
 +import { Button } from "@/components/ui/button";
@@ -18134,18 +18738,24 @@ index 00000000..df22166b
 +					Tap focus on
 +				</p>
 +			)}
-+			{(tapFocus.state === "off" || tapFocus.state === "unresponsive") && (
++			{(tapFocus.state === "off" ||
++				tapFocus.state === "unresponsive" ||
++				tapFocus.state === "error") && (
 +				<div className="cut-tap-focus-alert" role="alert">
 +					<div>
 +						<strong>
-+							{tapFocus.state === "unresponsive"
-+								? "Tap focus stopped working"
-+								: "Tap focus is off"}
++							{tapFocus.state === "error"
++								? "Tap focus couldn't be checked"
++								: tapFocus.state === "unresponsive"
++									? "Tap focus stopped working"
++									: "Tap focus is off"}
 +						</strong>
 +						<span>
-+							{tapFocus.state === "unresponsive"
-+								? "Android dropped the connection. Open Settings, turn Tap focus off and on again."
-+								: "New recordings won't add automatic zooms until it is turned on."}
++							{tapFocus.state === "error"
++								? "Its status is unavailable right now. Try again, or open Settings and turn Tap focus on."
++								: tapFocus.state === "unresponsive"
++									? "Android dropped the connection. Open Settings, turn Tap focus off and on again."
++									: "New recordings won't add automatic zooms until it is turned on."}
 +						</span>
 +					</div>
 +					<Button
@@ -18154,9 +18764,15 @@ index 00000000..df22166b
 +						size="sm"
 +						className="cut-tap-focus-action"
 +						isDisabled={tapFocus.opening}
-+						onPress={() => void tapFocus.openSettings()}
++						onPress={() =>
++							void (tapFocus.state === "error" ? tapFocus.refresh() : tapFocus.openSettings())
++						}
 +					>
-+						{tapFocus.state === "unresponsive" ? "Fix" : "Turn on"}
++						{tapFocus.state === "error"
++							? "Try again"
++							: tapFocus.state === "unresponsive"
++								? "Fix"
++								: "Turn on"}
 +					</Button>
 +				</div>
 +			)}
@@ -18769,10 +19385,23 @@ index 6fcdda40..7c496338 100644
  							setSelecting(false);
  							setSelected([]);
 diff --git a/src/components/video-editor/dashboard/DashboardGrid.tsx b/src/components/video-editor/dashboard/DashboardGrid.tsx
-index f3575278..b4c1b87c 100644
+index f3575278..04c545d9 100644
 --- a/src/components/video-editor/dashboard/DashboardGrid.tsx
 +++ b/src/components/video-editor/dashboard/DashboardGrid.tsx
-@@ -59,6 +59,7 @@ export function DashboardGrid({
+@@ -5,10 +5,11 @@ import { Button } from "@/components/ui/button";
+ import { Cloud, ImageSquare } from "@/components/ui/icons";
+ import { LoadingTransition } from "@/components/ui/loading-transition";
+ import { useI18n as useUiLocale } from "@/contexts/I18nContext";
+-import { CLOUD_SHARE_ENDPOINT } from "../cloud/endpoint";
++import { CLOUD_SHARE_ENDPOINT, isCloudShareConfigured } from "../cloud/endpoint";
+ import { SharedRecordings } from "../cloud/SharedRecordings";
+ import { errorSourceName, projectLoadError } from "../project/projectLoadError";
+ import { useScrollFade } from "../settings/useScrollFade";
++import { isTouchHost } from "../touchZoomPolicy";
+ import { DashboardSettings } from "./DashboardSettings";
+ import { LibrarySkeleton } from "./LibrarySkeleton";
+ import { ProjectCard } from "./ProjectCard";
+@@ -59,6 +60,7 @@ export function DashboardGrid({
  	clearFilters,
  	run,
  	deleteEntries,
@@ -18780,7 +19409,7 @@ index f3575278..b4c1b87c 100644
  }: Pick<
  	DashboardProps & DashboardModel,
  	| "loading"
-@@ -100,20 +101,21 @@ export function DashboardGrid({
+@@ -100,20 +102,24 @@ export function DashboardGrid({
  	| "clearFilters"
  	| "deleteEntries"
  	| "run"
@@ -18788,6 +19417,9 @@ index f3575278..b4c1b87c 100644
 -	const { t: uiText } = useUiLocale();
 +> & { cutRoom?: boolean }) {
 +	const { t: uiText, locale } = useUiLocale();
++	// Cloud sharing is unavailable in the Android build; never mount the
++	// shared-videos surfaces there (they would only show a failing card).
++	const cloudShareConfigured = !isTouchHost() && isCloudShareConfigured();
  	const scrollRef = useRef<HTMLElement>(null);
 -	const scrollFade = useScrollFade(scrollRef, section);
 +	const scrollFade = useScrollFade(scrollRef, section, !cutRoom);
@@ -18811,7 +19443,16 @@ index f3575278..b4c1b87c 100644
  			>
  				{error && (
  					<div className="mb-4 rounded-xl border border-danger/20 bg-danger/5 p-4 text-sm">
-@@ -189,7 +191,7 @@ export function DashboardGrid({
+@@ -180,7 +186,7 @@ export function DashboardGrid({
+ 				{section === "projects" &&
+ 					!hasActiveFilters &&
+ 					authToken &&
+-					CLOUD_SHARE_ENDPOINT && (
++					cloudShareConfigured && (
+ 						<RecentSharedVideos
+ 							key={authToken}
+ 							token={authToken}
+@@ -189,7 +195,7 @@ export function DashboardGrid({
  							onViewAll={() => setSection("shared")}
  						/>
  					)}
@@ -18820,7 +19461,16 @@ index f3575278..b4c1b87c 100644
  					<h2 className="mb-4 text-lg font-medium text-foreground">{uiText("ui.all")}</h2>
  				)}
  				{section === "settings" ? (
-@@ -232,15 +234,17 @@ export function DashboardGrid({
+@@ -199,7 +205,7 @@ export function DashboardGrid({
+ 						onImportFile={onImportFile}
+ 					/>
+ 				) : section === "shared" ? (
+-					authToken && CLOUD_SHARE_ENDPOINT ? (
++					authToken && cloudShareConfigured ? (
+ 						<div>
+ 							<SharedRecordings
+ 								key={authToken}
+@@ -232,15 +238,17 @@ export function DashboardGrid({
  						fallback={<LibrarySkeleton />}
  					>
  						{visible.length ? (
@@ -18839,7 +19489,7 @@ index f3575278..b4c1b87c 100644
  										onDelete={() => void deleteEntries([entry.path])}
  										{...{
  											accountLabel,
-@@ -261,6 +265,7 @@ export function DashboardGrid({
+@@ -261,6 +269,7 @@ export function DashboardGrid({
  									/>
  								))}
  							</ul>
@@ -18847,7 +19497,7 @@ index f3575278..b4c1b87c 100644
  						) : (isRaw ? rawError : error || libraryError) ? null : (
  							<div className="flex min-h-64 flex-col items-center justify-center gap-3 py-8 text-center text-sm text-muted-foreground">
  								<ImageSquare
-@@ -304,7 +309,7 @@ export function DashboardGrid({
+@@ -304,7 +313,7 @@ export function DashboardGrid({
  											? uiText("ui.viewAllRawFiles")
  											: uiText("ui.viewAllProjects")}
  									</Button>
@@ -18856,7 +19506,7 @@ index f3575278..b4c1b87c 100644
  									<div className="mt-2 flex flex-wrap justify-center gap-2">
  										<RecordNewButton busy={busy} run={run} first={!isRaw} />
  										{!isRaw && (
-@@ -317,11 +322,19 @@ export function DashboardGrid({
+@@ -317,11 +326,19 @@ export function DashboardGrid({
  											</Button>
  										)}
  									</div>
@@ -19128,7 +19778,7 @@ index b8bcaa7c..98c9f70a 100644
 +	line-height: 1.35;
 +}
 diff --git a/src/components/video-editor/dashboard/DashboardSettings.tsx b/src/components/video-editor/dashboard/DashboardSettings.tsx
-index dee8ddcc..d13b6a78 100644
+index dee8ddcc..58613fe9 100644
 --- a/src/components/video-editor/dashboard/DashboardSettings.tsx
 +++ b/src/components/video-editor/dashboard/DashboardSettings.tsx
 @@ -2,12 +2,13 @@ import { LocalizedError } from "@/components/feedback/LocalizedError";
@@ -19274,7 +19924,7 @@ index dee8ddcc..d13b6a78 100644
  						<Button
  							size="sm"
  							variant="secondary"
-@@ -439,7 +450,7 @@ export function DashboardSettings({
+@@ -439,10 +450,10 @@ export function DashboardSettings({
  					)}
  				</SettingsCategory>
  				<SettingsCategory category="general">
@@ -19282,7 +19932,11 @@ index dee8ddcc..d13b6a78 100644
 +					{!touchHost && <AppUpdateSettings />}
  				</SettingsCategory>
  				<SettingsCategory category="developer">
- 					{import.meta.env.DEV && (
+-					{import.meta.env.DEV && (
++					{import.meta.env.DEV && !touchHost && (
+ 						<div className="settings-group">
+ 							<SettingsRow
+ 								title={t("settings.dashboard.previewUpdates", "Preview update UI")}
 diff --git a/src/components/video-editor/dashboard/DashboardSidebar.tsx b/src/components/video-editor/dashboard/DashboardSidebar.tsx
 index adc022f3..f18aeb09 100644
 --- a/src/components/video-editor/dashboard/DashboardSidebar.tsx
@@ -19845,6 +20499,146 @@ index b19468c9..6553d3c3 100644
  										<Dropdown.Item
  											id="share"
  											onAction={() =>
+diff --git a/src/components/video-editor/dashboard/RecentSharedVideos.test.tsx b/src/components/video-editor/dashboard/RecentSharedVideos.test.tsx
+new file mode 100644
+index 00000000..4f7e6da8
+--- /dev/null
++++ b/src/components/video-editor/dashboard/RecentSharedVideos.test.tsx
+@@ -0,0 +1,109 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const state = vi.hoisted(() => ({
++	slots: [] as { value?: unknown }[],
++	index: 0,
++	effects: [] as (() => void | (() => void))[],
++	read: vi.fn(async () => [] as unknown[]),
++}));
++vi.mock("react", async (original) => ({
++	...(await original<typeof import("react")>()),
++	useState: (initial: unknown) => {
++		const index = state.index++;
++		state.slots[index] ??= { value: typeof initial === "function" ? initial() : initial };
++		return [
++			state.slots[index].value,
++			(value: unknown) => {
++				state.slots[index].value =
++					typeof value === "function" ? value(state.slots[index].value) : value;
++			},
++		];
++	},
++	useRef: (initial: unknown) => {
++		const index = state.index++;
++		state.slots[index] ??= { value: { current: initial } };
++		return state.slots[index].value;
++	},
++	useCallback: (fn: unknown) => fn,
++	useEffect: (effect: () => void | (() => void)) => {
++		state.effects.push(effect);
++	},
++}));
++vi.mock("@heroui/react", () => ({ Button: "button" }));
++vi.mock("@phosphor-icons/react", () => ({ ArrowLeft: "icon", ArrowRight: "icon" }));
++vi.mock("@/components/feedback/ErrorReportButton", () => ({ ErrorReportButton: "error-report" }));
++vi.mock("@/components/ui/toast", () => ({ toast: { error: vi.fn() } }));
++vi.mock("@/contexts/I18nContext", () => ({
++	useI18n: () => ({ t: (key: string, fallback?: string) => fallback ?? key }),
++}));
++vi.mock("../cloud/shareCapacity", () => ({
++	subscribeShareCapacityChanges: () => () => undefined,
++}));
++vi.mock("../cloud/sharedRecordingDate", () => ({ parseSharedRecordingDate: () => 0 }));
++vi.mock("./ProjectThumbnail", () => ({ ProjectThumbnail: "thumb" }));
++vi.mock("./recentSharedVideoCache", () => ({
++	peekRecentSharedVideos: () => undefined,
++	readRecentSharedVideos: state.read,
++	sharedVideoCacheKey: () => "cache-key",
++}));
++
++import { RecentSharedVideos } from "./RecentSharedVideos";
++
++const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
++
++function render(endpoint: string) {
++	state.index = 0;
++	return RecentSharedVideos({
++		token: "token",
++		endpoint,
++		accountId: "account",
++		onViewAll: vi.fn(),
++	});
++}
++
++async function mount(endpoint: string) {
++	render(endpoint);
++	for (const effect of state.effects.splice(0)) effect();
++	await tick();
++	await tick();
++	state.index = 0;
++	return RecentSharedVideos({
++		token: "token",
++		endpoint,
++		accountId: "account",
++		onViewAll: vi.fn(),
++	});
++}
++
++beforeEach(() => {
++	state.slots = [];
++	state.index = 0;
++	state.effects = [];
++	state.read.mockClear();
++	vi.stubGlobal("window", {
++		addEventListener: vi.fn(),
++		removeEventListener: vi.fn(),
++		matchMedia: () => ({ matches: false }),
++	});
++});
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++});
++
++describe("RecentSharedVideos endpoint gating", () => {
++	it("renders nothing and never fetches when cloud sharing is unconfigured (Android)", async () => {
++		expect(await mount("")).toBeNull();
++		expect(state.read).not.toHaveBeenCalled();
++	});
++
++	it("fetches when an endpoint is configured", async () => {
++		await mount("https://cloud.example.test/api/upload");
++		expect(state.read).toHaveBeenCalledWith(
++			"cache-key",
++			"https://cloud.example.test/api/upload",
++			"token",
++			false,
++		);
++	});
++});
+diff --git a/src/components/video-editor/dashboard/RecentSharedVideos.tsx b/src/components/video-editor/dashboard/RecentSharedVideos.tsx
+index d0ee18c7..8f2adcfd 100644
+--- a/src/components/video-editor/dashboard/RecentSharedVideos.tsx
++++ b/src/components/video-editor/dashboard/RecentSharedVideos.tsx
+@@ -57,6 +57,12 @@ export function RecentSharedVideos({
+ 	const refresh = useCallback(
+ 		async (fresh = false) => {
+ 			const current = ++generation.current;
++			if (!endpoint) {
++				// Cloud sharing is unconfigured (e.g. Android): stay unmounted
++				// instead of fetching a dead endpoint and showing a Retry card.
++				setLoading(false);
++				return;
++			}
+ 			setLoading(true);
+ 			try {
+ 				const result = await readRecentSharedVideos(cacheKey, endpoint, token, fresh);
+@@ -123,6 +129,7 @@ export function RecentSharedVideos({
+ 			</div>
+ 		</div>
+ 	);
++	if (!endpoint) return null;
+ 	if (!videos.length) {
+ 		return failure ? (
+ 			<section aria-label={uiText("ui.recentlySharedVideos")} className="mb-3 min-w-0">
 diff --git a/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx b/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx
 index c5edcd70..ebc733a2 100644
 --- a/src/components/video-editor/dashboard/ThemeAppearancePicker.tsx
@@ -28267,6 +29061,72 @@ index 0df66979..4cbdcc19 100644
  					),
  				);
  				if (Object.keys(webcam).length) changes.webcam = webcam;
+diff --git a/src/components/video-editor/project/projectLoadError.test.ts b/src/components/video-editor/project/projectLoadError.test.ts
+index 5576058e..2e0b6b1f 100644
+--- a/src/components/video-editor/project/projectLoadError.test.ts
++++ b/src/components/video-editor/project/projectLoadError.test.ts
+@@ -1,6 +1,6 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { SUPPORTED_LOCALES } from "@/i18n/config";
+-import { projectLoadError } from "./projectLoadError";
++import { projectLoadError, projectOpenErrorText } from "./projectLoadError";
+ 
+ const failures = [
+ 	"EACCES: permission denied",
+@@ -14,6 +14,24 @@ const failures = [
+ 
+ afterEach(() => vi.unstubAllGlobals());
+ 
++describe("projectOpenErrorText import surfacing", () => {
++	it("includes the underlying import failure detail in the toast description", () => {
++		vi.stubGlobal("window", { localStorage: { getItem: () => "en" } });
++		const text = projectOpenErrorText(new Error("Native side rejected this media file"));
++		expect(text.description).toContain("Native side rejected this media file");
++	});
++
++	it("names the failing source file in the title when a path is given", () => {
++		vi.stubGlobal("window", { localStorage: { getItem: () => "en" } });
++		const text = projectOpenErrorText(
++			new Error("Unexpected disk failure"),
++			"/recordings/clip.mp4",
++		);
++		expect(text.title).toContain("clip.mp4");
++		expect(text.description).toContain("Unexpected disk failure");
++	});
++});
++
+ describe("project load error localization", () => {
+ 	it.each(
+ 		SUPPORTED_LOCALES,
+diff --git a/src/components/video-editor/project/projectLoadError.ts b/src/components/video-editor/project/projectLoadError.ts
+index fb01dc03..9e448f0e 100644
+--- a/src/components/video-editor/project/projectLoadError.ts
++++ b/src/components/video-editor/project/projectLoadError.ts
+@@ -83,6 +83,24 @@ export function projectLoadError(error: unknown) {
+ 	};
+ }
+ 
++/**
++ * Toast text for a failed open/import: the localized title/description plus
++ * the underlying diagnostic detail, so a bridge failure (e.g. an import the
++ * native side rejected) surfaces its actual reason instead of only a generic
++ * "couldn't open this file".
++ */
++export function projectOpenErrorText(error: unknown, path?: string) {
++	const { title, description, details } = projectLoadError(error);
++	const fullDescription =
++		details && details !== description && details !== title
++			? `${description}\n${details}`
++			: description;
++	return {
++		title: path ? `${title}: ${errorSourceName(path)}` : title,
++		description: fullDescription,
++	};
++}
++
+ /** Display the failing item locally without exposing its full directory in the banner. */
+ export function errorSourceName(source: string) {
+ 	const clean = source.split(/[?#]/)[0];
 diff --git a/src/components/video-editor/project/useInitialEditorSource.ts b/src/components/video-editor/project/useInitialEditorSource.ts
 index 20e8cae8..b1d3dfa0 100644
 --- a/src/components/video-editor/project/useInitialEditorSource.ts
@@ -28510,6 +29370,43 @@ index 24479e67..a9d3972e 100644
  			refs.nextZoomIdRef.current = deriveNextId(
  				"zoom",
  				editor.zoomRegions.map(({ id }) => id),
+diff --git a/src/components/video-editor/project/useProjectOpenActions.ts b/src/components/video-editor/project/useProjectOpenActions.ts
+index 8daff1de..dba53f5b 100644
+--- a/src/components/video-editor/project/useProjectOpenActions.ts
++++ b/src/components/video-editor/project/useProjectOpenActions.ts
+@@ -14,7 +14,7 @@ import { fromFileUrl, resolveVideoUrl } from "../projectPersistence";
+ import type { useAppearanceState } from "../state/useAppearanceState";
+ import type { useProjectState } from "../state/useProjectState";
+ import { DEFAULT_WEBCAM_TIME_OFFSET_MS } from "../types";
+-import { errorSourceName, isMissingProjectRecording, projectLoadError } from "./projectLoadError";
++import { isMissingProjectRecording, projectOpenErrorText } from "./projectLoadError";
+ import type { VideoPlaybackRef } from "../VideoPlayback";
+ 
+ type Set<T> = Dispatch<SetStateAction<T>>;
+@@ -90,9 +90,9 @@ export function useProjectOpenActions({
+ 		};
+ 	}, []);
+ 	const reportOpenError = useCallback((error: unknown, path?: string) => {
+-		const { title, description } = projectLoadError(error);
++		const { title, description } = projectOpenErrorText(error, path);
+ 		console.warn("Could not open file:", error);
+-		toast.error(path ? `${title}: ${errorSourceName(path)}` : title, {
++		toast.error(title, {
+ 			id: "project-open-error",
+ 			description,
+ 			action: path
+@@ -287,7 +287,10 @@ export function useProjectOpenActions({
+ 			const setPathResult = await window.electronAPI.setCurrentVideoPath(sourcePath, {
+ 				preserveProjectPath: false,
+ 			});
+-			if (!setPathResult.success) throw new Error("Could not load media");
++			if (!setPathResult.success) {
++				const failure = setPathResult as { error?: string; message?: string };
++				throw new Error(failure.error || failure.message || "Could not load media");
++			}
+ 			const sourceVideoUrl = await resolveVideoUrl(sourcePath);
+ 			try {
+ 				videoPlaybackRef.current?.pause();
 diff --git a/src/components/video-editor/project/useProjectSaveActions.ts b/src/components/video-editor/project/useProjectSaveActions.ts
 index 7cc1c0a5..b5a1ea65 100644
 --- a/src/components/video-editor/project/useProjectSaveActions.ts
@@ -29326,17 +30223,143 @@ index d2970e08..86907518 100644
  				<div className="flex flex-col gap-3">
  					<label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
  						<span>{tSettings("effects.showCursor")}</span>
+diff --git a/src/components/video-editor/settings/DeveloperMotionSettings.test.tsx b/src/components/video-editor/settings/DeveloperMotionSettings.test.tsx
+new file mode 100644
+index 00000000..27961586
+--- /dev/null
++++ b/src/components/video-editor/settings/DeveloperMotionSettings.test.tsx
+@@ -0,0 +1,119 @@
++import type { ReactNode } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const state = vi.hoisted(() => ({
++	slots: [] as { value?: unknown }[],
++	index: 0,
++	touch: false,
++	onShowOnboarding: vi.fn(),
++}));
++vi.mock("react", async (original) => ({
++	...(await original<typeof import("react")>()),
++	useState: (initial: unknown) => {
++		const index = state.index++;
++		state.slots[index] ??= { value: typeof initial === "function" ? initial() : initial };
++		return [
++			state.slots[index].value,
++			(value: unknown) => {
++				state.slots[index].value =
++					typeof value === "function" ? value(state.slots[index].value) : value;
++			},
++		];
++	},
++}));
++vi.mock("motion/react", () => ({ useReducedMotion: () => false }));
++vi.mock("@/components/ui/button", () => ({ Button: "button" }));
++vi.mock("@/lib/appDisplayName", () => ({ androidDisplayName: "TapSwoop" }));
++vi.mock("@/components/video-editor/SettingsRow", () => ({ SettingsRow: "settings-row" }));
++vi.mock("@/components/video-editor/touchZoomPolicy", () => ({
++	isTouchHost: () => state.touch,
++}));
++vi.mock("./SettingsSectionLabel", () => ({ SectionLabel: "section-label" }));
++vi.mock("./WakeSlider", () => ({ WakeSlider: "wake-slider" }));
++vi.mock("./useSettingsTranslations", () => ({
++	useSettingsTranslations: () => ({
++		te: (_key: string, fallback?: string) => fallback ?? _key,
++		tSettings: (_key: string, fallback?: string) => fallback ?? _key,
++		formatNumber: (value: number) => String(value),
++	}),
++}));
++
++import { DeveloperMotionSettings } from "./DeveloperMotionSettings";
++
++type Element = { type: unknown; props: Record<string, unknown> };
++function nodes(node: ReactNode): Element[] {
++	if (Array.isArray(node)) return node.flatMap(nodes);
++	if (!node || typeof node !== "object") return [];
++	const element = node as Element;
++	// Expand nested function components (e.g. DeveloperWakeSlider) one level.
++	const expanded =
++		typeof element.type === "function"
++			? ((element.type as (props: Record<string, unknown>) => ReactNode)(element.props) as ReactNode)
++			: element.props?.children;
++	return [element, ...nodes(expanded as ReactNode)];
++}
++function texts(node: ReactNode): string[] {
++	if (typeof node === "string") return [node];
++	if (Array.isArray(node)) return node.flatMap(texts);
++	if (!node || typeof node !== "object") return [];
++	return texts((node as Element).props?.children as ReactNode);
++}
++
++const props = {
++	onShowOnboarding: state.onShowOnboarding,
++	advanced: true,
++	cursorSpringStiffnessMultiplier: 1,
++	onCursorSpringStiffnessMultiplierChange: vi.fn(),
++	cursorSpringDampingMultiplier: 1,
++	onCursorSpringDampingMultiplierChange: vi.fn(),
++	cursorSpringMassMultiplier: 1,
++	onCursorSpringMassMultiplierChange: vi.fn(),
++	cameraSpringStiffnessMultiplier: 1,
++	onCameraSpringStiffnessMultiplierChange: vi.fn(),
++	cameraSpringDampingMultiplier: 1,
++	onCameraSpringDampingMultiplierChange: vi.fn(),
++	cameraSpringMassMultiplier: 1,
++	onCameraSpringMassMultiplierChange: vi.fn(),
++	nativeCaptureUnavailableSession: null,
++	onOpenNativeCaptureUnavailableModal: vi.fn(),
++};
++
++function render() {
++	state.index = 0;
++	return DeveloperMotionSettings(props);
++}
++
++beforeEach(() => {
++	state.slots = [];
++	state.index = 0;
++	state.touch = false;
++	state.onShowOnboarding.mockReset();
++	vi.stubGlobal("window", { electronAPI: {} });
++});
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++});
++
++describe("DeveloperMotionSettings on touch hosts", () => {
++	it("renders no dev tools on a touch host but keeps Take the tour", () => {
++		state.touch = true;
++		const tree = render();
++		const elements = nodes(tree);
++		expect(elements.some((node) => node.type === "wake-slider")).toBe(false);
++		expect(texts(tree)).not.toContain("Dev");
++		expect(texts(tree)).not.toContain("Camera Debug Tuning");
++		expect(texts(tree)).toContain("Take the tour");
++	});
++
++	it("renders dev spring sliders off a touch host in DEV", () => {
++		const tree = render();
++		const elements = nodes(tree);
++		const labels = elements
++			.filter((node) => node.type === "wake-slider")
++			.map((node) => node.props.label);
++		expect(labels).toContain("Camera stiffness");
++		expect(labels).toContain("Spring stiffness");
++		expect(texts(tree)).toContain("Take the tour");
++	});
++});
 diff --git a/src/components/video-editor/settings/DeveloperMotionSettings.tsx b/src/components/video-editor/settings/DeveloperMotionSettings.tsx
-index 54d12c0c..b956c96b 100644
+index 54d12c0c..1e110274 100644
 --- a/src/components/video-editor/settings/DeveloperMotionSettings.tsx
 +++ b/src/components/video-editor/settings/DeveloperMotionSettings.tsx
-@@ -1,11 +1,12 @@
+@@ -1,11 +1,13 @@
  import { useReducedMotion } from "motion/react";
  import { useState } from "react";
  import { Button } from "@/components/ui/button";
 +import { androidDisplayName } from "@/lib/appDisplayName";
  import { SettingsRow } from "@/components/video-editor/SettingsRow";
 -import { SliderControl } from "@/components/video-editor/SliderControl";
++import { isTouchHost } from "@/components/video-editor/touchZoomPolicy";
  import { SectionLabel } from "./SettingsSectionLabel";
  import type { ResolvedSettingsPanelProps } from "./settingsPanelDefaults";
  import { useSettingsTranslations } from "./useSettingsTranslations";
@@ -29344,7 +30367,7 @@ index 54d12c0c..b956c96b 100644
  
  export const developerMotionSettingsKeys = [
  	"onShowOnboarding",
-@@ -26,6 +27,43 @@ export const developerMotionSettingsKeys = [
+@@ -26,6 +28,43 @@ export const developerMotionSettingsKeys = [
  	"onOpenNativeCaptureUnavailableModal",
  ] as const;
  type Props = Pick<ResolvedSettingsPanelProps, (typeof developerMotionSettingsKeys)[number]>;
@@ -29388,37 +30411,68 @@ index 54d12c0c..b956c96b 100644
  export function DeveloperMotionSettings(props: Props) {
  	const {
  		onShowOnboarding,
-@@ -57,14 +95,23 @@ export function DeveloperMotionSettings(props: Props) {
- 			{import.meta.env.DEV && onShowOnboarding && (
- 				<div className="settings-group">
- 					<SettingsRow
+@@ -46,29 +85,44 @@ export function DeveloperMotionSettings(props: Props) {
+ 		onOpenNativeCaptureUnavailableModal,
+ 	} = props;
+ 	const { te, tSettings, formatNumber } = useSettingsTranslations();
+-	const showDevMotionControls = import.meta.env.DEV;
++	const touchHost = isTouchHost();
++	const showDevMotionControls = import.meta.env.DEV && !touchHost;
+ 	const replayIntro = showDevMotionControls
+ 		? window.electronAPI?.replayOnboardingIntro
+ 		: undefined;
+ 	const reduceMotion = useReducedMotion();
+ 	const [replayFailed, setReplayFailed] = useState(false);
++	// The tour row is a shipped feature, not a dev tool: on Android (where the
++	// build forces DEV) it stays reachable, while every dev-only control
++	// below — logo replay, native-capture tester, spring sliders — is hidden.
++	const onboardingRow = onShowOnboarding ? (
++		<div className="settings-group">
++			<SettingsRow
++				title={androidDisplayName ? te("tour", "App tour") : te("onboarding", "Onboarding")}
++				description={
++					androidDisplayName
++						? te(
++								"reviewTapswoopTour",
++								"Walk through recording, tap focus, the Cut Room and permissions.",
++							)
++						: te(
++								"reviewSigninAndRecordingPermissions",
++								"Review sign-in and recording permissions.",
++							)
++				}
++			>
++				<Button variant="secondary" size="sm" onClick={() => onShowOnboarding()}>
++					{androidDisplayName
++						? te("takeTheTour", "Take the tour")
++						: te("showOnboarding", "Show onboarding")}
++				</Button>
++			</SettingsRow>
++		</div>
++	) : null;
++	if (touchHost) return <>{onboardingRow}</>;
+ 	return (
+ 		<>
+-			{import.meta.env.DEV && onShowOnboarding && (
+-				<div className="settings-group">
+-					<SettingsRow
 -						title={te("onboarding", "Onboarding")}
 -						description={te(
 -							"reviewSigninAndRecordingPermissions",
 -							"Review sign-in and recording permissions.",
 -						)}
-+						title={androidDisplayName ? te("tour", "App tour") : te("onboarding", "Onboarding")}
-+						description={
-+							androidDisplayName
-+								? te(
-+										"reviewTapswoopTour",
-+										"Walk through recording, tap focus, the Cut Room and permissions.",
-+									)
-+								: te(
-+										"reviewSigninAndRecordingPermissions",
-+										"Review sign-in and recording permissions.",
-+									)
-+						}
- 					>
- 						<Button variant="secondary" size="sm" onClick={() => onShowOnboarding()}>
+-					>
+-						<Button variant="secondary" size="sm" onClick={() => onShowOnboarding()}>
 -							{te("showOnboarding", "Show onboarding")}
-+							{androidDisplayName
-+								? te("takeTheTour", "Take the tour")
-+								: te("showOnboarding", "Show onboarding")}
- 						</Button>
- 					</SettingsRow>
- 				</div>
-@@ -157,7 +204,7 @@ export function DeveloperMotionSettings(props: Props) {
+-						</Button>
+-					</SettingsRow>
+-				</div>
+-			)}
++			{import.meta.env.DEV && onboardingRow}
+ 			{replayIntro && (
+ 				<div className="settings-group">
+ 					<SettingsRow
+@@ -157,7 +211,7 @@ export function DeveloperMotionSettings(props: Props) {
  								{tSettings("effects.cameraDebugTuning", "Camera Debug Tuning")}
  							</div>
  						</div>
@@ -29427,7 +30481,7 @@ index 54d12c0c..b956c96b 100644
  							label={tSettings(
  								"effects.cameraSpringStiffnessMultiplier",
  								"Camera stiffness",
-@@ -169,7 +216,7 @@ export function DeveloperMotionSettings(props: Props) {
+@@ -169,7 +223,7 @@ export function DeveloperMotionSettings(props: Props) {
  							onChange={(value) => onCameraSpringStiffnessMultiplierChange?.(value)}
  							formatValue={(value) => `${formatNumber(value, 2)}×`}
  						/>
@@ -29436,7 +30490,7 @@ index 54d12c0c..b956c96b 100644
  							label={tSettings(
  								"effects.cameraSpringDampingMultiplier",
  								"Camera damping",
-@@ -181,7 +228,7 @@ export function DeveloperMotionSettings(props: Props) {
+@@ -181,7 +235,7 @@ export function DeveloperMotionSettings(props: Props) {
  							onChange={(value) => onCameraSpringDampingMultiplierChange?.(value)}
  							formatValue={(value) => `${formatNumber(value, 2)}×`}
  						/>
@@ -29445,7 +30499,7 @@ index 54d12c0c..b956c96b 100644
  							label={tSettings("effects.cameraSpringMassMultiplier", "Camera mass")}
  							value={cameraSpringMassMultiplier}
  							min={0.25}
-@@ -198,7 +245,7 @@ export function DeveloperMotionSettings(props: Props) {
+@@ -198,7 +252,7 @@ export function DeveloperMotionSettings(props: Props) {
  								{tSettings("effects.cursorDebugTuning", "Cursor Debug Tuning")}
  							</div>
  						</div>
@@ -29454,7 +30508,7 @@ index 54d12c0c..b956c96b 100644
  							label={tSettings(
  								"effects.cursorSpringStiffnessMultiplier",
  								"Spring stiffness",
-@@ -210,7 +257,7 @@ export function DeveloperMotionSettings(props: Props) {
+@@ -210,7 +264,7 @@ export function DeveloperMotionSettings(props: Props) {
  							onChange={(value) => onCursorSpringStiffnessMultiplierChange?.(value)}
  							formatValue={(value) => `${formatNumber(value, 2)}×`}
  						/>
@@ -29463,7 +30517,7 @@ index 54d12c0c..b956c96b 100644
  							label={tSettings(
  								"effects.cursorSpringDampingMultiplier",
  								"Spring damping",
-@@ -222,7 +269,7 @@ export function DeveloperMotionSettings(props: Props) {
+@@ -222,7 +276,7 @@ export function DeveloperMotionSettings(props: Props) {
  							onChange={(value) => onCursorSpringDampingMultiplierChange?.(value)}
  							formatValue={(value) => `${formatNumber(value, 2)}×`}
  						/>
@@ -30314,6 +31368,26 @@ index 9619d46f..6dee396a 100644
  	activeEffectSection?: EditorEffectSection;
  	selected: string;
  	onWallpaperChange: (path: string) => void;
+diff --git a/src/components/video-editor/settings/useCursorSettings.ts b/src/components/video-editor/settings/useCursorSettings.ts
+index 323fb679..302a859c 100644
+--- a/src/components/video-editor/settings/useCursorSettings.ts
++++ b/src/components/video-editor/settings/useCursorSettings.ts
+@@ -1,5 +1,6 @@
+ import { useEffect, useRef, useState } from "react";
+ import { DEFAULT_EDITOR_PREFERENCES } from "@/components/video-editor/editorPreferences";
++import { isTouchHost } from "@/components/video-editor/touchZoomPolicy";
+ import { type CursorStyle, DEFAULT_CURSOR_CLICK_BOUNCE } from "@/components/video-editor/types";
+ import {
+ 	type CursorStylePreviewAsset,
+@@ -75,7 +76,7 @@ export function useCursorSettings(
+ 	>({});
+ 
+ 	const cursorPreviewUrls = builtInCursorPreviewUrls;
+-	const showDevMotionControls = import.meta.env.DEV;
++	const showDevMotionControls = import.meta.env.DEV && !isTouchHost();
+ 	const cursorStyleOptions = BUILTIN_CURSOR_STYLE_OPTIONS;
+ 
+ 	useEffect(() => {
 diff --git a/src/components/video-editor/settings/useScrollFade.ts b/src/components/video-editor/settings/useScrollFade.ts
 index ffd66300..6a2e7e03 100644
 --- a/src/components/video-editor/settings/useScrollFade.ts
@@ -30391,22 +31465,101 @@ index 295d1c17..b3991e0f 100644
  		openedSavedProject,
  		setOpenedSavedProject,
  		projectLibraryLoading,
+diff --git a/src/components/video-editor/tapFocusStatus.test.ts b/src/components/video-editor/tapFocusStatus.test.ts
+new file mode 100644
+index 00000000..7c76eff2
+--- /dev/null
++++ b/src/components/video-editor/tapFocusStatus.test.ts
+@@ -0,0 +1,49 @@
++import { describe, expect, it } from "vitest";
++import { parseTapFocusStatus, tapFocusStateFor } from "./tapFocusStatus";
++
++describe("parseTapFocusStatus", () => {
++	it("maps a successful payload, defaulting enabled/connected from trusted", () => {
++		expect(parseTapFocusStatus({ success: true, trusted: true })).toEqual({
++			trusted: true,
++			enabled: true,
++			connected: true,
++		});
++		expect(
++			parseTapFocusStatus({ success: true, trusted: false, enabled: true, connected: false }),
++		).toEqual({ trusted: false, enabled: true, connected: false });
++	});
++
++	it.each([null, undefined, "nope", { success: false }, { success: false, trusted: true }])(
++		"throws for failed payload %j so stale state is not preserved",
++		(payload) => {
++			expect(() => parseTapFocusStatus(payload)).toThrow("Tap focus status check failed");
++		},
++	);
++});
++
++describe("tapFocusStateFor", () => {
++	it("reports checking before any poll resolves", () => {
++		expect(tapFocusStateFor(null, null)).toBe("checking");
++	});
++
++	it("derives active/off/unresponsive from a fresh status", () => {
++		expect(tapFocusStateFor({ trusted: true, enabled: true, connected: true }, null)).toBe(
++			"active",
++		);
++		expect(tapFocusStateFor({ trusted: false, enabled: true, connected: false }, null)).toBe(
++			"unresponsive",
++		);
++		expect(tapFocusStateFor({ trusted: false, enabled: false, connected: false }, null)).toBe(
++			"off",
++		);
++	});
++
++	it("surfaces an error instead of a stale ready/connected status", () => {
++		// Even if a previous poll reported trusted+connected, a failed check
++		// must not keep showing "active".
++		expect(
++			tapFocusStateFor({ trusted: true, enabled: true, connected: true }, "boom"),
++		).toBe("error");
++		expect(tapFocusStateFor(null, "boom")).toBe("error");
++	});
++});
 diff --git a/src/components/video-editor/tapFocusStatus.ts b/src/components/video-editor/tapFocusStatus.ts
 new file mode 100644
-index 00000000..aeaced5b
+index 00000000..dd9ee998
 --- /dev/null
 +++ b/src/components/video-editor/tapFocusStatus.ts
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,139 @@
 +import { useCallback, useEffect, useRef, useState } from "react";
 +import { androidDisplayName } from "@/lib/appDisplayName";
 +
-+export type TapFocusState = "checking" | "active" | "off" | "unresponsive";
++export type TapFocusState = "checking" | "active" | "off" | "unresponsive" | "error";
 +
 +export type TapFocusStatus = {
 +	trusted: boolean;
 +	enabled: boolean;
 +	connected: boolean;
 +};
++
++/** Parse a bridge payload; a failed check throws so callers surface an error instead of keeping stale state. */
++export function parseTapFocusStatus(result: unknown): TapFocusStatus {
++	if (!result || typeof result !== "object" || (result as { success?: unknown }).success === false)
++		throw new Error("Tap focus status check failed");
++	const payload = result as Partial<TapFocusStatus>;
++	const trusted = Boolean(payload.trusted);
++	return {
++		trusted,
++		enabled: typeof payload.enabled === "boolean" ? payload.enabled : trusted,
++		connected: typeof payload.connected === "boolean" ? payload.connected : trusted,
++	};
++}
++
++/** A failed poll wins over any last-known status: never keep showing "active" from stale data. */
++export function tapFocusStateFor(
++	status: TapFocusStatus | null,
++	error: string | null,
++): TapFocusState {
++	if (error) return "error";
++	if (status === null) return "checking";
++	if (status.trusted) return "active";
++	return status.enabled ? "unresponsive" : "off";
++}
 +
 +/**
 + * Live Android Tap focus state. `enabled` only means the system switch is on;
@@ -30427,7 +31580,19 @@ index 00000000..aeaced5b
 +	const android = Boolean(androidDisplayName);
 +	const mounted = useRef(true);
 +	const [status, setStatus] = useState<TapFocusStatus | null>(null);
++	const [error, setError] = useState<string | null>(null);
 +	const [opening, setOpening] = useState(false);
++
++	const recordFailure = useCallback((cause: unknown) => {
++		if (!mounted.current) return;
++		setStatus(null);
++		setError(cause instanceof Error ? cause.message : String(cause));
++	}, []);
++	const recordSuccess = useCallback((next: TapFocusStatus) => {
++		if (!mounted.current) return;
++		setStatus(next);
++		setError(null);
++	}, []);
 +
 +	const refresh = useCallback(async () => {
 +		if (!android || !mounted.current) return;
@@ -30436,14 +31601,9 @@ index 00000000..aeaced5b
 +			// The floating recorder is a separate WebView with its own native
 +			// interface rather than the editor's full electronAPI bridge.
 +			try {
-+				const result = JSON.parse(recorder.tapFocusStatus());
-+				if (!mounted.current || result?.success === false) return;
-+				const trusted = Boolean(result?.trusted);
-+				const enabled = typeof result?.enabled === "boolean" ? result.enabled : trusted;
-+				const connected = typeof result?.connected === "boolean" ? result.connected : trusted;
-+				setStatus({ trusted, enabled, connected });
-+			} catch {
-+				// Keep the last known state; the next poll retries.
++				recordSuccess(parseTapFocusStatus(JSON.parse(recorder.tapFocusStatus())));
++			} catch (cause) {
++				recordFailure(cause);
 +			}
 +			return;
 +		}
@@ -30451,20 +31611,15 @@ index 00000000..aeaced5b
 +		if (typeof api?.getAccessibilityPermissionStatus !== "function") {
 +			// Non-native previews have no accessibility bridge; never show a
 +			// false alarm there.
-+			if (mounted.current) setStatus({ trusted: true, enabled: true, connected: true });
++			recordSuccess({ trusted: true, enabled: true, connected: true });
 +			return;
 +		}
 +		try {
-+			const result = await api.getAccessibilityPermissionStatus();
-+			if (!mounted.current || result?.success === false) return;
-+			const trusted = Boolean(result?.trusted);
-+			const enabled = typeof result?.enabled === "boolean" ? result.enabled : trusted;
-+			const connected = typeof result?.connected === "boolean" ? result.connected : trusted;
-+			setStatus({ trusted, enabled, connected });
-+		} catch {
-+			// Keep the last known state; the next poll or focus change retries.
++			recordSuccess(parseTapFocusStatus(await api.getAccessibilityPermissionStatus()));
++		} catch (cause) {
++			recordFailure(cause);
 +		}
-+	}, [android]);
++	}, [android, recordFailure, recordSuccess]);
 +
 +	useEffect(() => {
 +		mounted.current = true;
@@ -30496,25 +31651,19 @@ index 00000000..aeaced5b
 +			} else {
 +				await window.electronAPI.requestAccessibilityPermission();
 +			}
-+		} catch {
-+			// The system Settings screen is best-effort; refresh below still
-+			// reports whatever state the system currently has.
++		} catch (cause) {
++			// Surface the failure; the refresh below clears it only when the
++			// system reports a readable status again.
++			recordFailure(cause);
 +		} finally {
 +			if (mounted.current) setOpening(false);
 +			await refresh();
 +		}
-+	}, [android, opening, refresh]);
++	}, [android, opening, refresh, recordFailure]);
 +
-+	const state: TapFocusState =
-+		status === null
-+			? "checking"
-+			: status.trusted
-+				? "active"
-+				: status.enabled
-+					? "unresponsive"
-+					: "off";
++	const state = tapFocusStateFor(status, error);
 +
-+	return { status, state, opening, refresh, openSettings };
++	return { status, state, error, opening, refresh, openSettings };
 +}
 diff --git a/src/components/video-editor/timeline/Row.tsx b/src/components/video-editor/timeline/Row.tsx
 index 818b0fcb..6e44eb34 100644
@@ -37624,6 +38773,57 @@ index ebf37b81..cb9cc8e6 100644
 +	]);
 +	return buildBugReport(exportLogs, nativeSection);
 +}
+diff --git a/src/lib/feedback/draft.test.ts b/src/lib/feedback/draft.test.ts
+index 3683fc73..12f6caa0 100644
+--- a/src/lib/feedback/draft.test.ts
++++ b/src/lib/feedback/draft.test.ts
+@@ -5,7 +5,7 @@ vi.mock("@/lib/appSettings", () => ({
+ 	loadAppSetting: storage.load,
+ 	saveAppSetting: storage.save,
+ }));
+-import { getFeedbackDraft, updateFeedbackDraft } from "./draft";
++import { clearFeedbackDraft, getFeedbackDraft, updateFeedbackDraft } from "./draft";
+ 
+ it("keeps a previous subject and message when loading an older draft", () => {
+ 	storage.load.mockReturnValueOnce({ subject: "Export failed", message: "Stopped early." });
+@@ -28,6 +28,21 @@ it("persists the selected face with the message and clears both after sending",
+ 	expect(getFeedbackDraft("sentiment-user")).toEqual({ sentiment: null, message: "", files: [] });
+ });
+ 
++it("discards a saved draft explicitly, including picked files", () => {
++	updateFeedbackDraft("discard-user", {
++		sentiment: "angry",
++		message: "Crash on export",
++		files: [new File(["x"], "crash.mp4")],
++	});
++	expect(getFeedbackDraft("discard-user").files).toHaveLength(1);
++	clearFeedbackDraft("discard-user");
++	expect(getFeedbackDraft("discard-user")).toEqual({ sentiment: null, message: "", files: [] });
++	expect(storage.save).toHaveBeenLastCalledWith("recordly.feedback.draft.v1.discard-user", {
++		sentiment: null,
++		message: "",
++	});
++});
++
+ it("restores whitespace-only drafts as empty so the placeholder is visible", () => {
+ 	storage.load.mockReturnValueOnce({ subject: " ", message: " \n\t " });
+ 	expect(getFeedbackDraft("blank-user").message).toBe("");
+diff --git a/src/lib/feedback/draft.ts b/src/lib/feedback/draft.ts
+index 442d23b6..b1abcec0 100644
+--- a/src/lib/feedback/draft.ts
++++ b/src/lib/feedback/draft.ts
+@@ -59,6 +59,11 @@ export function updateFeedbackDraft(userId: string, patch: Partial<FeedbackDraft
+ 	for (const listener of listeners) listener();
+ }
+ 
++/** Explicitly discard a saved draft (message, sentiment and picked files). */
++export function clearFeedbackDraft(userId: string) {
++	updateFeedbackDraft(userId, { sentiment: null, message: "", files: [] });
++}
++
+ export function subscribeFeedbackDraft(listener: () => void) {
+ 	listeners.add(listener);
+ 	return () => listeners.delete(listener);
 diff --git a/src/lib/feedback/exportDiagnostics.ts b/src/lib/feedback/exportDiagnostics.ts
 index 3fba6362..3659b656 100644
 --- a/src/lib/feedback/exportDiagnostics.ts
@@ -37678,7 +38878,7 @@ index 00000000..789a7acd
 +	return snapshots;
 +}
 diff --git a/src/lib/feedback/submitFeedback.ts b/src/lib/feedback/submitFeedback.ts
-index 01cf37d2..1db56c28 100644
+index 01cf37d2..9e108a0e 100644
 --- a/src/lib/feedback/submitFeedback.ts
 +++ b/src/lib/feedback/submitFeedback.ts
 @@ -1,5 +1,7 @@
@@ -37697,7 +38897,34 @@ index 01cf37d2..1db56c28 100644
  };
  export function feedbackErrorMessage(error: unknown) {
  	const message =
-@@ -51,13 +54,102 @@ export function normalizeFeedbackTitle(value: string) {
+@@ -29,16 +32,22 @@ const submissionErrors: Record<string, string> = {
+ 
+ export const MAX_FILES = 5;
+ export const MAX_BYTES = 10 * 1024 * 1024;
+-export function validateAttachments(files: File[]) {
++/** Android mail handoff caps user attachments at 6 MB (see submitFeedback). */
++export const ANDROID_ATTACHMENT_CAP = 6 * 1024 * 1024;
++export function validateAttachments(files: File[], maxBytes: number = MAX_BYTES) {
+ 	if (files.length > MAX_FILES)
+ 		return translate("common.feedback.errors.tooManyFiles", "Attach up to 5 files.");
+ 	if (files.some((file) => file.size === 0))
+ 		return translate("common.feedback.errors.emptyFile", "Empty files cannot be attached.");
+-	if (files.reduce((total, file) => total + file.size, 0) > MAX_BYTES)
++	if (files.reduce((total, file) => total + file.size, 0) > maxBytes) {
++		const limitMb = Math.round(maxBytes / (1024 * 1024));
+ 		return translate(
+-			"common.feedback.errors.filesTooLarge",
+-			"Attachments must total 10 MB or less.",
++			maxBytes === MAX_BYTES
++				? "common.feedback.errors.filesTooLarge"
++				: "common.feedback.errors.filesTooLargeAndroid",
++			`Attachments must total ${limitMb} MB or less.`,
+ 		);
++	}
+ 	return null;
+ }
+ // The Edge handler limits titles by UTF-16 length, not by code-point count.
+@@ -51,13 +60,95 @@ export function normalizeFeedbackTitle(value: string) {
  	}
  	return title.trimEnd();
  }
@@ -37710,7 +38937,6 @@ index 01cf37d2..1db56c28 100644
 +};
 +
 +const ANDROID_DIAGNOSTICS_CAP = 20_000;
-+const ANDROID_ATTACHMENT_CAP = 6 * 1024 * 1024;
 +
 +function bytesToBase64(bytes: Uint8Array): string {
 +	let binary = "";
@@ -37735,25 +38961,24 @@ index 01cf37d2..1db56c28 100644
  }) {
 +	if (androidDisplayName) {
 +		// Android has no configured account service: hand the composed
-+		// feedback to the user's own mail app instead of a backend.
-+		const validation = validateAttachments(input.files);
++		// feedback to the user's own mail app instead of a backend. The mail
++		// handoff caps attachments at 6 MB, so oversized selections fail here
++		// with a clear message instead of being silently dropped into the
++		// email body as a note.
++		const validation = validateAttachments(input.files, ANDROID_ATTACHMENT_CAP);
 +		if (validation) throw new FeedbackError(validation);
 +		const send = (window.electronAPI as unknown as FeedbackEmailBridge).sendFeedbackEmail;
 +		if (!send)
 +			throw new FeedbackError(
 +				"Feedback is unavailable until account services are configured.",
 +			);
-+		const totalBytes = input.files.reduce((sum, file) => sum + file.size, 0);
-+		const tooLarge = totalBytes > ANDROID_ATTACHMENT_CAP;
-+		const userFiles = tooLarge
-+			? []
-+			: await Promise.all(
-+					input.files.map(async (file) => ({
-+						name: file.name,
-+						type: file.type,
-+						dataBase64: await fileToBase64(file),
-+					})),
-+				);
++		const userFiles = await Promise.all(
++			input.files.map(async (file) => ({
++				name: file.name,
++				type: file.type,
++				dataBase64: await fileToBase64(file),
++			})),
++		);
 +		// The bug report rides as a real attachment (full session logs),
 +		// so the body stays a short human-readable summary instead of a
 +		// truncated log dump. It is capped well under the attachment cap
@@ -37781,14 +39006,9 @@ index 01cf37d2..1db56c28 100644
 +						input.logs.length > ANDROID_DIAGNOSTICS_CAP ? "\n[diagnostics truncated]" : ""
 +					}`
 +				: "";
-+		const skippedNote = tooLarge
-+			? `\n\n[${input.files.length} attachment(s) omitted — too large to attach from the app: ${input.files
-+					.map((file) => file.name)
-+					.join(", ")}]`
-+			: "";
 +		const result = await send({
 +			subject: `TapSwoop feedback: ${normalizeFeedbackTitle(input.title)}`,
-+			body: `${input.message.trim()}${logs}${skippedNote}`,
++			body: `${input.message.trim()}${logs}`,
 +			files,
 +		});
 +		if (result?.error === "canceled")
@@ -37802,10 +39022,10 @@ index 01cf37d2..1db56c28 100644
  		throw new FeedbackError("Feedback is unavailable until account services are configured.");
 diff --git a/src/lib/feedback/submitFeedbackAndroid.test.ts b/src/lib/feedback/submitFeedbackAndroid.test.ts
 new file mode 100644
-index 00000000..870d42c9
+index 00000000..c3095dc4
 --- /dev/null
 +++ b/src/lib/feedback/submitFeedbackAndroid.test.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,104 @@
 +import { beforeEach, expect, it, vi } from "vitest";
 +
 +const send = vi.hoisted(() => vi.fn());
@@ -37815,7 +39035,12 @@ index 00000000..870d42c9
 +}));
 +vi.mock("@/lib/auth/recordlyAuth", () => ({ recordlyAuth: null }));
 +
-+import { submitFeedback } from "./submitFeedback";
++import {
++	ANDROID_ATTACHMENT_CAP,
++	feedbackErrorMessage,
++	submitFeedback,
++	validateAttachments,
++} from "./submitFeedback";
 +
 +const bugReport = {
 +	fileName: "tapswoop-bug-report-20261217-120000.json",
@@ -37857,6 +39082,38 @@ index 00000000..870d42c9
 +	expect(payload.body).toContain(bugReport.fileName);
 +	expect(payload.body).toContain("3 entries");
 +	expect(payload.body).not.toContain("RAWLOGS");
++});
++
++it("rejects attachments over the 6 MB Android mail cap instead of dropping them", async () => {
++	const oversized = new File([new Uint8Array(8 * 1024 * 1024)], "big.mp4");
++	const error = await submitFeedback({
++		title: "Bug",
++		subject: "other",
++		message: "editor broke",
++		files: [oversized],
++		logs: null,
++	}).catch((caught) => caught);
++	expect(feedbackErrorMessage(error)).toContain("6 MB");
++	expect(send).not.toHaveBeenCalled();
++});
++
++it("accepts attachments at exactly the 6 MB Android cap", async () => {
++	const atCap = new File([new Uint8Array(ANDROID_ATTACHMENT_CAP)], "at-cap.zip");
++	await submitFeedback({
++		title: "Bug",
++		subject: "other",
++		message: "editor broke",
++		files: [atCap],
++		logs: null,
++	});
++	expect(send).toHaveBeenCalledOnce();
++});
++
++it("validates selection against the Android cap when asked", () => {
++	const eightMb = new File([new Uint8Array(8 * 1024 * 1024)], "big.mp4");
++	expect(validateAttachments([eightMb], ANDROID_ATTACHMENT_CAP)).toContain("6 MB");
++	// The same file is within the desktop 10 MB limit.
++	expect(validateAttachments([eightMb])).toBeNull();
 +});
 +
 +it("falls back to body diagnostics when no bug report is supplied", async () => {

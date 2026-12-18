@@ -25,6 +25,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.StatFs
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
@@ -32,6 +33,7 @@ import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import android.widget.RemoteViews
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -130,6 +132,140 @@ object CaptureScratchCleanup {
 }
 
 /**
+ * Storage guard for capture: a free-space preflight before a take starts and
+ * honest classification of "the disk filled up" failures afterwards.
+ *
+ * A recording writes segment files and then a joined MP4, so starting (or
+ * resuming) with almost no space free guarantees a truncated take. The
+ * preflight threshold is deliberately a margin, not a prediction of the
+ * take's final size: below it the honest outcome is to refuse with a clear
+ * message instead of producing "The recording produced no video" seconds
+ * later. An unknown reading (-1, the stat failed) never blocks a take —
+ * a broken stat must not masquerade as a full disk. Free of Android types
+ * for JVM tests; the service supplies the `StatFs` reading.
+ */
+object CaptureStoragePreflight {
+
+    /** Minimum free margin expected before capture starts. */
+    const val MIN_FREE_BYTES: Long = 100L * 1024L * 1024L
+
+    const val LOW_STORAGE_MESSAGE =
+        "Not enough storage space to start the recording. Free up space and try again."
+
+    const val NO_SPACE_MESSAGE = "Not enough storage space to finish the recording"
+
+    fun isCriticallyLow(freeBytes: Long, minimumFreeBytes: Long = MIN_FREE_BYTES): Boolean =
+        freeBytes >= 0L && freeBytes < minimumFreeBytes
+
+    fun preflightMessage(freeBytes: Long, minimumFreeBytes: Long = MIN_FREE_BYTES): String? =
+        if (isCriticallyLow(freeBytes, minimumFreeBytes)) LOW_STORAGE_MESSAGE else null
+
+    /**
+     * True when [error] (or any cause in its chain) reports a full disk.
+     * MediaMuxer/MediaCodec surface this as an `IOException` whose message
+     * carries the OS text ("No space left on device"), the errno name
+     * ("ENOSPC") or the errno number, wrapped at various depths.
+     */
+    fun isNoSpaceError(error: Throwable?): Boolean {
+        var current = error
+        while (current != null) {
+            if (isNoSpaceMessage(current.message)) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun isNoSpaceMessage(message: String?): Boolean {
+        if (message.isNullOrEmpty()) return false
+        val text = message.lowercase()
+        return text.contains("no space left") ||
+            text.contains("enospc") ||
+            text.contains("errno 28")
+    }
+
+    /**
+     * Full-disk verdict for a failed finalize: the error says so, or the
+     * disk is critically low right now (a truncated segment/muxer often
+     * fails without an exception at all).
+     */
+    fun isNoSpaceFailure(error: Throwable?, freeBytes: Long): Boolean =
+        isNoSpaceError(error) || isCriticallyLow(freeBytes)
+}
+
+/**
+ * User-visible notices for partial capture failures, selected from plain
+ * booleans so the service never has to guess at save time.
+ *
+ * A camera or microphone track dying mid-take must not fail an otherwise
+ * valid screen recording, but it must not vanish silently either: the
+ * saved-recording notice (toast + notification, see `notifySaved`) carries
+ * the loss. Free of Android types for JVM tests.
+ */
+object CaptureFailureNotice {
+
+    const val MICROPHONE_UNAVAILABLE_MESSAGE =
+        "Microphone unavailable. Continuing screen recording without audio."
+
+    const val MICROPHONE_INTERRUPTED_MESSAGE =
+        "Microphone interrupted during recording — audio may be incomplete."
+
+    const val CAMERA_INTERRUPTED_MESSAGE =
+        "Camera interrupted during recording — camera video may be incomplete."
+
+    const val CAMERA_UNAVAILABLE_MESSAGE =
+        "Camera unavailable during recording — recording saved without camera video."
+
+    fun microphoneNotice(interrupted: Boolean): String? =
+        if (interrupted) MICROPHONE_INTERRUPTED_MESSAGE else null
+
+    /**
+     * Camera verdict for a finished take. A written track with a failed
+     * segment in between is a partial loss (interrupted); an enabled camera
+     * with no written track at all is unavailable — including the
+     * single-segment case where the only segment died, and the
+     * multi-segment case where every retry failed. A disabled camera is
+     * never news.
+     */
+    fun cameraNotice(
+        cameraEnabled: Boolean,
+        webcamWritten: Boolean,
+        anyCameraFailure: Boolean,
+    ): String? = when {
+        !cameraEnabled -> null
+        webcamWritten && anyCameraFailure -> CAMERA_INTERRUPTED_MESSAGE
+        webcamWritten -> null
+        else -> CAMERA_UNAVAILABLE_MESSAGE
+    }
+
+    /** Joins distinct notices into one saved-recording message, or null. */
+    fun combine(vararg notices: String?): String? =
+        notices.filterNotNull().distinct().joinToString(" ").ifEmpty { null }
+
+    /**
+     * The notice attached to a saved recording. A storage failure replaces
+     * the camera verdict (the camera part is then a symptom, not the
+     * cause); the microphone verdict always rides along when present.
+     */
+    fun savedNotice(
+        tapNotice: String?,
+        microphoneInterrupted: Boolean,
+        cameraEnabled: Boolean,
+        webcamWritten: Boolean,
+        cameraFailure: Boolean,
+        storageFailed: Boolean,
+    ): String? = combine(
+        tapNotice,
+        if (storageFailed) CaptureStoragePreflight.NO_SPACE_MESSAGE else null,
+        microphoneNotice(microphoneInterrupted),
+        if (storageFailed) {
+            null
+        } else {
+            cameraNotice(cameraEnabled, webcamWritten, cameraFailure)
+        },
+    )
+}
+
+/**
  * Screen recording: MediaProjection → VirtualDisplay → MediaCodec(H.264) → MP4.
  *
  * Three Android rules shape this class, and each one costs a rewrite if broken:
@@ -222,6 +358,23 @@ class ScreenCaptureService : Service() {
      * affected either way.
      */
     private var cameraTrackFailures = 0
+
+    /**
+     * Whether any segment's camera track was unusable, and whether any
+     * segment's microphone failed after producing samples. Both feed the
+     * saved-recording notice in [CaptureFailureNotice]: the screen track is
+     * saved either way, but the loss must reach the user instead of staying
+     * a log line. Reset at take start; [recordCameraTrackOutcome] and
+     * [endCurrentSegment] set them per segment so a paused-away or recovered
+     * segment's loss survives into the final verdict.
+     */
+    private var cameraFailureDuringTake = false
+    private var microphoneInterruptedDuringTake = false
+
+    /** Last segment-start failure, for ENOSPC classification at the call site. */
+    @Volatile
+    private var segmentStartError: Throwable? = null
+
     private var microphoneUnavailableNotified = false
     private var tapFocusStarted = false
     private var tapFocusDisconnectsAtStart = 0
@@ -354,6 +507,9 @@ class ScreenCaptureService : Service() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         cameraTrackFailures = 0
+        cameraFailureDuringTake = false
+        microphoneInterruptedDuringTake = false
+        segmentStartError = null
         microphoneUnavailableNotified = false
         timelineBasePtsUs = -1L
         originAligned.set(false)
@@ -362,6 +518,19 @@ class ScreenCaptureService : Service() {
         // recording with no reachable stop control (and no projection on 14+).
         if (!showNotification(starting = true)) {
             CaptureSession.onCaptureFailed("Could not start the recording service")
+            stopSelf()
+            return
+        }
+
+        // Storage preflight, after startForeground (the projection token is
+        // bound to the live foreground service) but before consuming it:
+        // a take started into a nearly full disk ends as a truncated file
+        // and a generic "produced no video" error, so refuse up front with
+        // the honest reason instead. An unreadable stat (-1) never blocks.
+        val freeBytes = availableBytes(filesDir)
+        CaptureStoragePreflight.preflightMessage(freeBytes)?.let { message ->
+            Log.w(TAG, "capture preflight refused: $freeBytes bytes free in ${filesDir.path}")
+            CaptureSession.onCaptureFailed(message)
             stopSelf()
             return
         }
@@ -466,7 +635,9 @@ class ScreenCaptureService : Service() {
             // directory (and any partial first segment) behind as debris.
             cleanupSegments()
             teardown()
-            CaptureSession.onCaptureFailed("Could not start the video encoder")
+            CaptureSession.onCaptureFailed(
+                encoderFailureMessage("Could not start the video encoder"),
+            )
             stopSelf()
             return
         }
@@ -479,6 +650,29 @@ class ScreenCaptureService : Service() {
         CaptureSession.onCaptureStarted(microphoneEnabled)
         Log.i(TAG, "capture started ${width}x$height (encode ${encodeWidth}x$encodeHeight) @ $densityDpi (microphone=$microphoneEnabled)")
     }
+
+    /**
+     * Free bytes on [dir]'s volume, or -1 when the stat failed. -1 is
+     * "unknown", never "full": [CaptureStoragePreflight] treats it as such.
+     */
+    private fun availableBytes(dir: File): Long = runCatching {
+        StatFs(dir.path).availableBytes
+    }.getOrElse { error ->
+        Log.w(TAG, "free-space stat failed for ${dir.path}", error)
+        -1L
+    }
+
+    /**
+     * [fallback] unless the last segment-start failure was a full disk, in
+     * which case the honest storage message replaces the generic encoder
+     * wording (the encoder is not what failed).
+     */
+    private fun encoderFailureMessage(fallback: String): String =
+        if (CaptureStoragePreflight.isNoSpaceError(segmentStartError)) {
+            CaptureStoragePreflight.NO_SPACE_MESSAGE
+        } else {
+            fallback
+        }
 
     /**
      * The display's real size, not the app's window.
@@ -554,6 +748,12 @@ class ScreenCaptureService : Service() {
         if (!recording) return "No screen recording is active"
         if (stopping) return "Recording is stopping"
         if (!paused) return null
+        // Resuming writes a new segment file; into a critically full disk
+        // it would only truncate. Stay paused (the take so far is safe)
+        // and say why, rather than claiming a resume that produces nothing.
+        if (CaptureStoragePreflight.isCriticallyLow(availableBytes(filesDir))) {
+            return CaptureStoragePreflight.NO_SPACE_MESSAGE
+        }
         // A rotation while paused must not change the locked encode size:
         // the new segment's samples have to fit the first segment's muxer
         // track. SurfaceFlinger letterboxes the rotated display into the
@@ -576,7 +776,7 @@ class ScreenCaptureService : Service() {
         if (segment == null) {
             // Stay paused rather than claim a resume that produces no video.
             TelemetryClient.pauseClock(context = this)
-            return "Could not restart the video encoder"
+            return encoderFailureMessage("Could not restart the video encoder")
         }
         paused = false
         SileoOverlay.dispatchRecordingEvent("tapswoop-recording-resumed")
@@ -632,12 +832,30 @@ class ScreenCaptureService : Service() {
         // dropped would shift every frame after it.
         val usableSegments = usableScreenSegments()
         val cameraOffsetMs = cameraTrackOffsetMs(usableSegments)
+        // Snapshot the partial-failure verdicts before either join clears
+        // the segment list. The per-segment flags cover segments whose
+        // handles were already consumed (pause/recovery outcomes); the
+        // snapshot covers the final segment and recovered segments.
+        // `hasSamples` validates the AAC file, so a microphone failure that
+        // left a readable track counts as interrupted (audio may still be
+        // incomplete), while a zero-sample loss keeps the existing
+        // immediate "microphone unavailable" toast from endCurrentSegment.
+        val segmentSnapshot = synchronized(segments) { segments.toList() }
+        val anyCameraFailure = cameraFailureDuringTake ||
+            segmentSnapshot.any { it.cameraTrack?.failed == true }
+        val microphoneInterrupted = microphoneInterruptedDuringTake ||
+            segmentSnapshot.any { segment ->
+                val microphone = segment.microphone
+                microphone != null && microphone.failure != null && microphone.hasSamples()
+            }
         var webcamWritten = false
+        var cameraJoinError: Throwable? = null
         if (cameraEnabled) {
             webcamWritten = try {
                 joinCameraSegments(webcamTarget, usableSegments)
             } catch (error: Throwable) {
                 Log.e(TAG, "could not join camera segments", error)
+                cameraJoinError = error
                 false
             }
             if (!webcamWritten) {
@@ -661,14 +879,25 @@ class ScreenCaptureService : Service() {
         val stalledSegments = synchronized(segments) {
             segments.count { it.sampleCount > 0 && it.finished.count != 0L }
         }
+        var joinError: Throwable? = null
         val written = try {
             joinSegments(target, usableSegments)
         } catch (error: Throwable) {
             Log.e(TAG, "could not join recording segments", error)
+            joinError = error
             false
         }
 
         if (!written) {
+            // onCaptureStopped(null) can only report the generic "produced
+            // no video" failure, so a full disk gets its honest message
+            // from here instead (same toast style as the saved notice).
+            val storageFailed = CaptureStoragePreflight.isNoSpaceFailure(
+                joinError, availableBytes(filesDir),
+            ) || synchronized(segments) {
+                segments.any { CaptureStoragePreflight.isNoSpaceError(it.failureError) }
+            }
+            if (storageFailed) toastNotice(CaptureStoragePreflight.NO_SPACE_MESSAGE)
             target.delete()
             webcamTarget.delete()
             cameraSidecarTarget.delete()
@@ -697,7 +926,19 @@ class ScreenCaptureService : Service() {
         CameraBubble.stop()
         Log.i(TAG, "recording written: ${target.path} (${target.length()} bytes)")
         CaptureSession.onCaptureStopped(target)
-        notifySaved(target, tapNotice)
+        // One saved-recording notice: tap loss, a storage failure on the
+        // camera join, an interrupted microphone, and a lost/partial
+        // camera track all ride the same toast + notification instead of
+        // failing (or silently shrinking) an otherwise valid screen take.
+        val finalNotice = CaptureFailureNotice.savedNotice(
+            tapNotice = tapNotice,
+            microphoneInterrupted = microphoneInterrupted,
+            cameraEnabled = cameraEnabled,
+            webcamWritten = webcamWritten,
+            cameraFailure = anyCameraFailure,
+            storageFailed = CaptureStoragePreflight.isNoSpaceError(cameraJoinError),
+        )
+        notifySaved(target, finalNotice)
         stopSelf()
     }
 
@@ -737,6 +978,13 @@ class ScreenCaptureService : Service() {
                 // were already muxed; validate the file instead of disabling
                 // the microphone for the rest of the take.
                 Log.w(TAG, "microphone segment ${segment.index} did not finish cleanly", microphone.failure)
+                // Samples were muxed but the segment did not finish cleanly
+                // (read error / dead object / unexpected stop mid-take):
+                // the audio that remains may end early. Record it for the
+                // saved-recording notice — the video is kept either way.
+                // A zero-sample loss keeps the immediate toast below and
+                // stays out of the final notice, so it is told only once.
+                if (microphone.hasSamples()) microphoneInterruptedDuringTake = true
             }
             if (!microphone.hasSamples()) notifyMicrophoneUnavailable()
         }
@@ -762,7 +1010,7 @@ class ScreenCaptureService : Service() {
     ) {
         val reason = when {
             !stopped -> "recorder did not stop within ${SEGMENT_DRAIN_TIMEOUT_S}s"
-            handle.failed -> "camera recorder reported a failure"
+            handle.failed -> handle.failureReason ?: "camera recorder reported a failure"
             handle.startedMonoUs < 0L -> "camera recorder never started"
             !handle.file.isFile -> "camera segment file is missing"
             handle.file.length() <= 0L -> "camera segment file is empty"
@@ -772,6 +1020,11 @@ class ScreenCaptureService : Service() {
             cameraTrackFailures = 0
             return
         }
+        // Preserved for the take-level verdict: a single-segment take whose
+        // only track died, and a multi-segment take where every retry
+        // failed, both surface as "camera unavailable" at save time, while
+        // a later usable part downgrades the same signal to "interrupted".
+        cameraFailureDuringTake = true
         cameraTrackFailures += 1
         Log.w(
             TAG,
@@ -1383,6 +1636,15 @@ class ScreenCaptureService : Service() {
         @Volatile
         var failedUnexpectedly = false
 
+        /**
+         * First encoder/muxer failure for this segment (drain exception or a
+         * muxer stop that would not finalize). Classified at recovery/finalize
+         * time so a full disk reads as a storage error, not a generic
+         * encoder stop.
+         */
+        @Volatile
+        var failureError: Throwable? = null
+
         var microphone: MicrophoneCapture? = null
 
         var cameraTrack: CameraBubble.TrackHandle? = null
@@ -1500,6 +1762,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startSegment(pauseOffsetMs: Long): Segment? {
+        // A stale error from an earlier segment must not classify this one.
+        segmentStartError = null
         val index = synchronized(segments) { segments.size }
         val segment = Segment(index, pauseOffsetMs)
         segment.file.delete()
@@ -1564,6 +1828,7 @@ class ScreenCaptureService : Service() {
             segment
         } catch (error: Throwable) {
             Log.e(TAG, "cannot start encoder segment $index", error)
+            segmentStartError = error
             runCatching { virtualDisplay?.surface = null }
             segment.cameraTrack?.let { CameraBubble.stopTrackSegment(it) }
             segment.microphone?.requestStop()
@@ -1647,6 +1912,7 @@ class ScreenCaptureService : Service() {
             }
         } catch (error: Throwable) {
             Log.e(TAG, "encoder segment ${segment.index} failed", error)
+            if (segment.failureError == null) segment.failureError = error
             if (!segment.endRequested) unexpectedFailure = true
         } finally {
             if (unexpectedFailure) {
@@ -1657,7 +1923,14 @@ class ScreenCaptureService : Service() {
             runCatching { segment.codec.stop() }
             runCatching { segment.codec.release() }
             runCatching { segment.surface.release() }
+            // A muxer that cannot finalize (full disk writing the moov atom)
+            // must keep its error for classification instead of vanishing
+            // into runCatching; the segment is unusable either way.
             runCatching { if (segment.muxerStarted) segment.muxer.stop() }
+                .onFailure { error ->
+                    Log.w(TAG, "segment ${segment.index} muxer stop failed", error)
+                    if (segment.failureError == null) segment.failureError = error
+                }
             runCatching { segment.muxer.release() }
             segment.finished.countDown()
         }
@@ -1690,6 +1963,14 @@ class ScreenCaptureService : Service() {
         if (!recording || paused || stopping) return@synchronized
         val current = synchronized(segments) { segments.lastOrNull() }
         if (current != null && !current.failedUnexpectedly) return@synchronized
+        // A full disk killed this segment; a replacement segment fills the
+        // same disk and truncates too, so do not spend recovery attempts
+        // discovering that — interrupt with the storage reason instead.
+        if (CaptureStoragePreflight.isNoSpaceError(current?.failureError)) {
+            Log.e(TAG, "capture segment stopped: storage full", current?.failureError)
+            CaptureSession.onCaptureInterrupted(CaptureStoragePreflight.NO_SPACE_MESSAGE)
+            return@synchronized
+        }
         if (projection == null || virtualDisplay == null || recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
             Log.e(TAG, "capture segment stopped unexpectedly and cannot recover (attempts=$recoveryAttempts)")
             CaptureSession.onCaptureInterrupted("Screen capture encoder stopped unexpectedly.")
@@ -1711,7 +1992,9 @@ class ScreenCaptureService : Service() {
         }
         val replacement = startSegment(TelemetryClient.currentPausedTotalMs(this))
         if (replacement == null) {
-            CaptureSession.onCaptureInterrupted("Could not recover the screen capture encoder.")
+            CaptureSession.onCaptureInterrupted(
+                encoderFailureMessage("Could not recover the screen capture encoder."),
+            )
         }
     }
 
@@ -1841,11 +2124,20 @@ class ScreenCaptureService : Service() {
     private fun notifyMicrophoneUnavailable() {
         if (microphoneUnavailableNotified) return
         microphoneUnavailableNotified = true
+        toastNotice(CaptureFailureNotice.MICROPHONE_UNAVAILABLE_MESSAGE)
+    }
+
+    /**
+     * The service's one toast style, matching `CaptureSession`'s private
+     * user notice: a long text toast on the main thread, best-effort. Used
+     * for failures the session cannot phrase (a storage-full finalize whose
+     * `onCaptureStopped(null)` would otherwise read as a generic error).
+     */
+    private fun toastNotice(message: String) {
         Handler(Looper.getMainLooper()).post {
-            android.widget.Toast.makeText(
-                this, "Microphone unavailable. Continuing screen recording without audio.",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
+            runCatching {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+            }.onFailure { Log.w(TAG, "user notice toast failed", it) }
         }
     }
 
@@ -1858,19 +2150,13 @@ class ScreenCaptureService : Service() {
      * anything happened. Tapping it opens Recordly, which by then has already
      * been reloaded into the editor with this recording loaded.
      */
-    private fun notifySaved(file: File, tapNotice: String?) {
-        if (tapNotice != null) {
-            Handler(Looper.getMainLooper()).post {
-                runCatching {
-                    android.widget.Toast.makeText(applicationContext, tapNotice, android.widget.Toast.LENGTH_LONG).show()
-                }
-            }
-        }
+    private fun notifySaved(file: File, notice: String?) {
+        if (notice != null) toastNotice(notice)
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val builder = Notification.Builder(this, SAVED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_recording)
             .setContentTitle("Recording saved")
-            .setContentText(tapNotice ?: file.name)
+            .setContentText(notice ?: file.name)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent())
         runCatching { manager.notify(SAVED_NOTIFICATION_ID, builder.build()) }
