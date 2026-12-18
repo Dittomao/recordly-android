@@ -19,6 +19,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Holds a bounded partial wake lock only while an export is active, so a
+         backgrounded renderer is not frozen mid-render. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- The floating recorder. Optional: without it the app uses the in-app HUD. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -89,6 +93,14 @@
             android:name=".ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone|camera" />
+
+        <!-- Export keep-alive: a low-importance ongoing notification plus a
+             bounded wake lock while the WebView renders an export, so
+             backgrounding the app cannot silently kill the render. -->
+        <service
+            android:name=".ExportForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Observe-only tap telemetry for auto-zoom. It never consumes input:
              `setMotionEventSources` is what would take touches from the app

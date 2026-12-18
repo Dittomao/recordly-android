@@ -16,6 +16,80 @@
 		return;
 	}
 
+	// Tier 1.1 — durable `localStorage` across cold starts. The loopback
+	// port is ephemeral, so every launch is a new origin and Chromium scopes
+	// the previous run's storage away. The native host mirrors each mutation
+	// into app-private preferences; here we seed the fresh origin from that
+	// snapshot (React has not mounted yet — this file loads before it) and
+	// then mirror every later mutation back. Only `window.localStorage`
+	// mirrors: the wrappers sit on the shared `Storage.prototype`, so the
+	// identity check inside is what keeps `sessionStorage` untouched.
+	try {
+		if (typeof host.readWebStorageSnapshot === "function" &&
+			typeof Storage !== "undefined" && window.localStorage) {
+			var localStorageRef = window.localStorage;
+			var originalSetItem = Storage.prototype.setItem;
+			var originalRemoveItem = Storage.prototype.removeItem;
+			var originalClear = Storage.prototype.clear;
+			try {
+				var snapshot = JSON.parse(String(host.readWebStorageSnapshot() || "{}"));
+				if (snapshot && typeof snapshot === "object") {
+					Object.keys(snapshot).forEach(function (key) {
+						try {
+							if (localStorageRef.getItem(key) === null) {
+								originalSetItem.call(localStorageRef, key, String(snapshot[key]));
+							}
+						} catch (_) {}
+					});
+				}
+			} catch (_) {
+				// A malformed snapshot must not block the mirror below.
+			}
+			function mirrorWrapper(original, mirror, apply) {
+				if (!mirror || !original || original.__recordlyWebStorageMirror) return;
+				try {
+					var wrapped = function () {
+						var result = original.apply(this, arguments);
+						if (this === localStorageRef) {
+							try { apply(mirror, arguments); } catch (_) {}
+						}
+						return result;
+					};
+					wrapped.__recordlyWebStorageMirror = true;
+					return wrapped;
+				} catch (_) {
+					return null;
+				}
+			}
+			if (typeof host.setWebStorageItem === "function") {
+				var setWrapper = mirrorWrapper(originalSetItem, host.setWebStorageItem, function (mirror, args) {
+					mirror.call(host, String(args[0]), String(args[1]));
+				});
+				if (setWrapper) {
+					try { Storage.prototype.setItem = setWrapper; } catch (_) {}
+				}
+			}
+			if (typeof host.removeWebStorageItem === "function") {
+				var removeWrapper = mirrorWrapper(originalRemoveItem, host.removeWebStorageItem, function (mirror, args) {
+					mirror.call(host, String(args[0]));
+				});
+				if (removeWrapper) {
+					try { Storage.prototype.removeItem = removeWrapper; } catch (_) {}
+				}
+			}
+			if (typeof host.clearWebStorage === "function") {
+				var clearWrapper = mirrorWrapper(originalClear, host.clearWebStorage, function (mirror) {
+					mirror.call(host);
+				});
+				if (clearWrapper) {
+					try { Storage.prototype.clear = clearWrapper; } catch (_) {}
+				}
+			}
+		}
+	} catch (_) {
+		// Storage unavailable on this origin: keep the native behavior.
+	}
+
 	// Android Back is a navigation stack, not an app exit:
 	//   1. Onboarding is mandatory; Back steps to the previous page.
 	//   2. An open account menu or dropdown/listbox closes.
@@ -25,6 +99,9 @@
 	//   4. A visible modal/dialog above the editor closes.
 	//   5. On the editor, Back opens Home (the same as the Home button).
 	//   6. On Home with nothing open, Back falls through so Android exits.
+	// An active export intercepts Back earlier in the stack (see backTarget):
+	// it can dismiss the cancel confirmation, or request it, but never abort
+	// an export unconfirmed.
 	// Escape is the renderer's own dismissal path; the close/back buttons are
 	// fallbacks for surfaces that do not listen for it (e.g. HeroUI backdrop
 	// siblings).
@@ -187,6 +264,33 @@
 			return { node: menu, dismiss: function () { if (!backEscape(menuFocus)) backEscape(menu); } };
 		}
 
+		// Tier 1.4: an active export is never aborted by a bare Back. With
+		// the cancel-confirmation alertdialog open, Back dismisses only
+		// that confirmation and the export continues. Without it, Back
+		// asks for the confirmation via the export card's Cancel control
+		// (which opens it), or — if no such control is mounted — swallows
+		// the press. Either way one Back cannot kill an export unconfirmed.
+		var exportNode = backLastVisible("[data-export-active='true']");
+		if (exportNode) {
+			var exportConfirm = backLastVisible("[role='alertdialog']");
+			if (exportConfirm) return { node: exportConfirm.closest("[role='alertdialog']") || exportConfirm,
+				dismiss: function () { backCloseModal(exportConfirm); } };
+			var exportCancel = null;
+			try {
+				if (exportNode.matches &&
+					exportNode.matches("[data-export-cancel], button[aria-label='Cancel export'], button[aria-label='Cancel']")) {
+					exportCancel = exportNode;
+				}
+			} catch (_) {}
+			if (!exportCancel) {
+				exportCancel = backFirstVisible(exportNode,
+					"[data-export-cancel], button[aria-label='Cancel export'], button[aria-label='Cancel']");
+			}
+			if (exportCancel) return { node: exportNode,
+				dismiss: function () { backClick(exportCancel); } };
+			return { node: exportNode, kind: "blocked", dismiss: function () {} };
+		}
+
 		var home = backLastVisible(".dashboard-surface.cut-dashboard");
 		// Never exit mid-handoff while Home is sliding away to Studio.
 		if (document.querySelector(".cut-dashboard[data-leaving='studio']")) {
@@ -325,6 +429,60 @@
 		target.dismiss();
 		return true;
 	};
+
+	// Tier 1.4: mirror `[data-export-active='true']` into the native
+	// keep-alive (`setExportActive` → foreground service + renderer
+	// priority), so GIF/non-stream exports are protected even though no
+	// export stream session exists. Stream exports also report natively;
+	// either source holds protection up. Changes only — backing off to the
+	// DOM is the renderer's toggle, this just forwards it.
+	var lastExportActive = null;
+	function exportActiveNow() {
+		try { return Boolean(document.querySelector("[data-export-active='true']")); }
+		catch (_) { return false; }
+	}
+	function syncExportActive() {
+		if (typeof host.setExportActive !== "function") return;
+		var active = exportActiveNow();
+		if (active === lastExportActive) return;
+		lastExportActive = active;
+		try { host.setExportActive(active); } catch (_) {}
+	}
+	window.__recordlySyncExportActive = syncExportActive;
+	if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+		var exportCheckPending = false;
+		function nodeHasExport(node) {
+			if (!node || node.nodeType !== 1) return false;
+			try {
+				if (node.matches && node.matches("[data-export-active='true']")) return true;
+				return Boolean(node.querySelector && node.querySelector("[data-export-active='true']"));
+			} catch (_) { return false; }
+		}
+		function watchExportActive() {
+			if (!document.body) return;
+			new MutationObserver(function (records) {
+				if (exportCheckPending) return;
+				for (var record of records) {
+					var relevant =
+						(record.type === "attributes" && record.attributeName === "data-export-active") ||
+						(record.type === "childList" &&
+							(Array.prototype.some.call(record.addedNodes, nodeHasExport) ||
+								Array.prototype.some.call(record.removedNodes, nodeHasExport)));
+					if (!relevant) continue;
+					exportCheckPending = true;
+					requestAnimationFrame(function () {
+						exportCheckPending = false;
+						syncExportActive();
+					});
+					break;
+				}
+			}).observe(document.body, { childList: true, subtree: true,
+				attributes: true, attributeFilter: ["data-export-active"] });
+			syncExportActive();
+		}
+		if (document.body) watchExportActive();
+		else document.addEventListener("DOMContentLoaded", watchExportActive, { once: true });
+	}
 
 	// Android can only show the launcher during a swipe if our callback is
 	// already disabled at gesture start. Watch navigation changes, not video

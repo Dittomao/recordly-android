@@ -47,6 +47,89 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
+ * Pure dimension check for segment joining. A `MediaMuxer` video track's
+ * width/height are fixed by the format it was created with, so a segment
+ * encoded at any other size must never contribute samples to the joined
+ * file — its SPS/PPS would contradict the track and corrupt the MP4.
+ * A non-positive expected size means "no lock recorded" and does not
+ * disqualify anything. Free of Android types for JVM tests.
+ */
+object SegmentCompatibility {
+
+    fun dimensionsMatch(
+        width: Int,
+        height: Int,
+        expectedWidth: Int,
+        expectedHeight: Int,
+    ): Boolean =
+        expectedWidth <= 0 || expectedHeight <= 0 ||
+            (width == expectedWidth && height == expectedHeight)
+}
+
+/**
+ * Orphaned per-take scratch (`files/capture-<nanoTime>/segment-*.mp4`).
+ *
+ * A process kill or OOM mid-take strands the whole directory. The sweep is
+ * deliberately conservative: it only ever deletes direct children of
+ * `filesDir` that (a) match the scratch naming, (b) are older than
+ * [MAX_ORPHAN_AGE_MS], and (c) are not the directory of the take currently
+ * recording. Finished takes live under `media/recordings/` and never match.
+ */
+object CaptureScratchCleanup {
+
+    const val MAX_ORPHAN_AGE_MS: Long = 2L * 60L * 60L * 1000L
+
+    fun isScratchDirName(name: String): Boolean =
+        name == "capture" || name.startsWith("capture-")
+
+    fun isOrphan(
+        dirName: String,
+        lastModifiedMs: Long,
+        nowMs: Long,
+        activeDirPath: String?,
+        candidatePath: String,
+        maxAgeMs: Long = MAX_ORPHAN_AGE_MS,
+    ): Boolean {
+        if (!isScratchDirName(dirName)) return false
+        if (activeDirPath != null && candidatePath == activeDirPath) return false
+        // Unknown age (0) is not evidence of an orphan; a future stamp is
+        // clock skew, not age.
+        if (lastModifiedMs <= 0L) return false
+        return nowMs - lastModifiedMs > maxAgeMs
+    }
+
+    /**
+     * Deletes every orphaned scratch directory directly under [filesDir] and
+     * returns those removed. Best-effort: listing or deletion failures are
+     * skipped so a sweep can never break capture startup.
+     */
+    fun sweep(
+        filesDir: File,
+        activeDir: File?,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = MAX_ORPHAN_AGE_MS,
+    ): List<File> {
+        val deleted = ArrayList<File>()
+        val children = runCatching { filesDir.listFiles() }.getOrNull() ?: return deleted
+        for (child in children) {
+            if (!child.isDirectory) continue
+            val orphan = isOrphan(
+                child.name,
+                child.lastModified(),
+                nowMs,
+                activeDir?.absolutePath,
+                child.absolutePath,
+                maxAgeMs,
+            )
+            if (orphan && runCatching { child.deleteRecursively() }.getOrDefault(false)) {
+                deleted.add(child)
+            }
+        }
+        return deleted
+    }
+}
+
+/**
  * Screen recording: MediaProjection → VirtualDisplay → MediaCodec(H.264) → MP4.
  *
  * Three Android rules shape this class, and each one costs a rewrite if broken:
@@ -61,6 +144,17 @@ import kotlin.math.roundToInt
  *     encoder: a MediaCodec cannot be restarted, and an encoder's timeline
  *     cannot skip a span. Each cycle is one "segment" — its own codec, surface
  *     and muxer — and the segments are joined on stop.
+ *
+ * Capture geometry is locked for the whole take (rule 4): the virtual
+ * display is created once at the encoded size and never resized, and every
+ * segment encodes at those dimensions, because a MediaMuxer track's
+ * dimensions cannot change mid-file. A mid-take rotation therefore cannot
+ * stretch or corrupt the track — SurfaceFlinger fits the rotated logical
+ * display into the fixed frame (letterboxed), and tap telemetry is fitted
+ * into the same locked frame ([CaptureGeometry] in TouchTelemetry.kt).
+ * Resizing the display or encoder at rotation would produce segments whose
+ * samples contradict the joined track, so resume and recovery always reuse
+ * the locked size.
  *
  * A segment is also the unit of timestamp bookkeeping. Every frame's
  * presentation time comes from the producer in the monotonic clock, and the
@@ -102,6 +196,10 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var stopping = false
 
+    // Raw display size and encoded size at take start. Locked for the whole
+    // take (see the class doc): resume/recovery never recompute them, so
+    // every segment — and the joined muxer track — shares these dimensions
+    // even if the device rotated while paused.
     private var width = 0
     private var height = 0
     private var encodeWidth = 0
@@ -159,6 +257,24 @@ class ScreenCaptureService : Service() {
         super.onCreate()
         instance = this
         createChannel()
+        // Orphaned scratch from a process kill / OOM mid-take (see
+        // CaptureScratchCleanup). Runs on the finalizer thread: sweeping
+        // deletes files, which does not belong on the main thread, and the
+        // age gate plus the active-dir skip make an early run harmless.
+        runCatching { finalizer.execute { sweepOrphanCaptureDirs() } }
+            .onFailure { Log.w(TAG, "orphan sweep dropped: finalizer shut down", it) }
+    }
+
+    private fun sweepOrphanCaptureDirs() {
+        if (recording || stopping) return
+        val deleted = CaptureScratchCleanup.sweep(filesDir, segmentDirOverride)
+        if (deleted.isNotEmpty()) {
+            Log.i(
+                TAG,
+                "swept ${deleted.size} orphan capture scratch dir(s): " +
+                    deleted.joinToString(", ") { it.name },
+            )
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -272,6 +388,10 @@ class ScreenCaptureService : Service() {
         val (resolvedWidth, resolvedHeight) = resolveSupportedEncodeSize(width, height)
         encodeWidth = resolvedWidth
         encodeHeight = resolvedHeight
+        // Locked from here on: the virtual display is created once at this
+        // size (API 34+ allows only one per projection) and never resized.
+        // A mid-take rotation is handled by fitting, never by resizing the
+        // display or encoder — see the class doc, rule 4.
 
         val display = try {
             obtained.createVirtualDisplay(
@@ -314,6 +434,10 @@ class ScreenCaptureService : Service() {
             return
         }
         tapFocusDisconnectsAtStart = tapStart?.disconnects ?: 0
+        // Lock telemetry to the take-started raw dims (their aspect is the
+        // encoded frame's aspect, alignment rounding aside). The telemetry
+        // process tracks the *current* rotated size separately and fits tap
+        // bounds into this locked frame — see CaptureGeometry.
         TelemetryClient.setScreenSize(width, height, this)
 
         // Only allocate scratch once the take can start. Keep unjoined
@@ -338,6 +462,9 @@ class ScreenCaptureService : Service() {
         val first = startSegment(pauseOffsetMs = 0L)
         if (first == null) {
             TelemetryClient.stopSession(this)
+            // The take never started; don't leave the just-created scratch
+            // directory (and any partial first segment) behind as debris.
+            cleanupSegments()
             teardown()
             CaptureSession.onCaptureFailed("Could not start the video encoder")
             stopSelf()
@@ -427,6 +554,23 @@ class ScreenCaptureService : Service() {
         if (!recording) return "No screen recording is active"
         if (stopping) return "Recording is stopping"
         if (!paused) return null
+        // A rotation while paused must not change the locked encode size:
+        // the new segment's samples have to fit the first segment's muxer
+        // track. SurfaceFlinger letterboxes the rotated display into the
+        // fixed frame and telemetry fits taps the same way, so only log it.
+        runCatching { displayMetrics() }.getOrNull()?.let { current ->
+            if (
+                CaptureGeometry.dimensionsSwapped(
+                    width, height, current.widthPixels, current.heightPixels,
+                )
+            ) {
+                Log.i(
+                    TAG,
+                    "display rotated while paused; keeping locked capture " +
+                        "geometry ${encodeWidth}x$encodeHeight",
+                )
+            }
+        }
         val offset = TelemetryClient.resumeClock(this)
         val segment = startSegment(offset)
         if (segment == null) {
@@ -510,6 +654,13 @@ class ScreenCaptureService : Service() {
                 cameraSidecarTarget.delete()
             }
         }
+        // Snapshot the stalled count before the join: a successful join
+        // clears the segment list, and a failed one leaves the scratch for
+        // cleanup below (kept only when a stalled segment may still hold
+        // frames worth diagnosing, matching joinSegments).
+        val stalledSegments = synchronized(segments) {
+            segments.count { it.sampleCount > 0 && it.finished.count != 0L }
+        }
         val written = try {
             joinSegments(target, usableSegments)
         } catch (error: Throwable) {
@@ -521,6 +672,11 @@ class ScreenCaptureService : Service() {
             target.delete()
             webcamTarget.delete()
             cameraSidecarTarget.delete()
+            // The join failed, so the scratch segments are unrecoverable in
+            // this process: delete them instead of orphaning capture-* dirs
+            // until the age-gated sweep (a stalled segment's files stay for
+            // diagnosis, under the same rule a successful join uses).
+            cleanupSegments(keepFiles = stalledSegments > 0)
             CameraBubble.stop()
             CaptureSession.onCaptureStopped(null)
             stopSelf()
@@ -678,7 +834,28 @@ class ScreenCaptureService : Service() {
             var lastVideoFlags = 0
             if (usable.first().firstVideoMonoUs < 0L) return false
             timelineBasePtsUs = usable.first().firstVideoMonoUs - usable.first().pauseOffsetMs * 1000L
+            val firstVideoSize = segmentVideoSize(usable.first().file)
             for ((segmentIndex, segment) in usable.withIndex()) {
+                // Belt and braces on top of usableScreenSegments: never feed
+                // samples encoded at a different size into a track declared
+                // at the first segment's size — that corrupts the MP4. All
+                // segments encode at the locked size, so this only fires if
+                // an encoder ever reported something else.
+                val size = segmentVideoSize(segment.file)
+                if (
+                    size != null && firstVideoSize != null &&
+                    !SegmentCompatibility.dimensionsMatch(
+                        size.first, size.second, firstVideoSize.first, firstVideoSize.second,
+                    )
+                ) {
+                    Log.w(
+                        TAG,
+                        "segment $segmentIndex is ${size.first}x${size.second}, first " +
+                            "segment is ${firstVideoSize.first}x${firstVideoSize.second}; " +
+                            "skipping its samples",
+                    )
+                    continue
+                }
                 val readers = ArrayList<EncodedTrack>()
                 try {
                     readers.add(EncodedTrack(
@@ -893,8 +1070,41 @@ class ScreenCaptureService : Service() {
      * frame of the overlay.
      */
     private fun usableScreenSegments(): List<Segment> = synchronized(segments) {
-        segments.filter { it.finished.count == 0L && it.sampleCount > 0 && it.firstVideoMonoUs >= 0L }
+        segments.filter { segment ->
+            if (
+                segment.finished.count != 0L || segment.sampleCount <= 0 ||
+                segment.firstVideoMonoUs < 0L
+            ) {
+                return@filter false
+            }
+            // A segment whose track is not the locked encode size cannot
+            // contribute to the joined file (see SegmentCompatibility) and
+            // must not shift the camera join's slot alignment either, so it
+            // is excluded here, where both joins share the snapshot.
+            val size = segmentVideoSize(segment.file)
+            if (size == null) {
+                Log.w(TAG, "segment ${segment.index} has no readable video track; excluding from join")
+                false
+            } else if (
+                !SegmentCompatibility.dimensionsMatch(size.first, size.second, encodeWidth, encodeHeight)
+            ) {
+                Log.w(
+                    TAG,
+                    "segment ${segment.index} is ${size.first}x${size.second}, not locked " +
+                        "${encodeWidth}x$encodeHeight; excluding from join",
+                )
+                false
+            } else {
+                true
+            }
+        }
     }
+
+    /** Encoded video size of [file]'s first video track, or null if unreadable. */
+    private fun segmentVideoSize(file: File): Pair<Int, Int>? = runCatching {
+        val format = trackFormat(file, "video/")
+        format.getInteger(MediaFormat.KEY_WIDTH) to format.getInteger(MediaFormat.KEY_HEIGHT)
+    }.getOrNull()
 
     /**
      * When the webcam track starts on the joined screen timeline, in ms, or `0`
@@ -947,7 +1157,45 @@ class ScreenCaptureService : Service() {
             }
             handle
         }
-        val usable = usableHandles.map { it.file }
+        // One joined file has one track size and one orientation hint. A
+        // part recorded after a mid-pause rotation carries a different hint
+        // (its raw frames turned with the device); muxing it under the first
+        // part's hint would play it sideways, so only parts matching the
+        // first usable part's size + hint are joined and the rest are
+        // dropped (logged). The extractor size is authoritative; the handle
+        // fields are the fallback. Dropping compresses the camera timeline
+        // exactly like the existing missing-part case above.
+        val reference = usableHandles.firstOrNull()
+        val compatibleHandles = if (reference == null) {
+            emptyList()
+        } else {
+            val referenceSize = segmentVideoSize(reference.file)
+            val referenceWidth = referenceSize?.first ?: reference.videoWidth
+            val referenceHeight = referenceSize?.second ?: reference.videoHeight
+            usableHandles.filter { handle ->
+                val size = segmentVideoSize(handle.file)
+                    ?: (handle.videoWidth to handle.videoHeight)
+                val compatible = CameraOrientation.compatibleForJoin(
+                    referenceHint = reference.orientationHint,
+                    referenceWidth = referenceWidth,
+                    referenceHeight = referenceHeight,
+                    otherHint = handle.orientationHint,
+                    otherWidth = size.first,
+                    otherHeight = size.second,
+                )
+                if (!compatible) {
+                    Log.w(
+                        TAG,
+                        "camera segment ${handle.file.name} is ${size.first}x${size.second} " +
+                            "hint=${handle.orientationHint}; first usable part is " +
+                            "${referenceWidth}x$referenceHeight hint=${reference.orientationHint}; " +
+                            "dropping it from the join",
+                    )
+                }
+                compatible
+            }
+        }
+        val usable = compatibleHandles.map { it.file }
         if (usable.isEmpty()) {
             Log.w(
                 TAG,
@@ -974,7 +1222,7 @@ class ScreenCaptureService : Service() {
             // MediaMuxer does not carry the input file's rotation metadata
             // through a re-mux; without this a pause/resume take played the
             // camera sideways even though each segment was written with 90.
-            muxer.setOrientationHint(usableHandles.first().orientationHint)
+            muxer.setOrientationHint(compatibleHandles.first().orientationHint)
             muxer.start()
             muxerStarted = true
             var offsetUs = 0L
@@ -1650,6 +1898,9 @@ class ScreenCaptureService : Service() {
     // Shared entry points
     // ------------------------------------------------------------------ //
 
+    // Written at take start (main thread), read by the finalizer thread's
+    // orphan sweep and by drain threads via segmentDir.
+    @Volatile
     private var segmentDirOverride: File? = null
 
     private val segmentDir: File

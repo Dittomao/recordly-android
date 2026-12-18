@@ -36,6 +36,54 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
+ * Pure camera-orientation math shared by the bubble and the segment join.
+ *
+ * The recorder receives raw sensor-landscape frames; the MP4 orientation
+ * hint is the only thing that tells a player how far the device was turned
+ * when those frames were shot. One joined file carries exactly one hint and
+ * one track size, so parts recorded at different turns (a rotation across
+ * pause/resume) cannot be merged under a single hint — the join checks
+ * compatibility with [compatibleForJoin] instead of silently playing a
+ * later part sideways. Deliberately free of Android types for JVM tests.
+ */
+object CameraOrientation {
+
+    fun normalizeDegrees(degrees: Int): Int = ((degrees % 360) + 360) % 360
+
+    /**
+     * Clockwise display turn for the recorder's orientation hint:
+     * front `(sensor + display + 180) % 360`, back `(sensor - display) % 360`.
+     * A 270° front sensor on a portrait display (0°) therefore writes 90.
+     */
+    fun uprightRotationDegrees(
+        sensorOrientation: Int,
+        displayRotationDegrees: Int,
+        isFrontCamera: Boolean,
+    ): Int {
+        val sensor = normalizeDegrees(sensorOrientation)
+        val display = normalizeDegrees(displayRotationDegrees)
+        return normalizeDegrees(if (isFrontCamera) sensor + display + 180 else sensor - display)
+    }
+
+    /**
+     * True when [other] can be muxed into [reference]'s track: same
+     * normalized hint and same size. A zero size means "unknown" (the
+     * extractor is authoritative at join time) and does not disqualify.
+     */
+    fun compatibleForJoin(
+        referenceHint: Int,
+        referenceWidth: Int,
+        referenceHeight: Int,
+        otherHint: Int,
+        otherWidth: Int,
+        otherHeight: Int,
+    ): Boolean =
+        normalizeDegrees(referenceHint) == normalizeDegrees(otherHint) &&
+            (referenceWidth <= 0 || otherWidth <= 0 || referenceWidth == otherWidth) &&
+            (referenceHeight <= 0 || otherHeight <= 0 || referenceHeight == otherHeight)
+}
+
+/**
  * Front-camera bubble: a shaped live preview shown while the recorder setup
  * is open, plus the separate camera track recorded alongside the screen.
  *
@@ -129,6 +177,13 @@ object CameraBubble {
         /** MP4 display turn the segment recorder wrote; the join re-applies it. */
         @Volatile
         var orientationHint = 0
+
+        /** Recorder stream size chosen for this segment (0 until started). */
+        @Volatile
+        var videoWidth = 0
+
+        @Volatile
+        var videoHeight = 0
 
         val stopped = CountDownLatch(1)
     }
@@ -586,12 +641,12 @@ object CameraBubble {
     private fun uprightRotationDegrees(displayRotation: Int): Int {
         val sensorOrientation =
             characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-        return if (isFrontCamera()) {
-            // 270 + 0 + 180 = 90 for the Nord 5's front camera in portrait.
-            (sensorOrientation + displayRotation + 180) % 360
-        } else {
-            (sensorOrientation - displayRotation + 360) % 360
-        }
+        // 270 + 0 + 180 = 90 for the Nord 5's front camera in portrait.
+        return CameraOrientation.uprightRotationDegrees(
+            sensorOrientation,
+            displayRotation,
+            isFrontCamera(),
+        )
     }
 
     /** Display turn in degrees; the bubble lives on the default display. */
@@ -885,6 +940,12 @@ object CameraBubble {
             // on the handle so a pause/resume join can rewrite it.
             val orientation = uprightRotationDegrees(app)
             handle.orientationHint = orientation
+            // Raw sensor-landscape size plus the hint above fully describe
+            // this segment. If the device rotated across a pause/resume the
+            // next segment's hint differs, and the service join drops it
+            // rather than muxing it under this segment's hint (sideways).
+            handle.videoWidth = size.width
+            handle.videoHeight = size.height
             val created: MediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(app)
             } else {

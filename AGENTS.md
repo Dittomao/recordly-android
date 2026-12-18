@@ -351,6 +351,14 @@ The reference measurements and the verified outputs are in
   treats an explicit JSON-null `webcamPath` as absent and restores a real
   track after the recorder's camera-less echo.
 
+## Reliability handoff (2026-12-18)
+
+Read android/README.md for storage mirroring, native fallback stop recovery,
+rotation mapping, scratch cleanup and export protection. The tour supports
+deferred setup. Library deletion is permanent. Keep the progress card Back
+confirmation and the hidden Android cursor switch. Live rotation and fallback
+stop handoff still need dedicated device checks.
+
 ## Open work and known limits
 
 - **The in-take HUD is visible in full-display recordings.** During the
@@ -411,13 +419,9 @@ The reference measurements and the verified outputs are in
 - Imported clips have no Recordly telemetry, so zooms must be added manually.
 - Compatible clip appends copy samples. Mixed formats use Media3 at the base
   clip's display size; unsupported hardware codecs or sizes return an error.
-- `recordings/.recordly-media/` scratch files and imported wallpapers are never
-  swept.
 - The build forces development flags (`vite.android.config.mjs`); replace them
   with a local permission gate before release.
 - Model downloads, cloud, and auto-updates are intentionally absent.
-- The Cursor settings panel still exposes a "show cursor" switch; the next
-  save/reload coerces it off.
 - Emulator ANRs during verification coincided with host memory pressure.
 
 ## Evidence

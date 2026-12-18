@@ -26,9 +26,8 @@ The Android build runs the upstream Recordly renderer from
   dots use synchronized opacity keyframes at the 30 fps reference cadence,
   the clock updates on second boundaries, and setup status polling stops
   while the timer is shown.
-- TapSwoop first-run tour: four Android pages, mandatory Tap focus,
-  microphone and screen-sharing setup with Explore/Start locked until complete,
-  no Skip, live state, theme and reduced-motion support, and replay from Settings
+- TapSwoop first-run tour with optional sign-in, deferred permission setup,
+  live state, theme and reduced-motion support, and replay from Settings
 - Android-only app display name, without changing desktop releases
 - Live Tap focus connection state in Home, the floating recorder, onboarding
   and Settings (reports `enabled`/`connected`, with one-tap Fix/Turn on)

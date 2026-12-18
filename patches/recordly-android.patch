@@ -18662,11 +18662,148 @@ index f3575278..b4c1b87c 100644
  				<RawPreview entry={rawPreview} onClose={() => setRawPreview(null)} />
  			</main>
  		</>
+diff --git a/src/components/video-editor/dashboard/DashboardLibraryActions.test.ts b/src/components/video-editor/dashboard/DashboardLibraryActions.test.ts
+new file mode 100644
+index 00000000..c6991145
+--- /dev/null
++++ b/src/components/video-editor/dashboard/DashboardLibraryActions.test.ts
+@@ -0,0 +1,55 @@
++import { describe, expect, it } from "vitest";
++import { resolveDeleteConfirmationCopy } from "./DashboardLibraryActions";
++
++const t = (
++	key: string,
++	fallback?: string,
++	vars?: Record<string, string | number>,
++) =>
++	fallback
++		? fallback.replace(
++				"{{count}}",
++				vars?.count === undefined ? "" : String(vars.count),
++			)
++		: key;
++
++describe("resolveDeleteConfirmationCopy", () => {
++	it.each([false, true])(
++		"uses permanent-delete copy on a touch host (isRaw=%s)",
++		(isRaw) => {
++			const copy = resolveDeleteConfirmationCopy(t, {
++				touchHost: true,
++				isRaw,
++				countLabel: "2",
++			});
++			expect(copy.prompt).toBe("Delete 2 selected items permanently?");
++			expect(copy.help).toBe(
++				"Delete permanently? Removes the project and recording files from this device. Cannot be undone.",
++			);
++			expect(copy.confirmLabel).toBe("Delete permanently");
++			expect(copy.busyLabel).toBe("Deleting permanently…");
++			expect(Object.values(copy).join(" ")).not.toContain("Trash");
++			expect(Object.values(copy).join(" ")).not.toContain("restore");
++		},
++	);
++
++	it("keeps the desktop Move to Trash copy off touch hosts", () => {
++		const projects = resolveDeleteConfirmationCopy(t, {
++			touchHost: false,
++			isRaw: false,
++			countLabel: "3",
++		});
++		expect(projects.prompt).toBe("Move 3 selected items to Trash?");
++		expect(projects.help).toContain("move to Trash");
++		expect(projects.confirmLabel).toBe("Move to Trash");
++		expect(projects.busyLabel).toBe("Moving to Trash…");
++
++		const raw = resolveDeleteConfirmationCopy(t, {
++			touchHost: false,
++			isRaw: true,
++			countLabel: "1",
++		});
++		expect(raw.help).toBe("ui.confirmDeleteSourceFiles");
++		expect(raw.confirmLabel).toBe("Move to Trash");
++	});
++});
 diff --git a/src/components/video-editor/dashboard/DashboardLibraryActions.tsx b/src/components/video-editor/dashboard/DashboardLibraryActions.tsx
-index dd98b4c7..d57b51aa 100644
+index dd98b4c7..17a2fac7 100644
 --- a/src/components/video-editor/dashboard/DashboardLibraryActions.tsx
 +++ b/src/components/video-editor/dashboard/DashboardLibraryActions.tsx
-@@ -37,10 +37,10 @@ export function DashboardLibraryActions({
+@@ -3,8 +3,63 @@ import { Button } from "@/components/ui/button";
+ import { useI18n } from "@/contexts/I18nContext";
+ import type { DashboardModel } from "./useDashboardModel";
+ import type { ProjectLibraryEntry } from "../ProjectBrowserDialog";
++import { isTouchHost } from "../touchZoomPolicy";
+ import { LibraryCleanupDialog } from "./LibraryCleanupDialog";
+ 
++type Translate = (
++	key: string,
++	fallback?: string,
++	vars?: Record<string, string | number>,
++) => string;
++
++/**
++ * Android `trashRecordingSources` / `deleteProject` permanently delete files
++ * from app storage — there is no OS Recycle Bin to restore them from. A touch
++ * host therefore gets explicit permanent-delete copy instead of the desktop
++ * "Move to Trash" wording.
++ */
++export function resolveDeleteConfirmationCopy(
++	t: Translate,
++	{
++		touchHost,
++		isRaw,
++		countLabel,
++	}: {
++		touchHost: boolean;
++		isRaw: boolean;
++		countLabel: string;
++	},
++) {
++	if (touchHost) {
++		return {
++			prompt: t(
++				"ui.cleanup.deletePermanentlyPrompt",
++				"Delete {{count}} selected items permanently?",
++				{ count: countLabel },
++			),
++			help: t(
++				"ui.cleanup.deletePermanentlyHelp",
++				"Delete permanently? Removes the project and recording files from this device. Cannot be undone.",
++			),
++			confirmLabel: t("ui.cleanup.deletePermanently", "Delete permanently"),
++			busyLabel: t("ui.cleanup.deletingPermanently", "Deleting permanently…"),
++		};
++	}
++	return {
++		prompt: t("ui.cleanup.deleteCount", "Move {{count}} selected items to Trash?", {
++			count: countLabel,
++		}),
++		help: isRaw
++			? t("ui.confirmDeleteSourceFiles")
++			: t(
++					"ui.cleanup.deleteMediaHelp",
++					"Selected projects and unused managed source recordings move to Trash. Associated cloud videos are deleted permanently unless another saved project uses the same link.",
++				),
++		confirmLabel: t("ui.cleanup.trash", "Move to Trash"),
++		busyLabel: t("ui.cleanup.deleting", "Moving to Trash…"),
++	};
++}
++
+ export function DashboardLibraryActions({
+ 	model,
+ 	projects,
+@@ -14,6 +69,11 @@ export function DashboardLibraryActions({
+ }) {
+ 	const { t, locale } = useI18n();
+ 	const { pendingDelete, isRaw, busy } = model;
++	const deleteCopy = resolveDeleteConfirmationCopy(t, {
++		touchHost: isTouchHost(),
++		isRaw,
++		countLabel: new Intl.NumberFormat(locale).format(pendingDelete.length),
++	});
+ 	return (
+ 		<>
+ 			{model.cleanupOpen && (
+@@ -37,35 +97,18 @@ export function DashboardLibraryActions({
  					if (!open && !busy) model.setPendingDelete([]);
  				}}
  			>
@@ -18679,6 +18816,44 @@ index dd98b4c7..d57b51aa 100644
  							<Modal.Header>
  								<Modal.Heading>
  									{t("ui.cleanup.reviewTitle", "Review deletion")}
+ 								</Modal.Heading>
+ 							</Modal.Header>
+ 							<Modal.Body className="space-y-3">
+-								<p className="text-sm">
+-									{t(
+-										"ui.cleanup.deleteCount",
+-										"Move {{count}} selected items to Trash?",
+-										{
+-											count: new Intl.NumberFormat(locale).format(
+-												pendingDelete.length,
+-											),
+-										},
+-									)}
+-								</p>
+-								<p className="text-sm text-muted-foreground">
+-									{isRaw
+-										? t("ui.confirmDeleteSourceFiles")
+-										: t(
+-												"ui.cleanup.deleteMediaHelp",
+-												"Selected projects and unused managed source recordings move to Trash. Associated cloud videos are deleted permanently unless another saved project uses the same link.",
+-											)}
+-								</p>
++								<p className="text-sm">{deleteCopy.prompt}</p>
++								<p className="text-sm text-muted-foreground">{deleteCopy.help}</p>
+ 								{!isRaw && (
+ 									<>
+ 										<p className="text-sm text-muted-foreground">
+@@ -106,9 +149,7 @@ export function DashboardLibraryActions({
+ 									disabled={busy || !pendingDelete.length}
+ 									onClick={() => void model.confirmDelete()}
+ 								>
+-									{busy
+-										? t("ui.cleanup.deleting", "Moving to Trash…")
+-										: t("ui.cleanup.trash", "Move to Trash")}
++									{busy ? deleteCopy.busyLabel : deleteCopy.confirmLabel}
+ 								</Button>
+ 							</Modal.Footer>
+ 						</Modal.Dialog>
 diff --git a/src/components/video-editor/dashboard/DashboardSettings.css b/src/components/video-editor/dashboard/DashboardSettings.css
 index b8bcaa7c..98c9f70a 100644
 --- a/src/components/video-editor/dashboard/DashboardSettings.css
@@ -19968,11 +20143,137 @@ index dfdb8ee8..a68fe6bf 100644
  				diagnostics.progress(progress);
  				recordSmokeProgress(progress);
  				setExportProgress(progress);
+diff --git a/src/components/video-editor/export/useExportDialogActions.history.test.ts b/src/components/video-editor/export/useExportDialogActions.history.test.ts
+index c7cdf1d7..71248e92 100644
+--- a/src/components/video-editor/export/useExportDialogActions.history.test.ts
++++ b/src/components/video-editor/export/useExportDialogActions.history.test.ts
+@@ -6,7 +6,7 @@ vi.mock("@/components/ui/toast", () => ({
+ 	toast: { info: vi.fn(), error: vi.fn(), warning: vi.fn() },
+ }));
+ vi.mock("@/lib/feedback/exportDiagnostics", () => ({ recordExportDiagnostic: vi.fn() }));
+-import { useExportDialogActions } from "./useExportDialogActions";
++import { notifyNativeExportActive, useExportDialogActions } from "./useExportDialogActions";
+ import { toast } from "@/components/ui/toast";
+ function setup(finalize: () => Promise<unknown>, fileName = "fake.mp4") {
+ 	const original = { projectId: "original", sourcePath: "/r/original.mp4" };
+@@ -118,3 +118,90 @@ it.each(
+ 		expect(toast.warning).not.toHaveBeenCalled();
+ 	}
+ });
++
++it("notifyNativeExportActive forwards to the Android host when present", () => {
++	const setExportActive = vi.fn();
++	vi.stubGlobal("window", { __recordlyHost: { setExportActive } });
++	notifyNativeExportActive(true);
++	notifyNativeExportActive(false);
++	expect(setExportActive.mock.calls).toEqual([[true], [false]]);
++});
++
++it("notifyNativeExportActive is a no-op without a host and swallows host errors", () => {
++	vi.stubGlobal("window", {});
++	expect(() => notifyNativeExportActive(true)).not.toThrow();
++	vi.stubGlobal("window", {
++		__recordlyHost: {
++			setExportActive: () => {
++				throw new Error("host gone");
++			},
++		},
++	});
++	expect(() => notifyNativeExportActive(true)).not.toThrow();
++});
++
++it("confirmed cancel releases native export protection", () => {
++	const setExportActive = vi.fn();
++	vi.stubGlobal("window", { __recordlyHost: { setExportActive } });
++	const cancel = vi.fn();
++	const session = {
++		isExporting: true,
++		cancelledExportRunIdRef: { current: null as number | null },
++		exportRunIdRef: { current: 7 },
++		exporterRef: { current: { cancel } },
++		clearPendingExportSave: vi.fn(),
++		setShowExportDropdown: vi.fn(),
++		setIsExporting: vi.fn(),
++		setIsOptimizingGif: vi.fn(),
++		setExportProgress: vi.fn(),
++		setExportError: vi.fn(),
++		setExportedFilePath: vi.fn(),
++	};
++	const actions = useExportDialogActions({
++		session,
++	} as unknown as Parameters<typeof useExportDialogActions>[0]);
++	actions.handleCancelExport();
++	expect(cancel).toHaveBeenCalledTimes(1);
++	expect(session.cancelledExportRunIdRef.current).toBe(7);
++	expect(setExportActive.mock.calls).toEqual([[false]]);
++});
++
++it("starting an export holds then releases native export protection", async () => {
++	const setExportActive = vi.fn();
++	vi.stubGlobal("window", { __recordlyHost: { setExportActive } });
++	const handleExport = vi.fn(async () => "/out/take.mp4");
++	const session = {
++		setExportError: vi.fn(),
++		setExportedFilePath: vi.fn(),
++		setShowExportDropdown: vi.fn(),
++	};
++	const settings = {
++		exportFormat: "mp4",
++		includeCaptionSidecar: false,
++		exportEncodingMode: undefined,
++		exportQuality: undefined,
++		mp4FrameRate: undefined,
++		exportBackendPreference: undefined,
++		exportPipelineModel: undefined,
++		gifFrameRate: undefined,
++		gifLoop: undefined,
++		gifOptimizeSize: false,
++		gifSizePreset: undefined,
++	};
++	const actions = useExportDialogActions({
++		videoPath: "/recording.mp4",
++		videoPlaybackRef: {
++			current: { video: { videoWidth: 1280, videoHeight: 720 } },
++		},
++		hasCaptionsForSidecar: false,
++		settings,
++		session,
++		handleExport,
++		recordSuccessfulExport: vi.fn(),
++	} as unknown as Parameters<typeof useExportDialogActions>[0]);
++	actions.handleStartExportFromDropdown();
++	expect(handleExport).toHaveBeenCalledTimes(1);
++	expect(setExportActive.mock.calls).toEqual([[true]]);
++	await new Promise((resolve) => setTimeout(resolve, 0));
++	expect(setExportActive.mock.calls).toEqual([[true], [false]]);
++});
 diff --git a/src/components/video-editor/export/useExportDialogActions.ts b/src/components/video-editor/export/useExportDialogActions.ts
-index b1fea567..ec67576e 100644
+index b1fea567..bfcbaca4 100644
 --- a/src/components/video-editor/export/useExportDialogActions.ts
 +++ b/src/components/video-editor/export/useExportDialogActions.ts
-@@ -49,13 +49,9 @@ export function useExportDialogActions({
+@@ -15,6 +15,21 @@ import { showCaptionSidecarWarning } from "./exportRunnerSupport";
+ type ExportSession = ReturnType<typeof useExportSession>;
+ type ExportSettingsState = ReturnType<typeof useExportSettings>;
+ 
++/** Best-effort native foreground protection for exports that never stream through the bridge (GIF, share). */
++export function notifyNativeExportActive(active: boolean) {
++	try {
++		if (typeof window === "undefined") return;
++		const host = (
++			window as unknown as {
++				__recordlyHost?: { setExportActive?: (active: boolean) => void };
++			}
++		).__recordlyHost;
++		host?.setExportActive?.(active);
++	} catch {
++		// Hosts without export protection must not fail the export itself.
++	}
++}
++
+ type UseExportDialogActionsInput = {
+ 	videoPath: string | null;
+ 	videoPlaybackRef: RefObject<VideoPlaybackRef | null>;
+@@ -49,13 +64,9 @@ export function useExportDialogActions({
  		}
  
  		if (session.hasPendingExportSave) {
@@ -19988,7 +20289,38 @@ index b1fea567..ec67576e 100644
  			return;
  		}
  		session.setShowExportDropdown(true);
-@@ -138,11 +134,15 @@ export function useExportDialogActions({
+@@ -111,14 +122,24 @@ export function useExportDialogActions({
+ 		session.setExportError(null);
+ 		session.setExportedFilePath(undefined);
+ 		session.setShowExportDropdown(false);
+-		void handleExport(resolvedSettings, { destination: "download" });
++		notifyNativeExportActive(true);
++		void handleExport(resolvedSettings, { destination: "download" }).finally(() =>
++			notifyNativeExportActive(false),
++		);
+ 	}, [resolveCurrentSettings, session, handleExport]);
+ 
+ 	const prepareExportForShare = useCallback(async () => {
+ 		const resolvedSettings = resolveCurrentSettings("mp4");
+ 		if (!resolvedSettings) return undefined;
+ 		session.setExportError(null);
+-		return handleExport(resolveShareExportSettings(resolvedSettings), { destination: "share" });
++		notifyNativeExportActive(true);
++		try {
++			return await handleExport(resolveShareExportSettings(resolvedSettings), {
++				destination: "share",
++			});
++		} finally {
++			notifyNativeExportActive(false);
++		}
+ 	}, [resolveCurrentSettings, session, handleExport]);
+ 
+ 	const handleCancelExport = useCallback(() => {
+@@ -135,14 +156,19 @@ export function useExportDialogActions({
+ 		session.setExportProgress(null);
+ 		session.setExportError(null);
+ 		session.setExportedFilePath(undefined);
++		notifyNativeExportActive(false);
  	}, [session]);
  
  	const handleExportDropdownClose = useCallback(() => {
@@ -23021,19 +23353,230 @@ index a573cd7f..a1ac2200 100644
  	color: var(--foreground);
  	box-shadow: 0 8px 28px rgb(0 0 0 / 16%);
  	overflow: visible;
+diff --git a/src/components/video-editor/layout/EditorExportCard.test.tsx b/src/components/video-editor/layout/EditorExportCard.test.tsx
+new file mode 100644
+index 00000000..c62b1710
+--- /dev/null
++++ b/src/components/video-editor/layout/EditorExportCard.test.tsx
+@@ -0,0 +1,137 @@
++import type { ReactNode } from "react";
++import { renderToStaticMarkup } from "react-dom/server";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("react-dom", () => ({
++	createPortal: (children: ReactNode) => children,
++}));
++vi.mock("@/components/feedback/ExportErrorReportButton", () => ({
++	ExportErrorReportButton: () => null,
++}));
++vi.mock("@/components/ui/button", () => ({
++	Button: (props: Record<string, unknown>) => {
++		const { children, variant, size, ...rest } = props;
++		void variant;
++		void size;
++		return <button {...rest}>{children as ReactNode}</button>;
++	},
++}));
++vi.mock("@/components/ui/toast", () => ({
++	toast: { success: vi.fn(), error: vi.fn() },
++}));
++vi.mock("../export/ExportProgressIndicator", () => ({
++	ExportProgressIndicator: ({ label, phase }: { label: string; phase?: string }) => (
++		<p>
++			{label}
++			{phase}
++		</p>
++	),
++}));
++vi.mock("../GifOptimizationResult", () => ({
++	GifOptimizationResult: () => null,
++}));
++
++import {
++	EditorExportCard,
++	ExportCancelConfirmDialog,
++	resolveExportCloseAction,
++} from "./EditorExportCard";
++
++type CardProps = Parameters<typeof EditorExportCard>[0];
++
++function cardProps(sessionOverrides: Record<string, unknown> = {}): CardProps {
++	return {
++		t: ((_key: string, fallback?: string) => fallback ?? _key) as CardProps["t"],
++		session: {
++			isExporting: true,
++			isOptimizingGif: false,
++			exportError: null,
++			exportedFilePath: undefined,
++			hasPendingExportSave: false,
++			gifOptimization: null,
++			suggestedFileName: "take.mp4",
++			...sessionOverrides,
++		},
++		status: {
++			exportDisplayProgress: 42,
++			exportPhaseLabel: "Rendering",
++			exportHeadlines: [],
++		},
++		format: "mp4",
++		projectTitle: "Take",
++		onCancel: vi.fn(),
++		onDismiss: vi.fn(),
++		onRetrySave: vi.fn(),
++		onRevealFile: vi.fn(),
++	} as unknown as CardProps;
++}
++
++beforeEach(() => {
++	// ExportActivityCard evaluates document.body for its portal; the portal
++	// itself is mocked above, so an empty body stand-in is enough.
++	vi.stubGlobal("document", { body: {} });
++});
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++	vi.clearAllMocks();
++});
++
++describe("EditorExportCard touch export guidance", () => {
++	it("marks the card active and shows keep-open guidance on a touch host", () => {
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		const html = renderToStaticMarkup(<EditorExportCard {...cardProps()} />);
++		expect(html).toContain('data-export-active="true"');
++		expect(html).toContain("Keep TapSwoop open until export finishes.");
++		expect(html).toContain('aria-label="Cancel"');
++	});
++
++	it("omits keep-open guidance off touch hosts but still marks the card", () => {
++		vi.stubGlobal("window", {});
++		const html = renderToStaticMarkup(<EditorExportCard {...cardProps()} />);
++		expect(html).toContain('data-export-active="true"');
++		expect(html).not.toContain("Keep TapSwoop open until export finishes.");
++	});
++
++	it("removes the active marker once exporting ends", () => {
++		vi.stubGlobal("window", { __recordlyHost: {} });
++		const html = renderToStaticMarkup(
++			<EditorExportCard
++				{...cardProps({ isExporting: false, exportedFilePath: "/out/take.mp4" })}
++			/>,
++		);
++		expect(html).not.toContain("data-export-active");
++		expect(html).not.toContain("Keep TapSwoop open until export finishes.");
++		expect(html).toContain("Export complete");
++	});
++});
++
++describe("resolveExportCloseAction", () => {
++	it("confirms cancellation only for touch exports", () => {
++		expect(resolveExportCloseAction(true, true)).toBe("confirm-cancel");
++		expect(resolveExportCloseAction(true, false)).toBe("cancel");
++		expect(resolveExportCloseAction(false, true)).toBe("dismiss");
++		expect(resolveExportCloseAction(false, false)).toBe("dismiss");
++	});
++});
++
++describe("ExportCancelConfirmDialog", () => {
++	it("renders an alertdialog whose keep action is the Android Back close target", () => {
++		const onKeep = vi.fn();
++		const onStop = vi.fn();
++		const html = renderToStaticMarkup(
++			<ExportCancelConfirmDialog
++				message="Stop export? Export progress will be lost."
++				keepLabel="Keep exporting"
++				stopLabel="Stop export"
++				onKeep={onKeep}
++				onStop={onStop}
++			/>,
++		);
++		expect(html).toContain('role="alertdialog"');
++		expect(html).toContain("Stop export? Export progress will be lost.");
++		expect(html).toContain("Keep exporting");
++		expect(html).toContain("Stop export");
++		expect(html).toContain("data-cut-close");
++	});
++});
 diff --git a/src/components/video-editor/layout/EditorExportCard.tsx b/src/components/video-editor/layout/EditorExportCard.tsx
-index fe1facbc..9afba249 100644
+index fe1facbc..9dec825c 100644
 --- a/src/components/video-editor/layout/EditorExportCard.tsx
 +++ b/src/components/video-editor/layout/EditorExportCard.tsx
-@@ -12,6 +12,7 @@ import { GifOptimizationResult } from "../GifOptimizationResult";
+@@ -1,3 +1,5 @@
++import { useEffect, useState } from "react";
++import { createPortal } from "react-dom";
+ import { ExportErrorReportButton } from "@/components/feedback/ExportErrorReportButton";
+ import { Button } from "@/components/ui/button";
+ import { toast } from "@/components/ui/toast";
+@@ -6,12 +8,69 @@ import { copyTextToClipboard } from "@/lib/clipboard";
+ import type { ExportFormat } from "@/lib/exporter";
+ import { ExportProgressIndicator } from "../export/ExportProgressIndicator";
+ import { getExportFileName } from "../export/exportFileName";
++import { notifyNativeExportActive } from "../export/useExportDialogActions";
+ import type { useExportSession } from "../export/useExportSession";
+ import type { useExportStatusViewModel } from "../export/useExportStatusViewModel";
+ import { GifOptimizationResult } from "../GifOptimizationResult";
++import { isTouchHost } from "../touchZoomPolicy";
  import { ExportActivityCard } from "./ExportActivityCard";
  
++export type ExportCloseAction = "confirm-cancel" | "cancel" | "dismiss";
++
++/** On touch hosts an active export needs an explicit stop confirmation; elsewhere cancel stays immediate. */
++export function resolveExportCloseAction(
++	isExporting: boolean,
++	touchHost: boolean,
++): ExportCloseAction {
++	if (!isExporting) return "dismiss";
++	return touchHost ? "confirm-cancel" : "cancel";
++}
++
++export function ExportCancelConfirmDialog({
++	message,
++	keepLabel,
++	stopLabel,
++	onKeep,
++	onStop,
++}: {
++	message: string;
++	keepLabel: string;
++	stopLabel: string;
++	onKeep: () => void;
++	onStop: () => void;
++}) {
++	const dialog = (
++		<div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
++			<div className="absolute inset-0 bg-black/50" aria-hidden="true" onClick={onKeep} />
++			<div
++				role="alertdialog"
++				aria-modal="true"
++				aria-label={message}
++				className="relative w-full max-w-sm space-y-4 rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-xl"
++				onKeyDown={(event) => {
++					if (event.key === "Escape") {
++						event.preventDefault();
++						onKeep();
++					}
++				}}
++			>
++				<p className="text-sm text-muted-foreground">{message}</p>
++				<div className="flex flex-wrap justify-end gap-2">
++					<Button type="button" variant="outline" data-cut-close onClick={onKeep}>
++						{keepLabel}
++					</Button>
++					<Button type="button" variant="destructive" onClick={onStop}>
++						{stopLabel}
++					</Button>
++				</div>
++			</div>
++		</div>
++	);
++	return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
++}
++
  type Props = {
 +	cutRoom?: boolean;
  	t: ReturnType<typeof useI18n>["t"];
  	session: ReturnType<typeof useExportSession>;
  	status: ReturnType<typeof useExportStatusViewModel>;
-@@ -25,6 +26,7 @@ type Props = {
+@@ -25,6 +84,7 @@ type Props = {
  };
  
  export function EditorExportCard({
@@ -23041,15 +23584,108 @@ index fe1facbc..9afba249 100644
  	t,
  	session,
  	status,
-@@ -59,6 +61,7 @@ export function EditorExportCard({
- 			closeLabel={closeLabel}
- 			onClose={isExporting ? onCancel : onDismiss}
- 			autoDismiss={!isExporting && !exportError && Boolean(exportedFilePath)}
-+			cutRoom={cutRoom}
- 		>
- 			{isExporting ? (
- 				<ExportProgressIndicator
-@@ -129,7 +132,7 @@ export function EditorExportCard({
+@@ -36,9 +96,42 @@ export function EditorExportCard({
+ 	onRetrySave,
+ 	onRevealFile,
+ }: Props) {
+-	const { isExporting, exportError, exportedFilePath, hasPendingExportSave, gifOptimization } =
+-		session;
++	const {
++		isExporting,
++		isOptimizingGif,
++		exportError,
++		exportedFilePath,
++		hasPendingExportSave,
++		gifOptimization,
++	} = session;
+ 	const { exportDisplayProgress, exportPhaseLabel, exportHeadlines } = status;
++	const touchHost = isTouchHost();
++	const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
++	const exportActiveForHost = isExporting || isOptimizingGif;
++	useEffect(() => {
++		if (!isTouchHost()) return;
++		notifyNativeExportActive(exportActiveForHost);
++		return () => {
++			if (exportActiveForHost) notifyNativeExportActive(false);
++		};
++	}, [exportActiveForHost]);
++	useEffect(() => {
++		if (!isExporting) setCancelConfirmOpen(false);
++	}, [isExporting]);
++	const handleCloseRequest = () => {
++		const action = resolveExportCloseAction(isExporting, isTouchHost());
++		if (action === "confirm-cancel") {
++			setCancelConfirmOpen(true);
++		} else if (action === "cancel") {
++			onCancel();
++		} else {
++			onDismiss();
++		}
++	};
++	const handleStopExport = () => {
++		setCancelConfirmOpen(false);
++		onCancel();
++	};
+ 	const label = t("editor.exportStatus.exporting", "Exporting");
+ 	const closeLabel = isExporting
+ 		? t("common.actions.cancel", "Cancel")
+@@ -50,24 +143,37 @@ export function EditorExportCard({
+ 	const titleSuffix = fileName.match(/(?: \d+)?\.(?:mp4|gif)$/i)?.[0];
+ 
+ 	return (
+-		<ExportActivityCard
+-			label={t("settings.export.title", "Export")}
+-			title={fileName}
+-			titleSuffix={titleSuffix}
+-			format={format}
+-			thumbnail={thumbnail}
+-			closeLabel={closeLabel}
+-			onClose={isExporting ? onCancel : onDismiss}
+-			autoDismiss={!isExporting && !exportError && Boolean(exportedFilePath)}
+-		>
+-			{isExporting ? (
+-				<ExportProgressIndicator
+-					label={label}
+-					phase={exportPhaseLabel}
+-					headlines={exportHeadlines}
+-					value={exportDisplayProgress}
+-				/>
+-			) : exportError ? (
++		<>
++			<ExportActivityCard
++				label={t("settings.export.title", "Export")}
++				title={fileName}
++				titleSuffix={titleSuffix}
++				format={format}
++				thumbnail={thumbnail}
++				closeLabel={closeLabel}
++				onClose={handleCloseRequest}
++				autoDismiss={!isExporting && !exportError && Boolean(exportedFilePath)}
++				cutRoom={cutRoom}
++				exportActive={isExporting}
++			>
++				{isExporting ? (
++					<>
++						<ExportProgressIndicator
++							label={label}
++							phase={exportPhaseLabel}
++							headlines={exportHeadlines}
++							value={exportDisplayProgress}
++						/>
++						{touchHost && (
++							<p className="text-xs text-muted-foreground">
++								{t(
++									"editor.exportStatus.keepOpen",
++									"Keep TapSwoop open until export finishes.",
++								)}
++							</p>
++						)}
++					</>
++				) : exportError ? (
+ 				<>
+ 					<p role="status" className="text-xs font-medium text-danger">
+ 						{t("editor.exportStatus.issue", "Export issue")}
+@@ -129,10 +235,23 @@ export function EditorExportCard({
  						className="self-start p-0"
  						onClick={onRevealFile}
  					>
@@ -23057,7 +23693,24 @@ index fe1facbc..9afba249 100644
 +						{cutRoom ? t("editor.actions.openExport", "Open export") : t("editor.actions.showInFolder", "Show In Folder")}
  					</Button>
  				</>
++				)}
++			</ExportActivityCard>
++			{cancelConfirmOpen && isExporting && (
++				<ExportCancelConfirmDialog
++					message={t(
++						"editor.exportStatus.stopExportMessage",
++						"Stop export? Export progress will be lost.",
++					)}
++					keepLabel={t("editor.exportStatus.keepExporting", "Keep exporting")}
++					stopLabel={t("editor.exportStatus.stopExport", "Stop export")}
++					onKeep={() => setCancelConfirmOpen(false)}
++					onStop={handleStopExport}
++				/>
  			)}
+-		</ExportActivityCard>
++		</>
+ 	);
+ }
 diff --git a/src/components/video-editor/layout/EditorExportMenu.css b/src/components/video-editor/layout/EditorExportMenu.css
 index 16d07366..feb27fef 100644
 --- a/src/components/video-editor/layout/EditorExportMenu.css
@@ -24228,31 +24881,34 @@ index d3d63fd5..bcb8bb3b 100644
  			autoCaptions={timeline.autoCaptions}
  			autoCaptionSettings={timeline.autoCaptionSettings}
 diff --git a/src/components/video-editor/layout/ExportActivityCard.tsx b/src/components/video-editor/layout/ExportActivityCard.tsx
-index 7b36bd31..b03667cc 100644
+index 7b36bd31..e178ff05 100644
 --- a/src/components/video-editor/layout/ExportActivityCard.tsx
 +++ b/src/components/video-editor/layout/ExportActivityCard.tsx
-@@ -15,6 +15,7 @@ type Props = {
+@@ -15,6 +15,8 @@ type Props = {
  	closeLabel: string;
  	onClose: () => void;
  	autoDismiss?: boolean;
 +	cutRoom?: boolean;
++	exportActive?: boolean;
  	children: ReactNode;
  };
  
-@@ -27,6 +28,7 @@ export function ExportActivityCard({
+@@ -27,6 +29,8 @@ export function ExportActivityCard({
  	closeLabel,
  	onClose,
  	autoDismiss,
 +	cutRoom,
++	exportActive,
  	children,
  }: Props) {
  	const [hovered, setHovered] = useState(false);
-@@ -40,7 +42,7 @@ export function ExportActivityCard({
+@@ -40,7 +44,8 @@ export function ExportActivityCard({
  
  	return createPortal(
  		<Card
 -			className="editor-export-card"
 +			className={`editor-export-card${cutRoom ? " cut-room cut-export-card" : ""}`}
++			data-export-active={exportActive ? "true" : undefined}
  			role="region"
  			aria-label={label}
  			onMouseEnter={() => setHovered(true)}
@@ -24459,10 +25115,10 @@ index 506e2b03..3d97011c 100644
  				? (smokeExportConfig.backendPreference ??
 diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.css b/src/components/video-editor/onboarding/TapSwoopOnboarding.css
 new file mode 100644
-index 00000000..c4e9fddd
+index 00000000..16bd3b03
 --- /dev/null
 +++ b/src/components/video-editor/onboarding/TapSwoopOnboarding.css
-@@ -0,0 +1,1172 @@
+@@ -0,0 +1,1207 @@
 +/*
 + * TapSwoop first-run tour.
 + *
@@ -25635,12 +26291,47 @@ index 00000000..c4e9fddd
 +	white-space: nowrap;
 +}
 +.cut-demo-account-button img { width: 12px; height: 12px; }
++
++/* Escape hatches: signing in and finishing setup stay the primary path,
++ * but neither may trap the user (offline, no Google account, or a system
++ * permission Android refuses to grant). */
++.cut-onboarding-skip-account {
++	align-self: center;
++	min-height: 44px;
++	padding-inline: 12px;
++	font-size: 13px;
++	font-weight: 700;
++}
++
++.cut-onboarding-escape {
++	display: flex;
++	align-items: center;
++	justify-content: space-between;
++	gap: 10px;
++}
++
++.cut-onboarding-escape p {
++	flex: 1;
++	margin: 0;
++	color: var(--cut-muted);
++	font-size: 11.5px;
++	line-height: 1.4;
++}
++
++.cut-room .cut-onboarding-finish-later {
++	min-height: 44px;
++	flex: 0 0 auto;
++	padding-inline: 10px;
++	font-size: 12.5px;
++	font-weight: 700;
++	white-space: nowrap;
++}
 diff --git a/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx b/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx
 new file mode 100644
-index 00000000..62cd50a7
+index 00000000..5c4a96dc
 --- /dev/null
 +++ b/src/components/video-editor/onboarding/TapSwoopOnboarding.tsx
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,1043 @@
 +import { Modal } from "@heroui/react";
 +import { motion, useReducedMotion } from "motion/react";
 +import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
@@ -25668,15 +26359,20 @@ index 00000000..62cd50a7
 +	getEnabledSignInProviders,
 +	type RecordlyOAuthProvider,
 +} from "@/lib/auth/recordlyAuth";
-+import {
-+	FirebaseSignInError,
-+	signInWithGoogleFirebase,
-+} from "@/lib/auth/firebaseAndroid";
++import { signInWithGoogleFirebase } from "@/lib/auth/firebaseAndroid";
 +import { trackEvent } from "@/lib/analytics";
 +import { useI18n } from "@/contexts/I18nContext";
 +import { loadAppSetting, saveAppSetting } from "@/lib/appSettings";
 +import { androidDisplayName } from "@/lib/appDisplayName";
 +import { useBackPreview } from "../layout/useBackPreview";
++import {
++	classifyGoogleSignInError,
++	googleSignInOutcomeUngatesAccount,
++	isAccountReady as resolveAccountReady,
++	isSetupComplete,
++	resolveScreenConfirmedOnShow,
++	TAPSWOOP_ONBOARDING_SCREEN_CONFIRMED_KEY,
++} from "./onboardingFlow";
 +import "./TapSwoopOnboarding.css";
 +
 +export const TAPSWOOP_ONBOARDING_EVENT = "recordly:tapswoop-onboarding";
@@ -25726,6 +26422,10 @@ index 00000000..62cd50a7
 +	const [providerCheckNonce, setProviderCheckNonce] = useState(0);
 +	const [authBusy, setAuthBusy] = useState(false);
 +	const [authError, setAuthError] = useState<string>();
++	// Explicit "Continue without signing in" escape: set only by the user
++	// pressing that button, so a cancelled/failed picker can never trap
++	// the tour while the primary sign-in gate stays intact.
++	const [authSkipped, setAuthSkipped] = useState(false);
 +	const shown = useRef(false);
 +	const pages = [
 +		{
@@ -25772,24 +26472,43 @@ index 00000000..62cd50a7
 +	const current = pages[page];
 +	const preview = useBackPreview("tour");
 +	const isLast = page === PAGE_COUNT - 1;
-+	const readyToRecord = Boolean(
-+		permissions.accessibility && permissions.microphone && screenConfirmed,
-+	);
 +	// Sign-up is required only when Google sign-in can actually run: unconfigured
 +	// builds, a disabled provider and a failed discovery check all keep Continue
-+	// available so onboarding can never trap the user offline.
++	// available so onboarding can never trap the user offline. The explicit
++	// skip (authSkipped) covers the remaining cases — a cancelled picker or a
++	// device with no Google account — without weakening that primary gate.
 +	const providerUnavailable =
 +		(providersKnown || providersFailed) && !providers.includes("google");
-+	const accountReady = Boolean(user) || !configured || providerUnavailable || providersFailed;
-+	const readyToFinish = readyToRecord && accountReady;
++	const accountReady = resolveAccountReady({
++		signedIn: Boolean(user),
++		configured,
++		providerUnavailable,
++		providersFailed,
++		authSkipped,
++	});
++	const readyToFinish = isSetupComplete({
++		accessibility: permissions.accessibility,
++		microphone: permissions.microphone,
++		screenConfirmed,
++		accountReady,
++	});
 +	const brand = androidDisplayName || "TapSwoop";
 +
 +	const show = useCallback(() => {
 +		shown.current = true;
 +		setPermissionError(undefined);
 +		setAuthError(undefined);
++		setAuthSkipped(false);
 +		setMicrophoneDenied(false);
-+		setScreenConfirmed(false);
++		// Screen-sharing confirmation is a one-time acknowledgement: a replay
++		// (Settings -> Take the tour) or a restart must not wipe a confirmation
++		// the user already made back to false.
++		setScreenConfirmed((current) =>
++			resolveScreenConfirmedOnShow(
++				current,
++				loadAppSetting<boolean | string>(TAPSWOOP_ONBOARDING_SCREEN_CONFIRMED_KEY),
++			),
++		);
 +		setPage(0);
 +		setOpen(true);
 +	}, []);
@@ -25915,31 +26634,58 @@ index 00000000..62cd50a7
 +		setAuthError(undefined);
 +		try {
 +			// Native picker -> Firebase session. Cancellation resolves null
-+			// inside the helper; the auth hook then flips this page to the
-+			// signed-in row on its own.
-+			await signInWithGoogleFirebase();
++			// inside the helper; a completed sign-in flips this page to the
++			// signed-in row on its own via the auth hook.
++			const result = await signInWithGoogleFirebase();
++			if (!result) {
++				// Cancelled (or a duplicate attempt coalesced as busy): say so
++				// inline instead of silently stranding the user on a gated
++				// step. The "Continue without signing in" button below is the
++				// escape; authBusy clears in finally so no spinner sticks.
++				setAuthError(
++					t(
++						"ui.tapswoopOnboarding.signInCancelled",
++						"Sign-in was cancelled or interrupted. Try again, or continue without signing in.",
++					),
++				);
++			}
 +		} catch (error) {
-+			const code = error instanceof FirebaseSignInError ? error.code : "";
-+			const message = error instanceof Error ? error.message : String(error);
-+			// An unsupported/refused provider must not trap the tour: Android's
-+			// synthetic discovery reports Google as present, so this error is
-+			// the first real signal it is unavailable. Ungate Continue while
-+			// keeping the alert — the same fallback as failed discovery.
-+			// Cancellation resolves null in the helper and never reaches here;
-+			// nocredential keeps the gate with its own message.
-+			const providerUnavailableError =
-+				code === "unsupported-provider" ||
-+				/unsupported provider|provider is not enabled/i.test(message);
-+			if (providerUnavailableError) setProvidersFailed(true);
++			const outcome = classifyGoogleSignInError(error);
++			// Failures that prove sign-in cannot run here — an unconfigured
++			// Firebase build (getFirebaseConfig missing/misconfigured), a
++			// disabled provider, or no network — must not trap the tour:
++			// ungate Continue while keeping the alert, the same fallback as
++			// failed provider discovery. Cancellation, nocredential and
++			// generic failures keep the gate and rely on the explicit
++			// "Continue without signing in" escape.
++			if (googleSignInOutcomeUngatesAccount(outcome)) setProvidersFailed(true);
 +			setAuthError(
-+				code === "nocredential"
++				outcome === "no-credential"
 +					? t(
 +							"ui.tapswoopOnboarding.noGoogleAccount",
-+							"No Google account was found on this device. Add one in Android Settings, then try again.",
++							"No Google account was found on this device. Add one in Android Settings, then try again, or continue without signing in.",
 +						)
-+					: providerUnavailableError
-+						? t("ui.tapswoopOnboarding.providerUnavailable", "Google sign-in is not available yet.")
-+						: t("ui.tapswoopOnboarding.signInFailed", "Sign-in didn't finish. Try again."),
++					: outcome === "unconfigured"
++						? t(
++								"ui.tapswoopOnboarding.signInUnconfigured",
++								"Google sign-in isn't set up in this build. You can continue without signing in and sign in later from the account button.",
++							)
++						: outcome === "provider-unavailable"
++							? t("ui.tapswoopOnboarding.providerUnavailable", "Google sign-in is not available yet. You can continue without signing in.")
++							: outcome === "network"
++								? t(
++										"ui.tapswoopOnboarding.signInNetwork",
++										"Sign-in needs an internet connection. Check your connection and try again, or continue without signing in.",
++									)
++								: outcome === "cancelled"
++									? t(
++											"ui.tapswoopOnboarding.signInCancelled",
++											"Sign-in was cancelled or interrupted. Try again, or continue without signing in.",
++										)
++									: t(
++											"ui.tapswoopOnboarding.signInFailed",
++											"Sign-in didn't finish. Try again, or continue without signing in.",
++										),
 +			);
 +		} finally {
 +			setAuthBusy(false);
@@ -26171,6 +26917,25 @@ index 00000000..62cd50a7
 +												{authError}
 +											</p>
 +										)}
++										{!user && (
++											<Button
++												variant="ghost"
++												className="cut-onboarding-skip-account"
++												isDisabled={authBusy}
++												onPress={() => {
++													// Offline / no-account escape: record the skip so the
++													// account gate stays open if the user comes Back here,
++													// then advance like Continue would.
++													setAuthSkipped(true);
++													goTo(page + 1);
++												}}
++											>
++												{t(
++													"ui.tapswoopOnboarding.continueWithoutSignIn",
++													"Continue without signing in",
++												)}
++											</Button>
++										)}
 +										{!user && (configured || providerUnavailable) && (
 +											<p className="cut-onboarding-account-note" aria-hidden="true">
 +												{accountReady
@@ -26299,7 +27064,11 @@ index 00000000..62cd50a7
 +														"ui.tapswoopOnboarding.confirmScreenSharing",
 +														"Confirm screen sharing for each take",
 +													)}
-+													onPress={() => setScreenConfirmed(true)}
++													onPress={() => {
++														setScreenConfirmed(true);
++														// Persist so replaying the tour later does not reset this.
++														saveAppSetting(TAPSWOOP_ONBOARDING_SCREEN_CONFIRMED_KEY, true);
++													}}
 +												>
 +													{t("ui.tapswoopOnboarding.confirm", "Confirm")}
 +												</Button>
@@ -26357,6 +27126,23 @@ index 00000000..62cd50a7
 +													"Sign in with Google to continue.",
 +												)}
 +								</p>
++							)}
++							{isLast && !readyToFinish && (
++								<div className="cut-onboarding-escape">
++									<p>
++										{t(
++											"ui.tapswoopOnboarding.finishLaterBody",
++											"Blocked here? You can finish setup later in Settings. Until then, tap focus (automatic zooms) and microphone sound stay off.",
++										)}
++									</p>
++									<Button
++										variant="ghost"
++										className="cut-onboarding-finish-later"
++										onPress={() => finish(false)}
++									>
++										{t("ui.tapswoopOnboarding.finishLater", "Finish setup later")}
++									</Button>
++								</div>
 +							)}
 +							<div className="cut-onboarding-footer-row">
 +							{page > 0 ? (
@@ -26587,6 +27373,285 @@ index 00000000..62cd50a7
 +				</div>
 +			</div>
 +		</div>
++	);
++}
+diff --git a/src/components/video-editor/onboarding/onboardingFlow.test.ts b/src/components/video-editor/onboarding/onboardingFlow.test.ts
+new file mode 100644
+index 00000000..9f201f94
+--- /dev/null
++++ b/src/components/video-editor/onboarding/onboardingFlow.test.ts
+@@ -0,0 +1,142 @@
++import { describe, expect, it } from "vitest";
++
++import {
++	classifyGoogleSignInError,
++	googleSignInOutcomeUngatesAccount,
++	isAccountReady,
++	isSetupComplete,
++	resolveScreenConfirmedOnShow,
++	TAPSWOOP_ONBOARDING_SCREEN_CONFIRMED_KEY,
++} from "./onboardingFlow";
++
++class CodedError extends Error {
++	code: string;
++	constructor(code: string, message?: string) {
++		super(message ?? code);
++		this.name = "FirebaseSignInError";
++		this.code = code;
++	}
++}
++
++describe("classifyGoogleSignInError", () => {
++	it("distinguishes a cancelled picker from other failures", () => {
++		expect(classifyGoogleSignInError(new CodedError("cancelled"))).toBe("cancelled");
++		expect(classifyGoogleSignInError({ code: "canceled" })).toBe("cancelled");
++	});
++
++	it("distinguishes an unconfigured Firebase build", () => {
++		expect(classifyGoogleSignInError(new CodedError("unconfigured"))).toBe("unconfigured");
++		expect(classifyGoogleSignInError(new Error("ERROR_INVALID_API_KEY"))).toBe("unconfigured");
++		expect(classifyGoogleSignInError(new CodedError("failed", "Firebase is not configured"))).toBe(
++			"unconfigured",
++		);
++	});
++
++	it("distinguishes a disabled Google provider", () => {
++		expect(classifyGoogleSignInError(new CodedError("unsupported-provider"))).toBe(
++			"provider-unavailable",
++		);
++		expect(
++			classifyGoogleSignInError(new Error("Google provider is not enabled (unsupported-provider)")),
++		).toBe("provider-unavailable");
++	});
++
++	it("distinguishes network and offline failures", () => {
++		expect(classifyGoogleSignInError(new CodedError("network"))).toBe("network");
++		expect(classifyGoogleSignInError(new CodedError("ERROR_NETWORK_REQUEST_FAILED"))).toBe("network");
++		expect(classifyGoogleSignInError(new TypeError("Failed to fetch"))).toBe("network");
++		expect(classifyGoogleSignInError(new Error("fetch failed"))).toBe("network");
++		expect(
++			classifyGoogleSignInError(new Error("NetworkError when attempting to fetch resource.")),
++		).toBe("network");
++	});
++
++	it("keeps nocredential and unknown failures distinct", () => {
++		expect(classifyGoogleSignInError(new CodedError("nocredential"))).toBe("no-credential");
++		expect(classifyGoogleSignInError(new Error("boom"))).toBe("failed");
++		expect(classifyGoogleSignInError(null)).toBe("failed");
++		expect(classifyGoogleSignInError("noactivity")).toBe("failed");
++	});
++});
++
++describe("googleSignInOutcomeUngatesAccount", () => {
++	it("ungates Continue when sign-in provably cannot run", () => {
++		expect(googleSignInOutcomeUngatesAccount("unconfigured")).toBe(true);
++		expect(googleSignInOutcomeUngatesAccount("provider-unavailable")).toBe(true);
++		expect(googleSignInOutcomeUngatesAccount("network")).toBe(true);
++	});
++
++	it("keeps the gate for cancel, nocredential and generic failures (escape button covers those)", () => {
++		expect(googleSignInOutcomeUngatesAccount("cancelled")).toBe(false);
++		expect(googleSignInOutcomeUngatesAccount("no-credential")).toBe(false);
++		expect(googleSignInOutcomeUngatesAccount("failed")).toBe(false);
++	});
++});
++
++describe("isAccountReady", () => {
++	const gated = {
++		signedIn: false,
++		configured: true,
++		providerUnavailable: false,
++		providersFailed: false,
++		authSkipped: false,
++	};
++
++	it("blocks Continue while Google sign-in is configured and pending", () => {
++		expect(isAccountReady(gated)).toBe(false);
++	});
++
++	it("lets the user continue without signing in (offline/cancel escape)", () => {
++		expect(isAccountReady({ ...gated, authSkipped: true })).toBe(true);
++	});
++
++	it("stays ungated for signed-in users, unconfigured builds and failed discovery", () => {
++		expect(isAccountReady({ ...gated, signedIn: true })).toBe(true);
++		expect(isAccountReady({ ...gated, configured: false })).toBe(true);
++		expect(isAccountReady({ ...gated, providerUnavailable: true })).toBe(true);
++		expect(isAccountReady({ ...gated, providersFailed: true })).toBe(true);
++	});
++});
++
++describe("resolveScreenConfirmedOnShow", () => {
++	it("preserves an in-session confirmation across a tour replay", () => {
++		expect(resolveScreenConfirmedOnShow(true, false)).toBe(true);
++		expect(resolveScreenConfirmedOnShow(true, null)).toBe(true);
++	});
++
++	it("restores a persisted confirmation after a restart", () => {
++		expect(resolveScreenConfirmedOnShow(false, true)).toBe(true);
++		expect(resolveScreenConfirmedOnShow(false, "true")).toBe(true);
++	});
++
++	it("does not invent a confirmation that never happened", () => {
++		expect(resolveScreenConfirmedOnShow(false, false)).toBe(false);
++		expect(resolveScreenConfirmedOnShow(false, "false")).toBe(false);
++		expect(resolveScreenConfirmedOnShow(false, null)).toBe(false);
++		expect(resolveScreenConfirmedOnShow(false, undefined)).toBe(false);
++	});
++
++	it("persists under its own setting key, separate from the seen-tour key", () => {
++		expect(TAPSWOOP_ONBOARDING_SCREEN_CONFIRMED_KEY).toBe(
++			"recordly.tapswoop.onboarding.v1.screenConfirmed",
++		);
++	});
++});
++
++describe("isSetupComplete", () => {
++	const complete = {
++		accessibility: true,
++		microphone: true,
++		screenConfirmed: true,
++		accountReady: true,
++	};
++
++	it("requires every check, including the preserved screen confirmation", () => {
++		expect(isSetupComplete(complete)).toBe(true);
++		expect(isSetupComplete({ ...complete, accessibility: false })).toBe(false);
++		expect(isSetupComplete({ ...complete, accessibility: null })).toBe(false);
++		expect(isSetupComplete({ ...complete, microphone: false })).toBe(false);
++		expect(isSetupComplete({ ...complete, screenConfirmed: false })).toBe(false);
++		expect(isSetupComplete({ ...complete, accountReady: false })).toBe(false);
++	});
++});
+diff --git a/src/components/video-editor/onboarding/onboardingFlow.ts b/src/components/video-editor/onboarding/onboardingFlow.ts
+new file mode 100644
+index 00000000..7ceedee2
+--- /dev/null
++++ b/src/components/video-editor/onboarding/onboardingFlow.ts
+@@ -0,0 +1,125 @@
++/**
++ * Pure gate logic for the first-run TapSwoop tour.
++ *
++ * Kept free of React and DOM touches so the escape hatches can be unit
++ * tested in the node environment: a cancelled picker, a missing network
++ * and an unconfigured Firebase build must never leave the tour stranded
++ * on a spinner or a disabled Continue.
++ */
++
++export const TAPSWOOP_ONBOARDING_SCREEN_CONFIRMED_KEY =
++	"recordly.tapswoop.onboarding.v1.screenConfirmed";
++
++export type GoogleSignInOutcome =
++	| "cancelled"
++	| "no-credential"
++	| "unconfigured"
++	| "provider-unavailable"
++	| "network"
++	| "failed";
++
++function readCode(error: unknown): string {
++	if (error && typeof error === "object" && "code" in error) {
++		const code = (error as { code?: unknown }).code;
++		if (typeof code === "string") return code;
++	}
++	return "";
++}
++
++function readMessage(error: unknown): string {
++	if (error instanceof Error) return error.message;
++	if (typeof error === "string") return error;
++	if (error && typeof error === "object" && "message" in error) {
++		const message = (error as { message?: unknown }).message;
++		if (typeof message === "string") return message;
++	}
++	return "";
++}
++
++/**
++ * Buckets a failed Google sign-in into the cases the tour handles
++ * differently. Native codes (see NativeBridge.googleSignInAsync):
++ * cancelled, nocredential, unconfigured, noactivity, busy,
++ * unsupported-provider, network, failed. Cancellation normally resolves
++ * null in the Firebase helper and never reaches this classifier, but a
++ * thrown/rejected picker keeps the same code shape.
++ */
++export function classifyGoogleSignInError(error: unknown): GoogleSignInOutcome {
++	const code = readCode(error).trim().toLowerCase();
++	const message = readMessage(error);
++	if (code === "cancelled" || code === "canceled") return "cancelled";
++	if (code === "nocredential" || code === "no-credential") return "no-credential";
++	if (
++		code === "unsupported-provider" ||
++		/unsupported provider|provider is not enabled|operation[_ ]not[_ ]allowed/i.test(message)
++	) {
++		return "provider-unavailable";
++	}
++	if (
++		code === "unconfigured" ||
++		/unconfigured|misconfigured|not configured|invalid[_ ]api[_ ]key|app[_ ]not[_ ]authorized/i.test(
++			message,
++		) ||
++		/invalid_api_key|error_invalid_api_key/.test(code)
++	) {
++		return "unconfigured";
++	}
++	if (
++		code === "network" ||
++		/error_network_request_failed|network_request_failed/.test(code) ||
++		/fetch failed|failed to fetch|networkerror|network error|load failed|offline|no connection|network request failed/i.test(
++			message,
++		)
++	) {
++		return "network";
++	}
++	return "failed";
++}
++
++/**
++ * Failures that prove sign-in cannot run right now (unconfigured build,
++ * disabled provider, no connectivity). These ungate Continue outright —
++ * retrying in place cannot fix them. Cancellation and a missing Google
++ * account keep the gate but get the explicit "Continue without signing
++ * in" escape instead.
++ */
++export function googleSignInOutcomeUngatesAccount(outcome: GoogleSignInOutcome): boolean {
++	return outcome === "unconfigured" || outcome === "provider-unavailable" || outcome === "network";
++}
++
++export function isAccountReady(input: {
++	signedIn: boolean;
++	configured: boolean;
++	providerUnavailable: boolean;
++	providersFailed: boolean;
++	authSkipped: boolean;
++}): boolean {
++	return (
++		input.signedIn ||
++		input.authSkipped ||
++		!input.configured ||
++		input.providerUnavailable ||
++		input.providersFailed
++	);
++}
++
++/**
++ * Screen-sharing confirmation is a one-time acknowledgement, not a live
++ * permission. Once confirmed it stays confirmed: replaying the tour from
++ * Settings must not wipe it back to false (neither in-memory state nor
++ * the persisted setting).
++ */
++export function resolveScreenConfirmedOnShow(currentConfirmed: boolean, stored: unknown): boolean {
++	return currentConfirmed || stored === true || stored === "true";
++}
++
++export function isSetupComplete(input: {
++	accessibility: boolean | null;
++	microphone: boolean | null;
++	screenConfirmed: boolean;
++	accountReady: boolean;
++}): boolean {
++	return Boolean(
++		input.accessibility && input.microphone && input.screenConfirmed && input.accountReady,
 +	);
 +}
 diff --git a/src/components/video-editor/presets/useEditorPreferencesPersistence.ts b/src/components/video-editor/presets/useEditorPreferencesPersistence.ts

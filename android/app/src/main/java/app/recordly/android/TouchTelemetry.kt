@@ -29,6 +29,130 @@ import kotlin.math.abs
 import kotlin.math.max
 
 /**
+ * Pure geometry for mapping taps into the locked capture frame.
+ *
+ * The capture's video dimensions are fixed when a take starts (the muxer's
+ * video track cannot change size), while the display — and with it every
+ * accessibility bound — rotates under it. SurfaceFlinger mirrors the current
+ * logical display into the fixed virtual-display frame with a uniform,
+ * aspect-preserving fit, centred: a landscape display during a portrait take
+ * lands letterboxed (top/bottom bars), a portrait display during a landscape
+ * take pillarboxed. This object is that same fit in normalized coordinates,
+ * so a tap and the pixels it was made over stay aligned in every orientation:
+ *
+ * - 0° and 180° keep the take-started dimensions, the fit is the identity,
+ *   and normalized bounds pass through unchanged (both the mirrored video
+ *   and the bounds live in the current logical space).
+ * - 90° and 270° swap the current dimensions; the fit letterboxes them into
+ *   the locked frame. Only the aspects matter, so the result is identical
+ *   for the two landscape turns and for scaled (encoded) locked sizes.
+ *
+ * Deliberately free of Android types so it is unit-testable on the JVM.
+ */
+object CaptureGeometry {
+
+    /** Normalized fit of the current display into the locked frame. */
+    data class Fit(
+        val offsetX: Double,
+        val offsetY: Double,
+        val scaleX: Double,
+        val scaleY: Double,
+    )
+
+    /** A tap centre and target size in locked-frame normalized coordinates. */
+    data class Mapped(
+        val cx: Double,
+        val cy: Double,
+        val targetWidth: Double,
+        val targetHeight: Double,
+    )
+
+    fun normalizeDegrees(degrees: Int): Int = ((degrees % 360) + 360) % 360
+
+    /**
+     * The aspect-preserving fit of a `currentWidth` x `currentHeight` display
+     * into a `lockedWidth` x `lockedHeight` frame, in normalized terms:
+     * `scaleX`/`scaleY` are the fractions of the frame the content occupies
+     * and the offsets centre it. An unset lock (<= 1) means "not locked yet"
+     * and falls back to the current size, i.e. the identity fit.
+     */
+    fun fit(
+        currentWidth: Int,
+        currentHeight: Int,
+        lockedWidth: Int,
+        lockedHeight: Int,
+    ): Fit {
+        if (currentWidth <= 0 || currentHeight <= 0) return Fit(0.0, 0.0, 1.0, 1.0)
+        val effectiveLockedWidth = if (lockedWidth > 1) lockedWidth else currentWidth
+        val effectiveLockedHeight = if (lockedHeight > 1) lockedHeight else currentHeight
+        val currentAspect = currentWidth.toDouble() / currentHeight
+        val lockedAspect = effectiveLockedWidth.toDouble() / effectiveLockedHeight
+        return if (currentAspect > lockedAspect) {
+            // Content wider than the frame: fills the width, letterboxed.
+            val renderedHeightFraction = lockedAspect / currentAspect
+            Fit(0.0, (1.0 - renderedHeightFraction) / 2.0, 1.0, renderedHeightFraction)
+        } else {
+            // Content narrower than the frame: fills the height, pillarboxed.
+            val renderedWidthFraction = currentAspect / lockedAspect
+            Fit((1.0 - renderedWidthFraction) / 2.0, 0.0, renderedWidthFraction, 1.0)
+        }
+    }
+
+    /**
+     * Maps a tap (centre and size in current-display pixels) into locked-frame
+     * normalized coordinates in [0, 1]. Invalid current dimensions fall back
+     * to the locked ones (identity fit) rather than dividing by zero.
+     */
+    fun mapPoint(
+        centerXpx: Double,
+        centerYpx: Double,
+        rectWidthPx: Int,
+        rectHeightPx: Int,
+        currentWidth: Int,
+        currentHeight: Int,
+        lockedWidth: Int,
+        lockedHeight: Int,
+    ): Mapped {
+        val effectiveLockedWidth = if (lockedWidth > 1) lockedWidth else currentWidth
+        val effectiveLockedHeight = if (lockedHeight > 1) lockedHeight else currentHeight
+        val effectiveCurrentWidth = if (currentWidth > 0) currentWidth else effectiveLockedWidth
+        val effectiveCurrentHeight = if (currentHeight > 0) currentHeight else effectiveLockedHeight
+        if (effectiveCurrentWidth <= 0 || effectiveCurrentHeight <= 0) {
+            return Mapped(0.0, 0.0, 0.0, 0.0)
+        }
+        val fit = fit(
+            effectiveCurrentWidth,
+            effectiveCurrentHeight,
+            effectiveLockedWidth,
+            effectiveLockedHeight,
+        )
+        val cx = (fit.offsetX + (centerXpx / effectiveCurrentWidth) * fit.scaleX)
+            .coerceIn(0.0, 1.0)
+        val cy = (fit.offsetY + (centerYpx / effectiveCurrentHeight) * fit.scaleY)
+            .coerceIn(0.0, 1.0)
+        val targetWidth = ((rectWidthPx.toDouble() / effectiveCurrentWidth) * fit.scaleX)
+            .coerceIn(0.0, 1.0)
+        val targetHeight = ((rectHeightPx.toDouble() / effectiveCurrentHeight) * fit.scaleY)
+            .coerceIn(0.0, 1.0)
+        return Mapped(cx, cy, targetWidth, targetHeight)
+    }
+
+    /**
+     * True when [newWidth] x [newHeight] is the quarter-turn swap of
+     * [previousWidth] x [previousHeight] — i.e. the display rotated 90°/270°
+     * and every cached bound from the previous size is now stale.
+     */
+    fun dimensionsSwapped(
+        previousWidth: Int,
+        previousHeight: Int,
+        newWidth: Int,
+        newHeight: Int,
+    ): Boolean =
+        previousWidth > 0 && previousHeight > 0 && previousWidth != previousHeight &&
+            newWidth == previousHeight && newHeight == previousWidth
+}
+
+/**
  * Turns taps into the telemetry the renderer's auto-zoom already understands.
  *
  * The renderer's contract is `CursorTelemetryPoint[]` (see
@@ -139,9 +263,25 @@ object TouchTelemetry {
 
     private val releaseGrace = Runnable { synchronized(lock) { flushLocked() } }
 
-    /** Screen size the bounds are normalized against; set by the service. */
+    /**
+     * Current display size in the orientation taps are happening in now.
+     * Accessibility bounds arrive in this space, so clipping and the tab /
+     * icon heuristics — which compare raw rects — use it. A mid-take rotation
+     * swaps it (see [setCurrentDisplaySize]); normalization must not.
+     */
     private var screenWidth = 1
     private var screenHeight = 1
+
+    /**
+     * Locked capture size: the raw display dimensions (whose aspect is the
+     * encoded frame's aspect) at take start. Set once per take by
+     * [setScreenSize] via the capture service and never changed by a
+     * rotation — the muxer's video track dimensions cannot change, so tap
+     * centres are fitted into this frame by [CaptureGeometry] instead of
+     * being renormalized against the swapped display size.
+     */
+    private var lockedCaptureWidth = 1
+    private var lockedCaptureHeight = 1
 
     private class PendingClick(
         val cx: Double,
@@ -165,12 +305,39 @@ object TouchTelemetry {
         }
     }
 
-    /** Full display size, in the orientation the taps happened in. */
+    /**
+     * Locks capture geometry for a take: [width] x [height] is the raw
+     * display size (and aspect) the capture service encoded, in the
+     * orientation the take started in. Called through the telemetry provider
+     * at capture start only — a mid-take rotation must go through
+     * [setCurrentDisplaySize], which leaves this lock alone.
+     */
     fun setScreenSize(width: Int, height: Int) = synchronized(lock) {
         if (width > 0 && height > 0) {
             screenWidth = width
             screenHeight = height
+            lockedCaptureWidth = width
+            lockedCaptureHeight = height
         }
+    }
+
+    /**
+     * Tracks the display's current raw size after a rotation (or before any
+     * take, when the lock simply follows the display). Returns true when the
+     * size actually changed, so bounds cached in the previous orientation
+     * can be dropped by the caller.
+     */
+    fun setCurrentDisplaySize(width: Int, height: Int): Boolean = synchronized(lock) {
+        if (width <= 0 || height <= 0 || (width == screenWidth && height == screenHeight)) {
+            return@synchronized false
+        }
+        screenWidth = width
+        screenHeight = height
+        if (lockedCaptureWidth <= 1 || lockedCaptureHeight <= 1) {
+            lockedCaptureWidth = width
+            lockedCaptureHeight = height
+        }
+        true
     }
 
     /** Begins a recording session when capture starts. */
@@ -186,6 +353,10 @@ object TouchTelemetry {
             pauseStartedUptime = 0L
             pausedTotalMs = 0L
             activeSegmentFast = collectingSinceUptime
+            // The capture service re-locks this via setScreenSize right after
+            // startSession; until then the lock follows the current display.
+            lockedCaptureWidth = screenWidth
+            lockedCaptureHeight = screenHeight
             pressDownUptime = 0L
             pendingClick = null
             lastAcceptedClick = null
@@ -447,10 +618,25 @@ object TouchTelemetry {
             } else {
                 at
             }
-            val cx = (rect.exactCenterX().toDouble() / screenWidth).coerceIn(0.0, 1.0)
-            val cy = (rect.exactCenterY().toDouble() / screenHeight).coerceIn(0.0, 1.0)
-            val targetWidth = (rect.width().toDouble() / screenWidth).coerceIn(0.0, 1.0)
-            val targetHeight = (rect.height().toDouble() / screenHeight).coerceIn(0.0, 1.0)
+            // Bounds are in the current (possibly rotated) display space;
+            // the renderer addresses taps in the locked capture frame, so a
+            // landscape tap during a portrait take is fitted into that frame
+            // (letterboxed) instead of being renormalized against swapped
+            // dimensions, which clamped the far half of the screen to 1.0.
+            val mapped = CaptureGeometry.mapPoint(
+                centerXpx = rect.exactCenterX().toDouble(),
+                centerYpx = rect.exactCenterY().toDouble(),
+                rectWidthPx = rect.width(),
+                rectHeightPx = rect.height(),
+                currentWidth = screenWidth,
+                currentHeight = screenHeight,
+                lockedWidth = lockedCaptureWidth,
+                lockedHeight = lockedCaptureHeight,
+            )
+            val cx = mapped.cx
+            val cy = mapped.cy
+            val targetWidth = mapped.targetWidth
+            val targetHeight = mapped.targetHeight
             val previous = lastAcceptedClick
             // A row click and a nested switch's state change may identify the
             // same activation, in either order. Never suppress a different
@@ -811,7 +997,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
 
     private fun publishConnection() {
         val metrics = resources.displayMetrics
-        TouchTelemetry.setScreenSize(metrics.widthPixels, metrics.heightPixels)
+        // Current size only: connecting is not a take, and must never clobber
+        // a capture lock an in-flight session already holds. The capture
+        // service locks geometry via setScreenSize at take start.
+        TouchTelemetry.setCurrentDisplaySize(metrics.widthPixels, metrics.heightPixels)
         TouchTelemetry.attach(handler)
         TelemetryConnection.markConnected(this)
         // Warm the launcher-label cache now, on a background thread, so the
@@ -869,7 +1058,11 @@ class TelemetryAccessibilityService : AccessibilityService() {
             // rebound us while an app was already open on a static screen.
             if (active != null) {
                 val metrics = resources.displayMetrics
-                TouchTelemetry.setScreenSize(metrics.widthPixels, metrics.heightPixels)
+                // Current size, not a new lock: a segment start (e.g. after a
+                // pause during which the device rotated) must keep the take's
+                // locked capture geometry. Bounds caches were just cleared
+                // above for the segment change.
+                TouchTelemetry.setCurrentDisplaySize(metrics.widthPixels, metrics.heightPixels)
                 scheduleClickCacheRefresh()
                 if (!beatRunning) {
                     beatRunning = true
@@ -890,9 +1083,24 @@ class TelemetryAccessibilityService : AccessibilityService() {
         // Even bounds and control IDs are read only during active capture.
         if (active == null) return
         TouchTelemetry.countSignal("events")
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val metrics = resources.displayMetrics
-            TouchTelemetry.setScreenSize(metrics.widthPixels, metrics.heightPixels)
+        // Rotation changes the space every bound below is read in. Track the
+        // current size on every event (a field read) rather than only on
+        // window-state changes: apps that handle configuration changes
+        // themselves may never emit one. The locked capture size is
+        // untouched — normalization fits current bounds into it — and
+        // bounds cached in the previous orientation are stale.
+        val metrics = resources.displayMetrics
+        if (TouchTelemetry.setCurrentDisplaySize(metrics.widthPixels, metrics.heightPixels)) {
+            Log.i(
+                "TelemetryService",
+                "display size now ${metrics.widthPixels}x${metrics.heightPixels}; dropped cached bounds",
+            )
+            clearClickCache()
+            clearHome()
+            clearChrome()
+            lastFocusedPackage = null
+            lastFocusedRect = null
+            lastFocusedAt = 0L
         }
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ||
             event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END

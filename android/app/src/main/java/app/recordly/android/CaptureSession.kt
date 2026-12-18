@@ -82,6 +82,24 @@ object CaptureSession {
     private var recoverable: File? = null
 
     /**
+     * True while the pending stop was created by the native fallback timer
+     * ([scheduleFallbackStop]) rather than by the renderer's own stop call.
+     * Guarded by [lock]. The fallback's own nobody-awaits-this future must
+     * not masquerade as a JS adoption: ownership decides whether
+     * [onCaptureStopped] leaves the file [recoverable] for native delivery
+     * or hands it to the page that is waiting on the stop future.
+     */
+    private var fallbackStopOwned = false
+
+    /**
+     * Whether [lastOutput] has already been handed to exactly one adopter
+     * (the page, the running activity, or launch recovery). Guarded by
+     * [lock]. A late JS stop that finds this set is told the take was
+     * already adopted instead of adopting it a second time.
+     */
+    private var lastOutputClaimed = false
+
+    /**
      * Set when the native recorder overlay ends a take.
      *
      * The overlay never loaded the renderer's HUD surface, so no page handler
@@ -318,17 +336,43 @@ object CaptureSession {
             pendingStart?.let {
                 return CompletableFuture.completedFuture(failure("Capture is already starting"))
             }
+            // An unadopted finished take is never wiped to make room for a
+            // new one. With no activity able to adopt it right now the start
+            // is refused and the file stays queued for the next launch
+            // (attachBridge adopts it there); with an activity attached it
+            // is delivered for adoption below and only that adoption —
+            // claimRecoverable — clears the slot.
+            val pendingRecovery = recoverable
+            if (pendingRecovery != null && hooks?.onRecordingFinished == null) {
+                Log.w(TAG, "start refused: a finished recording is waiting to be opened")
+                noteDiag("start refused: unadopted recording pending")
+                return CompletableFuture.completedFuture(
+                    failure("A finished recording is waiting to be opened"),
+                )
+            }
             val future = CompletableFuture<JSONObject>()
             pendingStart = future
             pendingMicrophone = wantsMicrophone
             // A new take owns the stop/answer window. Without this, a stop
             // issued after a failed start (or by a stale page) returned the
             // previous recording. The previous file stays on disk; it is just
-            // no longer an answer for this take.
+            // no longer an answer for this take. `recoverable` is separate:
+            // it is an unopened take, not a stale stop answer, so it survives
+            // until its adopter claims it.
             lastOutput = null
-            recoverable = null
+            lastOutputClaimed = false
             Log.i(TAG, "start requested (microphone=$wantsMicrophone)")
             noteDiag("start requested microphone=$wantsMicrophone")
+            if (pendingRecovery != null) {
+                noteDiag("delivering pending recording for adoption before new take")
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        hooks?.onRecordingFinished?.invoke(pendingRecovery)
+                    } catch (error: Throwable) {
+                        Log.w(TAG, "pending recording delivery failed", error)
+                    }
+                }
+            }
 
             val app = context.applicationContext
             val wanted = mutableListOf<String>()
@@ -516,7 +560,7 @@ object CaptureSession {
         lastError = message
         noteDiag("capture failed: $message")
         finishStart(failure(message))
-        finishStop(failure(message))
+        finishStop(failure(message), markClaimedByPage = false)
         emit(EVENT_RECORDING_STATE, JSONObject().put("recording", false))
     }
 
@@ -601,20 +645,40 @@ object CaptureSession {
     }
 
     /** Non-blocking [stop], for callers that must not hold a thread. */
-    fun stopAsync(): CompletableFuture<JSONObject> {        val future = synchronized(lock) {
+    fun stopAsync(): CompletableFuture<JSONObject> = stopAsyncInternal(fromFallback = false)
+
+    /**
+     * [stopAsync] with stop ownership. Whoever creates the pending-stop
+     * future owns the finished file: the renderer's stop/recover calls own
+     * it and adopt it in the page; the fallback timer owns it and the file
+     * is delivered natively instead (see [onCaptureStopped]). Joining an
+     * existing pending stop never transfers ownership.
+     */
+    private fun stopAsyncInternal(fromFallback: Boolean): CompletableFuture<JSONObject> {
+        val future = synchronized(lock) {
             if (phase == Phase.IDLE) {
+                val output = lastOutput
+                val claimedBefore = lastOutputClaimed
+                if (output != null && !claimedBefore) lastOutputClaimed = true
                 return CompletableFuture.completedFuture(
-                    lastOutput?.let { ok(it) } ?: failure("No screen recording is active"),
+                    output?.let { ok(it).put("alreadyAdopted", claimedBefore) }
+                        ?: failure("No screen recording is active"),
                 )
             }
             if (pendingStop != null) return@synchronized pendingStop
-            CompletableFuture<JSONObject>().also { pendingStop = it }
+            CompletableFuture<JSONObject>().also {
+                pendingStop = it
+                fallbackStopOwned = fromFallback
+            }
         } ?: return CompletableFuture.completedFuture(failure("No screen recording is active"))
 
         if (phase != Phase.FINALIZING) phase = Phase.FINALIZING
         val context = AppHost.applicationContext()
         if (context == null) {
-            synchronized(lock) { pendingStop = null }
+            synchronized(lock) {
+                pendingStop = null
+                fallbackStopOwned = false
+            }
             return CompletableFuture.completedFuture(failure("The app is not running"))
         }
         ScreenCaptureService.requestStop(context)
@@ -626,6 +690,7 @@ object CaptureSession {
         phase = Phase.IDLE
         if (file != null) {
             lastOutput = file
+            synchronized(lock) { lastOutputClaimed = false }
             lastTakeSizeBytes = file.length()
             lastTakeDurationMs = CaptureMath.durationMs(file)
             lastTakeEndedAtMs = System.currentTimeMillis()
@@ -637,24 +702,43 @@ object CaptureSession {
             noteDiag("recording stopped with no video")
         }
         val result = if (file != null) ok(file) else failure("The recording produced no video")
-        // A take nobody was waiting for — or an overlay take whose activity
-        // detached before it could open the editor — stays offerable on launch.
-        val adopted = finishStop(result)
+        val wasFallbackOwned = synchronized(lock) {
+            fallbackStopOwned.also { fallbackStopOwned = false }
+        }
         val openEditor = openEditorOnStop
         openEditorOnStop = false
-        val finishHook = if (openEditor) hooks?.onRecordingFinished else null
-        if (file != null && ((!adopted && !openEditor) || (openEditor && finishHook == null))) {
-            recoverable = file
+        // Ownership, once: a JS-owned stop is adopted by the waiting page;
+        // a fallback-owned or overlay stop — and a stop nobody was waiting
+        // for — is delivered natively. Completing the fallback's own future
+        // must not count as adoption: nobody with a page is awaiting it,
+        // which is exactly how the file used to be lost while the activity
+        // sat running (recoverable was never set, so the next launch was
+        // the first chance to open it).
+        val jsOwned = !wasFallbackOwned && !openEditor
+        val adopted = finishStop(result, markClaimedByPage = jsOwned)
+        val nativeDelivered = file != null && (openEditor || wasFallbackOwned || !adopted)
+        if (nativeDelivered) {
+            synchronized(lock) { recoverable = file }
         }
         emit(EVENT_RECORDING_STATE, JSONObject().put("recording", false))
+        // The running activity adopts any queued recoverable here (claim-
+        // guarded), and the finished hook below is the second, idempotent
+        // delivery for overlay/fallback takes: whichever claims first
+        // wins, the other stands down instead of reloading twice.
         hooks?.onRecordingStopped?.invoke()
-        if (openEditor && file != null) finishHook?.invoke(file)
+        if (file != null && (openEditor || wasFallbackOwned)) {
+            hooks?.onRecordingFinished?.invoke(file)
+        }
     }
 
-    /** Preserves an overlay take for launch recovery if the activity could not open it. */
+    /**
+     * Preserves a finished take for launch recovery if the activity could
+     * not open it. Never overwrites a different take already queued.
+     */
     fun retainRecoverable(file: File) {
         synchronized(lock) {
-            if (phase == Phase.IDLE && recoverable == null) {
+            val existing = recoverable
+            if (existing == null || existing.path == file.path) {
                 recoverable = file
             }
         }
@@ -688,13 +772,21 @@ object CaptureSession {
         openEditorOnStop = false
     }
 
-    /** Returns whether an outstanding [stopAsync] caller received the file. */
-    private fun finishStop(result: JSONObject): Boolean {
+    /**
+     * Returns whether an outstanding [stopAsync] caller received the file.
+     * A successful page-owned completion ([markClaimedByPage]) claims the
+     * output so a later duplicate stop cannot adopt it again.
+     */
+    private fun finishStop(result: JSONObject, markClaimedByPage: Boolean): Boolean {
         val future = synchronized(lock) {
             pendingStop.also { pendingStop = null }
         } ?: return false
         future.complete(result)
-        return result.optBoolean("success", false)
+        val success = result.optBoolean("success", false)
+        if (markClaimedByPage && success) {
+            synchronized(lock) { lastOutputClaimed = true }
+        }
+        return success
     }
 
     // ------------------------------------------------------------------ //
@@ -769,10 +861,16 @@ object CaptureSession {
                     val staleTake = synchronized(lock) { takeGeneration != generation }
                     if (!staleTake && isRecording()) {
                         Log.i(TAG, "renderer did not stop capture; finalizing directly")
+                        // Unpause a background-paused WebView first so the
+                        // state event and any editor reload land immediately
+                        // instead of waiting for the user to return.
+                        hooks?.wakeRenderer?.invoke()
                         // Non-blocking: the blocking stop() timeout must not
                         // occupy the sole finalizer thread (it also runs the
                         // consent watchdog) while a long join completes.
-                        stopAsync()
+                        // Fallback-owned so onCaptureStopped delivers the
+                        // file natively even though this future completes.
+                        stopAsyncInternal(fromFallback = true)
                     }
                 } catch (error: InterruptedException) {
                     Thread.currentThread().interrupt()
@@ -804,7 +902,27 @@ object CaptureSession {
      */
     fun takeRecoverable(): File? = synchronized(lock) {
         if (phase != Phase.IDLE) return null
-        recoverable.also { recoverable = null }
+        recoverable.also { file ->
+            recoverable = null
+            if (file != null && lastOutput?.path == file.path) lastOutputClaimed = true
+        }
+    }
+
+    /** The finished take waiting for an adopter, without consuming it. */
+    fun peekRecoverable(): File? = synchronized(lock) { recoverable }
+
+    /**
+     * Atomically claims [file] as the one adopter. Exactly one caller wins:
+     * the onRecordingStopped adoption, the onRecordingFinished delivery, a
+     * JS recovery, or launch recovery — never two. Losers stand down
+     * instead of reloading the editor a second time.
+     */
+    fun claimRecoverable(file: File): Boolean = synchronized(lock) {
+        val current = recoverable ?: return false
+        if (current.path != file.path) return false
+        recoverable = null
+        if (lastOutput?.path == file.path) lastOutputClaimed = true
+        true
     }
 
     fun recoverAsync(): CompletableFuture<JSONObject> {
@@ -825,6 +943,7 @@ object CaptureSession {
             // already written, and this is the only caller that should get it.
             val file = recoverable
             recoverable = null
+            if (file != null && lastOutput?.path == file.path) lastOutputClaimed = true
             return CompletableFuture.completedFuture(
                 if (file != null) {
                     JSONObject().apply {

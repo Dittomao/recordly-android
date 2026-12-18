@@ -58,6 +58,31 @@ object ExportStreams {
     @Volatile
     private var appContext: Context? = null
 
+    @Volatile
+    private var lastProtectionRefreshMs = 0L
+
+    /** True while at least one export stream session is open. */
+    fun isActive(): Boolean = sessions.isNotEmpty()
+
+    fun activeStreamCount(): Int = sessions.size
+
+    /**
+     * Mirrors [sessions] into the export keep-alive (foreground service +
+     * wake lock), so a backgrounded renderer is not frozen mid-export.
+     * Called on open/close and throttled from [write] to refresh the lock.
+     */
+    private fun updateExportProtection() {
+        val context = appContext ?: return
+        ExportForegroundService.setStreamActive(context, sessions.isNotEmpty())
+    }
+
+    private fun refreshExportProtectionThrottled() {
+        val now = System.currentTimeMillis()
+        if (now - lastProtectionRefreshMs < PROTECTION_REFRESH_MS) return
+        lastProtectionRefreshMs = now
+        updateExportProtection()
+    }
+
     fun install(context: Context) {
         appContext = context.applicationContext
         closedSizes.clear()
@@ -82,6 +107,8 @@ object ExportStreams {
         val streamId = UUID.randomUUID().toString()
         val temp = File(dir, "$streamId.$extension")
         sessions[streamId] = Session(temp)
+        lastProtectionRefreshMs = System.currentTimeMillis()
+        updateExportProtection()
         return JSONObject().apply {
             put("success", true)
             put("streamId", streamId)
@@ -114,6 +141,10 @@ object ExportStreams {
                 }
                 session.bytesWritten += length
                 session.watermark = maxOf(session.watermark, offset + length)
+                // A long render streams chunks for minutes; re-asserting the
+                // keep-alive at most once a minute refreshes its bounded
+                // wake lock without a service start per chunk.
+                refreshExportProtectionThrottled()
                 JSONObject().put("success", true)
             } catch (error: Throwable) {
                 Log.w(TAG, "export write failed", error)
@@ -135,6 +166,7 @@ object ExportStreams {
             runCatching { session.handle?.close() }
             session.handle = null
         }
+        updateExportProtection()
         if (abort) {
             session.file.delete()
             closedSizes.remove(
@@ -430,6 +462,7 @@ object ExportStreams {
         var watermark: Long = 0
     }
 
+    private const val PROTECTION_REFRESH_MS = 60_000L
     private const val TEMP_DIR = "export-temp"
     private const val EXPORTED_MESSAGE = "Video exported successfully"
 }

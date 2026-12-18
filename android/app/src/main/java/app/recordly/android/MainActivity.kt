@@ -83,6 +83,26 @@ class MainActivity : ComponentActivity() {
     /** This instance's capture hooks, so onDestroy only detaches its own. */
     private var captureHooks: CaptureSession.Hooks? = null
 
+    /**
+     * While an export is active the renderer must stay IMPORTANT and NOT
+     * waived when backgrounded, or Android may freeze/kill it mid-render.
+     * [ExportForegroundService] is the source of truth (stream sessions +
+     * the renderer's setExportActive); this only mirrors it onto the policy.
+     */
+    private val exportActiveListener: (Boolean) -> Unit = { active ->
+        runOnUiThread {
+            if (!isDestroyed) applyExportRendererPriority(active)
+        }
+    }
+
+    private fun applyExportRendererPriority(active: Boolean) {
+        if (!::webView.isInitialized || isDestroyed) return
+        webView.setRendererPriorityPolicy(
+            WebView.RENDERER_PRIORITY_IMPORTANT,
+            !active,
+        )
+    }
+
     /** Origin of the installed renderer; every surface is a path under it. */
     private var baseUrl = ""
 
@@ -205,7 +225,8 @@ class MainActivity : ComponentActivity() {
             // backgrounded so an 8 GB device does not thrash zRAM holding an
             // idle editor WebView above foreground apps. Overlay takes finalize
             // natively; fallback HUD takes wake the WebView on stop if alive,
-            // and fall back natively if the OS reclaimed it.
+            // and fall back natively if the OS reclaimed it. An active export
+            // un-waives the pin via exportActiveListener below.
             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
         }
 
@@ -314,6 +335,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         onBackPressedDispatcher.addCallback(this, rendererBack)
+        ExportForegroundService.addActiveListener(exportActiveListener)
 
         attachCaptureHooks()
         SileoOverlay.attach(this, overlayHost)
@@ -339,6 +361,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        ExportForegroundService.removeActiveListener(exportActiveListener)
         settingsStore.unregisterListener(chromeThemeListener)
         microphoneRequest?.complete(false)
         microphoneRequest = null
@@ -379,6 +402,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumeWebView()
+        // Re-assert the export hold in case the state changed while paused.
+        applyExportRendererPriority(ExportForegroundService.isActive())
         applyWindowChrome()
         // Revoking "Display over other apps" from system settings removes the
         // window on some builds and leaves our state pointing at it on others.
@@ -510,29 +535,20 @@ class MainActivity : ComponentActivity() {
                         resumeWebView()
                         exitRecordingChrome()
                         returnToForeground()
+                        // A native fallback stop (notification/HUD Stop with a
+                        // paused or absent page) queues the finished take as
+                        // recoverable. Adopt it here, in the already-running
+                        // activity, instead of leaving it for the next cold
+                        // start — claim-guarded so the JS stop path and the
+                        // finished hook below cannot adopt it twice.
+                        CaptureSession.peekRecoverable()?.let { adoptRecoveredRecording(it) }
                     }
                 },
                 onRecordingFinished = { file ->
                     runOnUiThread {
                         SileoOverlay.hide()
                         resumeWebView()
-                        if (isFinishing || isDestroyed) {
-                            Log.w(TAG, "recording finished after the activity was destroyed")
-                            CaptureSession.retainRecoverable(file)
-                            return@runOnUiThread
-                        }
-                        val current = bridge
-                        if (current == null) {
-                            Log.w(TAG, "recording finished without a bridge; leaving it for recovery")
-                            CaptureSession.retainRecoverable(file)
-                            return@runOnUiThread
-                        }
-                        current.adoptRecording(file)
-                        // The Home lives inside the editor surface, so setting
-                        // the same surface is a no-op. Reload explicitly so the
-                        // editor hydrates from the adopted recording.
-                        surface = SURFACE_EDITOR
-                        webView.post { webView.loadUrl(surfaceUrl(SURFACE_EDITOR, "editor")) }
+                        adoptRecoveredRecording(file)
                     }
                 },
                 bringAppToFront = { runOnUiThread { returnToForeground() } },
@@ -541,6 +557,41 @@ class MainActivity : ComponentActivity() {
             )
         captureHooks = hooks
         CaptureSession.attach(hooks)
+    }
+
+    /**
+     * The single adoption path for a take that finished with no renderer to
+     * hand it to (native fallback stop, overlay stop, delivery before a new
+     * take). [CaptureSession.claimRecoverable] makes it exactly-once: the
+     * onRecordingStopped adoption and the onRecordingFinished delivery race
+     * through here, the loser stands down, and a late JS stop is told the
+     * take was already adopted. With no live activity/bridge the file stays
+     * queued for launch recovery instead of being dropped.
+     */
+    private fun adoptRecoveredRecording(file: File) {
+        if (isFinishing || isDestroyed) {
+            Log.w(TAG, "recording finished after the activity was destroyed")
+            CaptureSession.retainRecoverable(file)
+            return
+        }
+        val current = bridge
+        if (current == null) {
+            Log.w(TAG, "recording finished without a bridge; leaving it for recovery")
+            CaptureSession.retainRecoverable(file)
+            return
+        }
+        if (!CaptureSession.claimRecoverable(file)) {
+            Log.i(TAG, "recording already adopted; skipping duplicate handoff: ${file.name}")
+            return
+        }
+        current.adoptRecording(file)
+        // The Home lives inside the editor surface, so setting the same
+        // surface is a no-op. Reload explicitly so the editor hydrates
+        // from the adopted recording.
+        surface = SURFACE_EDITOR
+        webView.post {
+            if (!isDestroyed) webView.loadUrl(surfaceUrl(SURFACE_EDITOR, "editor"))
+        }
     }
 
     /**

@@ -45,6 +45,22 @@ treating the API level as the gate.
 
 ## Implemented
 
+### Reliability changes (2026-12-18)
+
+- The Android bridge mirrors local storage mutations in app-private preferences
+  and seeds missing keys before React starts on a new loopback port. Values over
+  256 Ki characters or writes beyond 2 Mi characters total stay session-local.
+- A running activity can claim a native fallback stop once. Capture keeps its
+  initial dimensions and fits rotated display taps into the captured frame.
+  Incompatible camera segments are excluded during joins. Verify rotation
+  on a device before relying on uninterrupted webcam coverage.
+- A foreground service, bounded wake lock and raised renderer priority protect
+  active exports. Keep the app open. Back and the progress card ask before
+  stopping. Android library deletion is permanent and requires confirmation.
+- Idle capture cleanup checks scratch directories older than two hours.
+  Library cleanup and throttled startup sweeps check unreferenced import
+  scratch files and wallpapers older than an hour, skipping unreadable projects.
+
 - Cut Room Home and Editor on Android. Home puts the approved Record and
   Import buttons above a Projects/Recordings library. The section tabs are a
   segmented pill with live counts. Projects to Recordings uses the same
@@ -276,19 +292,12 @@ treating the API level as the gate.
   Dev camera and cursor tuning rows). Both honour reduced motion, and the
   toggle keeps a 44 px target while the visible track stays 30 px.
 - First-run onboarding replaces the desktop account/sign-in tour on Android.
-  Five pages show recording, tap focus, the Cut Room, an account step and a
-  required setup checklist. The account step is Google-only via Android's
-  Credential Manager picker (one tap both signs in and creates the account;
-  no browser opens) verified by Firebase Auth, and is required only when
-  Firebase is configured in the build; unconfigured builds, a disabled
-  provider and failed discovery all keep Continue available with an
-  explanation, so the tour can never trap the user offline. **Start
-  recording** stays disabled until Tap focus is on and the microphone is
-  allowed; the microphone prompt is shown from the tour, and screen sharing
-  is confirmed in the tour and still requested by Android on every take.
-  Both **Explore library** and **Start recording** stay disabled until all
-  three setup rows (and the account step, when it applies) are complete; the
-  tour has no Skip and system Back or Escape cannot dismiss it. Recordings
+  Five pages cover recording, Tap focus, Cut Room, Google sign-in and setup.
+  **Continue without signing in** bypasses Google. **Finish setup later**
+  opens the library without granting permissions. The normal Explore and Start
+  actions require microphone access, live Tap focus and the screen-sharing
+  acknowledgment. Replay remembers the acknowledgment. Android still
+  requests screen-sharing consent for each take. Recordings
   still stay on the phone until export/share — creating an account does not
   upload them. It stores completion in app settings, uses the same light and
   dark Cut Room palette, and can be replayed from
@@ -410,9 +419,6 @@ most every 100 ms. Export diagnostics include the audio processing time.
   frames are full resolution.
 - Mixed-format append can be slower than sample copy and requires device
   support for decoding both sources and encoding the project's frame size.
-- Import scratch files under `recordings/.recordly-media/` (and imported
-  wallpapers) are never swept. Upstream leaves its normalized copies too, but
-  a long-lived install will accumulate them.
 - Replace the Android build's forced development flags with a local recorder
   permission gate before release.
 - Emulator ANRs seen during verification coincided with host memory pressure
@@ -434,13 +440,8 @@ most every 100 ms. Export diagnostics include the audio processing time.
 - Tap-based auto-zoom uses `AccessibilityService`, not an accessibility tool
   for disability support. If shipped, it needs a
   [Play declaration, listing disclosure, prominent in-app disclosure and affirmative consent](https://support.google.com/googleplay/android-developer/answer/10964491).
-  The current first-run tour requires Tap focus, the microphone and a
-  screen-sharing acknowledgment before **Explore library** or **Start
-  recording** unlock, and it has no Skip. That is stricter than the earlier
-  guidance to keep recording and manual zoom usable without the service.
-  Resolve this against Play's accessibility policy and the required
-  declaration/disclosure before submission; do not ship the current gate
-  without that review.
+  The tour now offers **Finish setup later**. Review the disclosure
+  and consent flow before submission.
 - Play distribution does not grant additional capture privileges. Do not
   advertise status-bar or notification-shade support until validated on devices
   with privacy settings unchanged. See the [Nord 5 comparison procedure](../docs/MOTION-PARITY.md#next-systemui-capture-check).
@@ -1054,10 +1055,7 @@ tapped Pause control. A frame with no nearby tap shows no indicator, and the
 source recording contains no pointer. Evidence: `dev/verification/touch-export.mp4`,
 `dev/verification/touch-frame-tap.png`, `dev/verification/touch-frame-no-tap.png`.
 
-Known limit: the Cursor settings panel still exposes a "show cursor" switch. It
-can enable a sprite for the current session; the next save/reload coerces it
-back off. Replacing that control with a touch-indicator control is follow-up
-work.
+Android now hides the desktop cursor switch.
 
 ### Export (2026-11-18)
 

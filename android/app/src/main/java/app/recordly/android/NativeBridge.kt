@@ -88,7 +88,65 @@ class NativeBridge(
         val activity = hostActivity as? MainActivity ?: return
         activity.runOnUiThread { activity.updateBackOwner(atRoot) }
     }
+
+    // ------------------------------------------------------------------ //
+    // Direct host surface (NOT electronAPI dispatch — parity stays clean) //
+    // ------------------------------------------------------------------ //
+
+    /**
+     * Tier 1.1: the durable `localStorage` mirror. The loopback port is
+     * ephemeral, so each cold start is a new origin whose `localStorage`
+     * Chromium scopes away from the previous run's. Read synchronously by
+     * `bridge/android.js` before React mounts and seeded into the fresh
+     * origin; every later mutation is mirrored back through the setters.
+     */
+    @JavascriptInterface
+    fun readWebStorageSnapshot(): String = try {
+        webStorage.snapshot()
+    } catch (error: Throwable) {
+        Log.w(TAG, "cannot read the web-storage snapshot", error)
+        "{}"
+    }
+
+    @JavascriptInterface
+    fun setWebStorageItem(key: String, value: String) {
+        try {
+            webStorage.setItem(key, value)
+        } catch (error: Throwable) {
+            Log.w(TAG, "cannot persist a web-storage item", error)
+        }
+    }
+
+    @JavascriptInterface
+    fun removeWebStorageItem(key: String) {
+        try {
+            webStorage.removeItem(key)
+        } catch (error: Throwable) {
+            Log.w(TAG, "cannot remove a web-storage item", error)
+        }
+    }
+
+    @JavascriptInterface
+    fun clearWebStorage() {
+        try {
+            webStorage.clear()
+        } catch (error: Throwable) {
+            Log.w(TAG, "cannot clear web storage", error)
+        }
+    }
+
+    /**
+     * Tier 1.4: renderer-driven export keep-alive for exports that never
+     * open an [ExportStreams] session (GIF optimisation, pending save).
+     * Stream exports report through [ExportStreams] itself; either source
+     * holds [ExportForegroundService] up.
+     */
+    @JavascriptInterface
+    fun setExportActive(active: Boolean) {
+        ExportForegroundService.setBridgeActive(appContext, active)
+    }
     private val settings = SettingsStore(context)
+    private val webStorage = WebStorageStore(appContext)
     private val projects = ProjectStore(
         context = context,
         root = File(context.filesDir, "projects"),
@@ -521,6 +579,14 @@ class NativeBridge(
                 if (resolved == null) Log.w(TAG, "setCurrentVideoPath: unresolved input")
             }
             val options = args.optJSONObject(1)
+            // A JS stop that wakes after the native fallback already adopted
+            // this take re-sets the same path. That must not re-emit the
+            // session-changed event the editor reloads on — one adoption,
+            // one hydration (Tier 1.2). A genuinely new path differs from
+            // `currentVideo` and announces as before.
+            val alreadyCurrent = file != null && currentVideo != null && runCatching {
+                file.canonicalFile.path == currentVideo?.canonicalFile?.path
+            }.getOrDefault(false)
             currentVideo = file
             currentSession = file?.let {
                 sessionFor(it, options?.optBoolean(HIDE_OVERLAY_CURSOR, false) == true)
@@ -528,7 +594,7 @@ class NativeBridge(
             // The open editor listens for this to re-read the session's assets
             // after a take is adopted (useInitialEditorSource); it ignores
             // events whose `videoPath` is not the file it is showing.
-            currentSession?.let { emit(EVENT_SESSION_CHANGED, it) }
+            if (!alreadyCurrent) currentSession?.let { emit(EVENT_SESSION_CHANGED, it) }
             // Without this the editor hydrates the project that was open before
             // the recording instead of the recording.
             if (options?.optBoolean(PRESERVE_PROJECT_PATH, false) != true) {
@@ -1104,7 +1170,13 @@ class NativeBridge(
         // does not exist on Android.
         "setHasUnsavedChanges" -> JSONObject().put("success", true)
 
-        "setExportInProgress" -> JSONObject().put("success", true)
+        // The renderer's export session reports exporting / GIF-optimising /
+        // pending-save here; mirror it into the background keep-alive so the
+        // WebView renderer is not frozen mid-export.
+        "setExportInProgress" -> {
+            ExportForegroundService.setBridgeActive(appContext, args.optBoolean(0, false))
+            JSONObject().put("success", true)
+        }
 
         // Not a Linux desktop; only consulted after `getPlatform` says linux.
         "getLinuxWindowSystem" -> null
