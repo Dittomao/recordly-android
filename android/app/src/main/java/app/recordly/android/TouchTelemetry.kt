@@ -1348,9 +1348,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         // A scrolling list can invalidate the tree continuously. Only
         // coalesce background updates for a window we already covered.
         val current = clickSnapshots.firstOrNull()
+        val paneChanged = event.contentChangeTypes and PANE_CHANGES != 0
         val contentOnly = event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             current != null && current.windowId == event.windowId && current.packageName == source &&
-            event.contentChangeTypes and CONTROL_STATE_CHANGES == 0
+            event.contentChangeTypes and CONTROL_STATE_CHANGES == 0 && !paneChanged
         scheduleClickCacheRefresh(contentOnly)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             TouchTelemetry.countSignal("windows")
@@ -1523,7 +1524,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 if (snapshot == null || generation != clickCacheGeneration ||
                     active != TouchTelemetry.activeSegment()
                 ) return@post
-                clickSnapshots = (listOf(snapshot) + clickSnapshots).take(3)
+                clickSnapshots = (listOf(snapshot) + clickSnapshots).take(MAX_CLICK_SNAPSHOTS)
                 if (chromeMenuAnchor == null && snapshot.chromeMenu != null &&
                     (lastWindowPackage == null || lastWindowPackage == CHROME)
                 ) {
@@ -1535,18 +1536,42 @@ class TelemetryAccessibilityService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
+    private fun resolveExternalAppRoot(keyboard: String?): Pair<AccessibilityNodeInfo, String>? {
+        fun isExternal(pkg: String?): Boolean =
+            pkg != null && pkg != this.packageName && pkg != keyboard && pkg !in SYSTEM_PACKAGES
+
+        val active = rootInActiveWindow
+        if (active != null) {
+            val pkg = active.packageName?.toString()
+            if (isExternal(pkg)) return active to pkg!!
+            active.recycle()
+        }
+        // When an IME (e.g. Gboard) or system overlay owns focus,
+        // rootInActiveWindow returns it instead of the app behind it.
+        // Fall back to the topmost visible external application window so
+        // search results and suggestions keep getting cached while typing.
+        val appWindows = windows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { (if (it.isActive) 2 else 0) + (if (it.isFocused) 1 else 0) }
+        for (window in appWindows) {
+            val candidate = try {
+                window.root
+            } catch (_: RuntimeException) {
+                null
+            } ?: continue
+            val pkg = candidate.packageName?.toString()
+            if (isExternal(pkg)) return candidate to pkg!!
+            candidate.recycle()
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
     private fun buildClickSnapshot(active: Long, generation: Int, keyboard: String?): ClickSnapshot? {
         fun isCurrent() = generation == clickCacheGeneration && active == TouchTelemetry.activeSegment()
         if (!isCurrent()) return null
         val startedAt = SystemClock.uptimeMillis()
-        val root = rootInActiveWindow ?: return null
-        val packageName = root.packageName?.toString()
-        if (packageName == null || packageName == this.packageName ||
-            packageName == keyboard || packageName in SYSTEM_PACKAGES
-        ) {
-            root.recycle()
-            return null
-        }
+        val (root, packageName) = resolveExternalAppRoot(keyboard) ?: return null
         val windowId = root.windowId
         val bounds = HashMap<Long, Rect>()
         var chromeMenu: Rect? = null
@@ -1753,9 +1778,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 val node = queue.removeFirst()
                 visited++
                 try {
-                    if (nodeSourceNodeId(node) == nodeId && node.isVisibleToUser &&
-                        (node.isClickable || node.isLongClickable || node.isCheckable)
-                    ) {
+                    if (nodeSourceNodeId(node) == nodeId && node.isVisibleToUser) {
                         val rect = TouchTelemetry.normalizeInteractiveBounds(
                             Rect().also(node::getBoundsInScreen),
                         )
@@ -2560,9 +2583,9 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 if (clickableCount == 1 && clickableChild != null) return clickableChild
             }
             // An inner label can report a click while its clickable row carries
-            // the bounds. Walk at most two ancestors in that case.
+            // the bounds. Walk up to four ancestors for nested Compose controls.
             var parent = node.parent
-            repeat(2) {
+            repeat(4) {
                 val current = parent ?: return null
                 try {
                     if (current.isClickable && current.isEnabled && current.isVisibleToUser) {
@@ -2591,6 +2614,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val CONTENT_CHANGE_TYPE_CHECKED = 0x2000
         private const val CONTROL_STATE_CHANGES =
             AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION or CONTENT_CHANGE_TYPE_CHECKED
+        private const val PANE_CHANGES =
+            AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_APPEARED or
+                AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED or
+                AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_TITLE
         private const val CHROME = "com.android.chrome"
         private const val PLAY_STORE = "com.android.vending"
         private const val OXYGEN_HOME = "com.android.launcher"
@@ -2610,19 +2637,20 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val CLICK_CACHE_QUIET_MS = 180L
         private const val CLICK_CACHE_MIN_INTERVAL_MS = 650L
         private const val CLICK_CACHE_MAX_WAIT_MS = 850L
-        private const val CONTENT_QUIET_MS = 450L
-        private const val CONTENT_MIN_INTERVAL_MS = 2_500L
-        private const val CONTENT_MAX_WAIT_MS = 6_000L
+        private const val CONTENT_QUIET_MS = 300L
+        private const val CONTENT_MIN_INTERVAL_MS = 1_000L
+        private const val CONTENT_MAX_WAIT_MS = 2_000L
         private const val CLICK_CACHE_RETRY_MS = 100L
         private const val CLICK_CACHE_RETRY2_MS = 450L
         private const val CLICK_CACHE_MAX_AGE_MS = 15_000L
-        private const val CLICK_CACHE_BUILD_BUDGET_MS = 180L
+        private const val CLICK_CACHE_BUILD_BUDGET_MS = 700L
         private const val CLICK_CACHE_SEARCH_BUDGET_MS = 2_000L
         private const val MAX_CONCURRENT_CACHE_BUILDS = 1
-        private const val MAX_CLICK_CACHE_NODES = 450
+        private const val MAX_CLICK_SNAPSHOTS = 5
+        private const val MAX_CLICK_CACHE_NODES = 1_500
         private const val MAX_CLICK_CACHE_SEARCH_NODES = 3_000
-        private const val MAX_CLICK_CACHE_ENTRIES = 120
-        private const val MAX_CLICK_CACHE_CHILDREN = 32
+        private const val MAX_CLICK_CACHE_ENTRIES = 240
+        private const val MAX_CLICK_CACHE_CHILDREN = 64
         private const val INVALID_NODE_ID = 0x7fffffff7fffffffL
         private val SOURCE_NODE_ID_METHOD: Method? = try {
             AccessibilityRecord::class.java.getMethod("getSourceNodeId")

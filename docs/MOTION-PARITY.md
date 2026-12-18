@@ -961,3 +961,55 @@ after a successful send (verified on device), so the bridge reports only
 "handed off" at chooser launch; the dialog closes with guidance, keeps
 the draft, and never claims delivery. The approved camera motion,
 framing, timing, and export cadence above are unchanged by this work.
+
+### Nord 5 tap consistency and shortened-visit glide fix (2026-12-19)
+
+Two real OnePlus Nord 5 Play Store takes (`recording-20261219-012949.mp4`,
+`22.09 s`; `recording-20261218-223511.mp4`, `31.87 s`) showed missed taps on
+sheets, search rows, overflow menus and action buttons after rich pages or
+Gboard opened, plus jarring `100 ms` wide bounces between normal-cadence taps:
+
+- **Tap recognition (`TouchTelemetry.kt`):**
+  - Restored off-main-thread click-bounds snapshot budgets cut in `b88fa33`
+    (`450 → 1,500` nodes, `180 → 700 ms`, `120 → 240` entries, `32 → 64`
+    children, `contentOnly` debounce `450/2500/6000 → 300/1000/2000 ms`), and
+    retained `5` snapshots (up from `3`) so popups do not evict the underlying
+    screen.
+  - `buildClickSnapshot` now uses `resolveExternalAppRoot`, falling back from
+    `rootInActiveWindow` to the topmost external `TYPE_APPLICATION` window so
+    Play Store rows remain cached while Gboard is visible.
+  - Added `PANE_CHANGES` (`PANE_APPEARED` / `PANE_DISAPPEARED` / `PANE_TITLE`)
+    to the non-`contentOnly` mask so in-app sheets and Compose routes prime the
+    cache immediately instead of waiting for the content debounce.
+  - Extended clickable-ancestor walk in `boundsOf` (`2 → 4` levels) and let
+    `findNodeBoundsById` accept an exact event `nodeId` match even when
+    `isClickable` is false (still requiring `isVisibleToUser` and
+    non-oversized bounds).
+- **Zoom glide (`touchZoomPolicy.ts`):**
+  - Both Nord 5 takes contained `1533–1620 ms` outgoing blocks separated from
+    the next visit by exactly `100 ms` (`zoom-2 → 3` in `012949`; `zoom-8 → 9`
+    and `zoom-10 → 11` in `223511`). Raising `TOUCH_PAN_BELOW_MS` from `1500`
+    to `TOUCH_DEFAULT_DURATION_MS` (`2000`) glides across the `100 ms` seam
+    whenever the next tap cut the visit short, while keeping full `2000 ms`
+    visits and wider gaps returning to wide.
+- **Blur & curve verification against Windows `portfolio.mp4`:**
+  - `portfolio.mp4` (`9.5–11.4 s`): peak `1.496×`, `10–90%` `433/433 ms`,
+    `>=90%` `617 ms`, `>=99%` `217 ms`, steps `+2.36% / -1.84%`, max step
+    change `0.71%/frame`, Laplacian sharpness drop `~79–90%` in / `~77–87%` out.
+  - Fresh API 37 Clock export (`dev/verification/android-motion-parity.mp4`,
+    `576×1280`, `1,060` frames, `60/1` fps, `0.00067 ms` max interval error):
+    - `zoom-1 → zoom-2`: peak `1.504×`, `417/417 ms` in/out, pan displacement
+      `25.80%`, largest step `1.08%`, `90–99%` `233 ms`, `98.72%` at contact,
+      end `1.004×`.
+    - `zoom-3`: peak `1.501×`, `400/400 ms` in/out, `>=90%` `633 ms`, `>=99%`
+      `250 ms`, steps `+2.37% / -1.86%`, max step change `0.68%/frame`, end
+      `1.001×`.
+    - `zoom-4`: peak `1.500×`, `400/417 ms` in/out, `>=90%` `633 ms`, `>=99%`
+      `250 ms`, steps `+2.36% / -1.86%`, max step change `0.62%/frame`, end
+      `1.000×`.
+    - `zoom-3` Laplacian sharpness drop at `zoomMotionBlur = 0.20`: `84%` in
+      (`280.7 → 44.9`), `83%` out (`280.7 → 48.2`), returning fully sharp
+      (`279.9–295.3`) — matching `portfolio.mp4` closely, so `0.20` is kept.
+  - Nord 5 real-device re-check pending reconnect (`b4ba93a8` disconnected
+    during APK verification); `cache/last-tap-counts.txt` on the debug build
+    will confirm exact Play Store counters on the next take.

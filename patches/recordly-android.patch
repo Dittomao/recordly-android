@@ -35776,10 +35776,10 @@ index 41ab1d2c..531cf3d2 100644
  		const canExpand = duration >= window.end - window.start && minStart <= maxStart;
 diff --git a/src/components/video-editor/touchZoomPolicy.test.ts b/src/components/video-editor/touchZoomPolicy.test.ts
 new file mode 100644
-index 00000000..4e57a1d4
+index 00000000..6d6c5ca6
 --- /dev/null
 +++ b/src/components/video-editor/touchZoomPolicy.test.ts
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,577 @@
 +import { describe, expect, it } from "vitest";
 +import { CURSOR_MOTION_PRESETS } from "./cursorMotionPresets";
 +import { buildInteractionZoomSuggestions } from "./timeline/zoomSuggestionUtils";
@@ -36302,13 +36302,67 @@ index 00000000..4e57a1d4
 +		expect(touchZoomDepth(center, { width: 0.35, height: 0.1 })).toBe(2);
 +		expect(touchZoomDepth(center, { width: 0.88, height: 0.24 })).toBe(2);
 +	});
++
++	it("glides across a 100 ms gap when a 1.5–1.99 s visit was cut short, and stays wide after a full 2 s visit", () => {
++		// Nord 5 regression: taps 1.63–1.72 s apart produce 1533–1620 ms blocks
++		// with a 100 ms gap. Previously TOUCH_PAN_BELOW_MS=1500 forced a jarring
++		// 6-frame dip to 1.0x between them.
++		const shortOpts = {
++			connectZooms: true,
++			...CURSOR_MOTION_PRESETS.focused,
++			connectedZoomGapMs: TOUCH_CONNECTED_GAP_MS,
++			connectedZoomDurationMs: TOUCH_CONNECTED_DURATION_MS,
++		};
++		const shortened = [
++			{
++				id: "z1",
++				startMs: 7365,
++				endMs: 8985,
++				depth: 2 as const,
++				focus: { cx: 0.8888, cy: 0.0857 },
++				focusSpace: "source" as const,
++				mode: "auto" as const,
++				fitTransitions: true,
++			},
++			{
++				id: "z2",
++				startMs: 9085,
++				endMs: 9936,
++				depth: 2 as const,
++				focus: { cx: 0.7, cy: 0.9394 },
++				focusSpace: "source" as const,
++				mode: "auto" as const,
++				fitTransitions: true,
++			},
++		];
++		const midShort = findDominantRegion(shortened, 9035, shortOpts);
++		expect(midShort.transition).not.toBeNull();
++		expect(midShort.strength).toBeGreaterThan(0.9);
++		expect(midShort.blendedScale).toBeCloseTo(ZOOM_DEPTH_SCALES[2], 3);
++
++		const fullVisit = [
++			{ ...shortened[0], endMs: shortened[0].startMs + TOUCH_DEFAULT_DURATION_MS },
++			{
++				...shortened[1],
++				startMs: shortened[0].startMs + TOUCH_DEFAULT_DURATION_MS + TOUCH_WIDE_BEAT_MS,
++				endMs: shortened[0].startMs + TOUCH_DEFAULT_DURATION_MS + TOUCH_WIDE_BEAT_MS + 1200,
++			},
++		];
++		const midFull = findDominantRegion(
++			fullVisit,
++			fullVisit[0].endMs + TOUCH_WIDE_BEAT_MS / 2,
++			shortOpts,
++		);
++		expect(midFull.transition).toBeNull();
++		expect(midFull.strength).toBe(0);
++	});
 +});
 diff --git a/src/components/video-editor/touchZoomPolicy.ts b/src/components/video-editor/touchZoomPolicy.ts
 new file mode 100644
-index 00000000..f3b92bdf
+index 00000000..e3f56006
 --- /dev/null
 +++ b/src/components/video-editor/touchZoomPolicy.ts
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,94 @@
 +import type { ZoomDepth, ZoomFocus } from "./types";
 +
 +/**
@@ -36344,9 +36398,10 @@ index 00000000..f3b92bdf
 +export const TOUCH_SCREEN_CHANGE_SETTLE_MS = 180;
 +// Navigation that replaces the whole screen may release early.
 +export const TOUCH_MIN_FULL_VISIT_MS = 1150;
-+// At under ~1.6 s between presses there isn't room for a clean return
-+// and another approach. The 100 ms lane gap is included in that interval.
-+export const TOUCH_PAN_BELOW_MS = 1500;
++// Any visit cut short by the next tap (before its full default duration)
++// has no real wide beat left. Glide across the 100 ms seam instead of
++// bouncing wide for 6 frames and slamming straight back in.
++export const TOUCH_PAN_BELOW_MS = TOUCH_DEFAULT_DURATION_MS;
 +const TOUCH_REPEAT_FOCUS_RADIUS = 0.12;
 +
 +export type TouchTargetSize = {

@@ -139,9 +139,10 @@ never commit its media.
 
 - 250 ms lead; 2000 ms default visit (975 ms in/out, 50 ms stationary).
   Match the full Windows travel, including slow settling, not just peak speed.
-  Keep a 100 ms wide beat between spaced visits. Automatic visits under
-  1500 ms can glide into a neighbor across gaps up to 100 ms with a
-  distance-sensitive 1000–1300 ms pan when space allows. Ease through the tap
+  Keep a 100 ms wide beat between spaced visits. Automatic visits cut short
+  before their full 2000 ms default can glide into a neighbor across gaps up to
+  100 ms with a distance-sensitive 1000–1300 ms pan when space allows. Ease
+  through the tap
   (~98.6% framed) and carry the settling tail into quick turns. Leave at
   least 300 ms after the final release.
 - Nearby rapid repeats can share a visit. Distinct targets get their own visit
@@ -214,10 +215,12 @@ The reference measurements and the verified outputs are in
 - `ScreenCaptureService` caps capture longest edge at `1920 px`
   (`MAX_CAPTURE_LONG_EDGE`), matching phone FHD export while normalizing
   `TouchTelemetry` against raw display bounds.
-- `TouchTelemetry` bounds click-cache snapshots (`450` nodes / `180 ms`) and
-  debounces `contentOnly` updates (`450 / 2500 / 6000 ms`) so active
-  scrolling settles before querying the foreground app; idle heartbeat and
-  subscription checks back off when no capture is active.
+- `TouchTelemetry` keeps off-main-thread click-cache snapshots bounded
+  (`1,500` nodes / `700 ms` / `240` entries / `64` children, `5` snapshots),
+  resolves the topmost external app window behind Gboard/overlays, primes
+  immediately on `PANE_CHANGES`, and debounces `contentOnly` updates
+  (`300 / 1000 / 2000 ms`); idle heartbeat and subscription checks back off
+  when no capture is active.
 - Keep Chrome toolbar/popup lookups off the accessibility main thread and the
   snapshot worker; target the concrete window, require a confirmed menu list
   and real toolbar bounds, and never guess tap coordinates.
