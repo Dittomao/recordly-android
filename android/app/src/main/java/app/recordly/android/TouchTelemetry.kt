@@ -468,6 +468,10 @@ object PopupSnapshotSelector {
         packageOf: (T) -> String,
         finishedAtOf: (T) -> Long,
         completeOf: (T) -> Boolean,
+        // Pre-tap builds that finished just after the tap are still eligible
+        // (see SnapshotEligibility); callers with a startedAt pass it here.
+        // The default keeps finishedAt-only callers source-compatible.
+        startedAtOf: (T) -> Long = { finishedAtOf(it) },
         rectsOf: (T) -> List<PopupAnchorInference.IntRect>,
         popup: PopupAnchorInference.IntRect,
         displayW: Int,
@@ -477,7 +481,9 @@ object PopupSnapshotSelector {
         val eligible = snapshots
             .filter { snap ->
                 windowIdOf(snap) != popupWindowId &&
-                    (atUptime - finishedAtOf(snap)) in 0L..maxAgeMs
+                    SnapshotEligibility.isSnapshotEligible(
+                        startedAtOf(snap), finishedAtOf(snap), atUptime, maxAgeMs,
+                    )
             }
             .sortedWith(
                 compareByDescending<T> { completeOf(it) }
@@ -522,13 +528,761 @@ object HomeRefreshPolicy {
     /**
      * Delay before refresh [attempt], or null when no further refresh should
      * be scheduled. Attempt 0 is the unconditional settle refresh; later
-     * attempts continue only while [iconCount] is still zero.
+     * attempts continue only while [iconCount] is still zero — or while the
+     * last read was [incomplete] (node/time cap hit), even with icons in
+     * hand, so a partial page/drawer read keeps retrying for the rest
+     * without ever replacing fuller data (see HomeIconCache.merge).
      */
-    fun nextDelayMs(attempt: Int, iconCount: Int): Long? {
+    fun nextDelayMs(attempt: Int, iconCount: Int, incomplete: Boolean = false): Long? {
         if (attempt == 0) return RETRY_DELAYS_MS[0]
-        if (iconCount > 0) return null
+        if (iconCount > 0 && !incomplete) return null
         return RETRY_DELAYS_MS.getOrNull(attempt)
     }
+}
+
+/**
+ * Pure Home-launch decisions shared by the service paths and JVM tests:
+ * entry detection for third-party launchers, the never-clear-on-unmatched
+ * rule, merged icon sources, dock-splash timeout flushing, label matching,
+ * window re-resolution, and window-transition firing. No Android types —
+ * callers supply packages, class names, uptimes and plain maps.
+ */
+object HomeLaunchPolicy {
+
+    /** Home state older than this is stale and must not synth a late launch. */
+    const val HOME_STATE_EXPIRY_MS: Long = 30_000L
+
+    /** A dock splash with no main-activity WIN_STATE flushes after this delay. */
+    const val DOCK_SPLASH_FLUSH_MS: Long = 500L
+
+    private const val PREDICTED_PREFIX = "Predicted app:"
+
+    fun isHomeStateExpired(homeEnteredAt: Long, nowUptime: Long): Boolean =
+        homeEnteredAt > 0L && nowUptime - homeEnteredAt > HOME_STATE_EXPIRY_MS
+
+    /**
+     * Home entry: a resolved Home package whose class is not Recents —
+     * regardless of whether the class name contains "Launcher" (null class
+     * and launchers like Niagara/Nova count). Recents is the exception: it
+     * is the task switcher, not Home.
+     */
+    fun isHomeEntry(source: String?, className: String?, homePackages: Set<String>): Boolean {
+        if (source == null || source !in homePackages) return false
+        return className?.contains("Recents", ignoreCase = true) != true
+    }
+
+    /** Home state is consumed only by a matched launch whose synth emitted. */
+    fun shouldClearHomeOnLaunch(iconPresent: Boolean, activationAccepted: Boolean): Boolean =
+        iconPresent && activationAccepted
+
+    /** Effective launch icons: last-good underlay, visible read wins per key. */
+    fun <T> effectiveIcons(
+        lastGood: Map<String, T>,
+        visible: Map<String, T>,
+    ): Map<String, T> = lastGood + visible
+
+    fun effectiveSource(visibleCount: Int, lastGoodCount: Int): String = when {
+        visibleCount > 0 && lastGoodCount > 0 -> "merged"
+        visibleCount > 0 -> "visible"
+        lastGoodCount > 0 -> "lastGood"
+        else -> "none"
+    }
+
+    /**
+     * Latches `homeClickSeen` only for an accepted tap: the tap was accepted
+     * by TouchTelemetry, came from the active Home package itself, and is
+     * stamped at/after Home entry. Rejected retries and pre-entry taps
+     * never suppress a later synthetic launch.
+     */
+    fun shouldLatchHomeClick(
+        accepted: Boolean,
+        source: String?,
+        homePackage: String?,
+        tapAtUptime: Long,
+        homeEnteredAt: Long,
+    ): Boolean =
+        accepted && source != null && homePackage != null && source == homePackage &&
+            homeEnteredAt > 0L && tapAtUptime >= homeEnteredAt
+
+    /**
+     * Timed dock-splash flush: due once [DOCK_SPLASH_FLUSH_MS] elapsed since
+     * the splash, while neither a latched launcher click nor any accepted
+     * launcher tap already covers this launch.
+     */
+    fun shouldFlushDockSplash(
+        nowUptime: Long,
+        splashAtUptime: Long,
+        splashTarget: String?,
+        homePackage: String?,
+        homeClickSeen: Boolean,
+        hasAcceptedLauncherTap: Boolean,
+    ): Boolean =
+        splashTarget != null && homePackage != null && !homeClickSeen &&
+            !hasAcceptedLauncherTap && nowUptime - splashAtUptime >= DOCK_SPLASH_FLUSH_MS
+
+    /** Cache the resolved Home set only when PackageManager actually answered. */
+    fun shouldCacheHomePackages(queriedCount: Int): Boolean = queriedCount > 0
+
+    /** Purely-numeric labels (notification badges like "3") are never app names. */
+    fun isPurelyNumericBadge(label: String?): Boolean {
+        val trimmed = label?.trim().orEmpty()
+        return trimmed.isNotEmpty() && trimmed.all { it.isDigit() }
+    }
+
+    /**
+     * First candidate (text, contentDescription, then child labels) that
+     * resolves through [labels]; blanks, purely-numeric badges and the
+     * Pixel "Predicted app:" prefix never match another app's label.
+     */
+    fun firstMatchingPackage(candidates: List<String?>, labels: Map<String, String>): String? {
+        for (candidate in candidates) {
+            val cleaned = candidate?.trim()?.removePrefix(PREDICTED_PREFIX)?.trim()
+            if (cleaned.isNullOrEmpty() || isPurelyNumericBadge(cleaned)) continue
+            labels[cleaned]?.let { return it }
+        }
+        return null
+    }
+
+    /** First package wins a label collision; later duplicates never delete it. */
+    fun putLabelFirstWins(map: MutableMap<String, String>, label: String, pkg: String): Boolean {
+        if (map.containsKey(label)) return false
+        map[label] = pkg
+        return true
+    }
+
+    /** Dock + workspace duplicates keep the first valid rect; never ban the app. */
+    fun <T> putFirstWins(map: MutableMap<String, T>, key: String, value: T): Boolean {
+        if (map.containsKey(key)) return false
+        map[key] = value
+        return true
+    }
+
+    /**
+     * Re-resolve the Home window after a launcher recreate remaps ids: the
+     * entry-captured [preferredWindowId] wins when it still carries
+     * [homePackage]; otherwise the first window carrying the package wins.
+     */
+    fun windowIdForPackage(
+        windows: List<Pair<Int, String?>>,
+        preferredWindowId: Int,
+        homePackage: String,
+    ): Int? {
+        if (windows.any { (id, pkg) -> id == preferredWindowId && pkg == homePackage }) {
+            return preferredWindowId
+        }
+        return windows.firstOrNull { (_, pkg) -> pkg == homePackage }?.first
+    }
+
+    /**
+     * Fires on a package change (including null-class WIN_STATEs and leaving
+     * Home) or a same-package activity-class change. Pure comparison for
+     * JVM tests; the caller supplies the activity look of the new class.
+     */
+    fun shouldFireWindowTransition(
+        previousPackage: String?,
+        newPackage: String?,
+        previousClass: String?,
+        newClass: String?,
+        looksLikeActivity: Boolean,
+    ): Boolean {
+        if (newPackage == null) return false
+        if (newPackage != previousPackage) return true
+        return looksLikeActivity && newClass != null && newClass != previousClass &&
+            newClass.endsWith("Activity")
+    }
+}
+
+/**
+ * Last-known-good Home icon bounds, kept across Home visits within one
+ * take. A later Home visit can read zero icons (launcher animation/label
+ * cache races reported `srcNull` sources for every settle attempt) while
+ * the icons from the previous visit are still exactly where the user taps
+ * them, so an empty re-read must never wipe the last good map. The cache
+ * is keyed to one launcher package and one display size: it is replaced
+ * only by a non-empty read for that package at that size, and cleared on
+ * rotation/display-size change and at capture-session boundaries — never
+ * on an ordinary return to Home.
+ *
+ * Pure geometry over plain [PopupAnchorInference.IntRect]s — deliberately
+ * free of Android types so it is unit-testable on the JVM.
+ */
+class HomeIconCache {
+
+    private var icons: Map<String, PopupAnchorInference.IntRect> = emptyMap()
+    private var recordedPackage: String? = null
+    private var recordedDisplayW = 0
+    private var recordedDisplayH = 0
+
+    val size: Int get() = icons.size
+
+    /**
+     * Records [candidate] as the last-known-good map for [launcherPackage]
+     * at [displayW] x [displayH]. Empty candidates (and missing package or
+     * degenerate display sizes) leave the previous map untouched. Returns
+     * true when the cache was replaced.
+     */
+    fun record(
+        launcherPackage: String?,
+        candidate: Map<String, PopupAnchorInference.IntRect>,
+        displayW: Int,
+        displayH: Int,
+    ): Boolean {
+        if (launcherPackage.isNullOrBlank() || candidate.isEmpty() ||
+            displayW <= 0 || displayH <= 0
+        ) {
+            return false
+        }
+        icons = candidate.toMap()
+        recordedPackage = launcherPackage
+        recordedDisplayW = displayW
+        recordedDisplayH = displayH
+        return true
+    }
+
+    /**
+     * Merges [candidate] per-package into the cache for [launcherPackage] at
+     * [displayW] x [displayH]: rects present in the new read win, newly seen
+     * packages are added, and packages missing from this read are retained —
+     * opening a drawer/folder (a partial page) or hitting the node/time cap
+     * ([incomplete]) must never wipe icons read on an earlier page. When the
+     * launcher or display size differs the candidate replaces wholesale,
+     * exactly like [record]. Empty candidates change nothing. Returns true
+     * when the merged map differs from what was cached.
+     */
+    fun merge(
+        launcherPackage: String?,
+        candidate: Map<String, PopupAnchorInference.IntRect>,
+        displayW: Int,
+        displayH: Int,
+        incomplete: Boolean = false,
+    ): Boolean {
+        if (launcherPackage.isNullOrBlank() || candidate.isEmpty() ||
+            displayW <= 0 || displayH <= 0
+        ) {
+            return false
+        }
+        // An incomplete (capped) read still merges additively: it can add
+        // or refresh rects, but it can never shrink the fuller map.
+        if (launcherPackage != recordedPackage ||
+            displayW != recordedDisplayW || displayH != recordedDisplayH
+        ) {
+            return record(launcherPackage, candidate, displayW, displayH)
+        }
+        val merged = icons + candidate
+        val changed = merged != icons
+        icons = merged
+        return changed
+    }
+
+    /**
+     * The last-known-good map for [launcherPackage], or null when it was
+     * recorded for a different launcher, at a different display size, or
+     * not at all. Bounds from another launcher or orientation must never
+     * be projected onto the current Home screen.
+     */
+    fun fallbackFor(
+        launcherPackage: String?,
+        displayW: Int,
+        displayH: Int,
+    ): Map<String, PopupAnchorInference.IntRect>? {
+        if (launcherPackage.isNullOrBlank() || launcherPackage != recordedPackage ||
+            icons.isEmpty() || displayW <= 0 || displayH <= 0 ||
+            displayW != recordedDisplayW || displayH != recordedDisplayH
+        ) {
+            return null
+        }
+        return icons
+    }
+
+    /**
+     * Drops the cache when the display moved to a different size (rotation
+     * swaps width/height): every cached bound lives in the old space.
+     * Returns true when anything was dropped.
+     */
+    fun onDisplaySizeChanged(newDisplayW: Int, newDisplayH: Int): Boolean {
+        if (recordedDisplayW <= 0 || recordedDisplayH <= 0) return false
+        if (newDisplayW == recordedDisplayW && newDisplayH == recordedDisplayH) return false
+        clear()
+        return true
+    }
+
+    /** Session reset: bounds never carry across captures. */
+    fun clear() {
+        icons = emptyMap()
+        recordedPackage = null
+        recordedDisplayW = 0
+        recordedDisplayH = 0
+    }
+}
+
+/**
+ * Whether a `TYPE_VIEW_FOCUSED` source is a small real button that a tap
+ * focused without emitting `TYPE_VIEW_CLICKED` (seen in WebViews: a `+`
+ * attach `android.widget.Button` produced only FOCUSED). Deliberately
+ * narrow: only standard button-role class names, only small geometry.
+ * Full-width sheet rows and container classes (FrameLayout, LinearLayout,
+ * ViewGroup, WebView, ScrollView, RecyclerView, …) are rejected, as are
+ * non-clickable nodes — focus alone on those is navigation, not a tap.
+ * Callers keep the existing window-settle and focus-repeat guards and emit
+ * with `onlyIfNoRecentTap`, so a real CLICKED for the same tap still wins
+ * and an autofocused dialog button cannot double-fire.
+ *
+ * Pure geometry over plain [PopupAnchorInference.IntRect]s — deliberately
+ * free of Android types so it is unit-testable on the JVM.
+ */
+object FocusedButtonPolicy {
+
+    private val BUTTON_SUFFIXES = listOf(
+        ".Button",
+        ".ImageButton",
+        ".FloatingActionButton",
+        ".ToggleButton",
+        ".Chip",
+    )
+
+    fun isFocusableButtonCandidate(
+        className: String?,
+        rect: PopupAnchorInference.IntRect,
+        displayW: Int,
+        displayH: Int,
+        isClickable: Boolean,
+    ): Boolean {
+        if (!isClickable || className == null) return false
+        if (BUTTON_SUFFIXES.none { className.endsWith(it) }) return false
+        if (displayW <= 0 || displayH <= 0) return false
+        val width = rect.width
+        val height = rect.height
+        if (width <= 0 || height <= 0) return false
+        return width <= 0.35 * displayW && height <= 0.16 * displayH
+    }
+}
+
+/**
+ * Shared snapshot-eligibility rule for pre-tap click-cache snapshots and
+ * generic-popup snapshots. A snapshot whose build *started* at or before the
+ * tap may finish slightly after it (the tree was read while the tap landed);
+ * rejecting it purely because `finishedAt > at` loses exactly the freshest
+ * bounds. Eligibility therefore requires `startedAt <= at` (small clock
+ * tolerance) and an age of `at - finishedAt` inside `-buildBudget..maxAgeMs`:
+ * finishing up to one build budget after the tap is fine, finishing long
+ * after it (or starting after it) is a different screen's data.
+ *
+ * Pure arithmetic — unit-testable on the JVM.
+ */
+object SnapshotEligibility {
+
+    /** Mirrors TelemetryAccessibilityService.CLICK_CACHE_BUILD_BUDGET_MS (700 ms). */
+    const val BUILD_BUDGET_MS: Long = 700L
+
+    /** Snapshots starting up to this far after the tap still count (clock skew). */
+    const val START_TOLERANCE_MS: Long = 50L
+
+    fun isSnapshotEligible(
+        startedAt: Long,
+        finishedAt: Long,
+        at: Long,
+        maxAgeMs: Long,
+    ): Boolean {
+        if (maxAgeMs < 0L) return false
+        if (startedAt > at + START_TOLERANCE_MS) return false
+        return (at - finishedAt) in -BUILD_BUDGET_MS..maxAgeMs
+    }
+}
+
+/**
+ * Cross-distance arbitration between semantic `TYPE_VIEW_FOCUSED` taps and
+ * the real `TYPE_VIEW_CLICKED` / `TYPE_VIEW_LONG_CLICKED` /
+ * `TYPE_VIEW_SELECTED` activation for the *same* physical tap.
+ *
+ * Proven failure (Chrome search-pill `+`, recording-20261219-142414): one tap
+ * emitted FOCUSED(19662) → FOCUSED(19675, bar shifted ≥52 px while expanding)
+ * → CLICKED(19718). The old same-center repeat guard (≤24 px) and the old
+ * semantic dedupe (dx,dy < 0.03) both missed across that distance, firing
+ * immediately missed the real click by ~56 ms, and the editor built a
+ * glitchy 3-tap zoom. The fix is temporal, not spatial: a semantic FOCUSED
+ * is *deferred* for [FOCUSED_REAL_CLICK_GRACE_MS]; a real click for the same
+ * package landing inside the grace cancels the pending FOCUSED regardless of
+ * distance (the real click carries the exact target and eventTime), and a
+ * second FOCUSED for the same package inside [FOCUSED_PENDING_REPLACE_WINDOW_MS]
+ * replaces the pending one (latest rect wins — the expanding-bar case) unless
+ * it is a same-center repeat of the pending one. If the grace expires, or the
+ * session/clock ends (flush), the deferred FOCUSED emits at its original
+ * eventTime so a standalone FOCUSED-only tap (e.g. a WebView `+` Button) and
+ * a final tap right before Stop are never lost.
+ *
+ * Pure state machine over plain values — unit-testable on the JVM.
+ */
+object FocusArbitration {
+
+    /** How long a semantic FOCUSED waits for a real click to supersede it. */
+    const val FOCUSED_REAL_CLICK_GRACE_MS: Long = 160L
+
+    /** A newer same-package FOCUSED replaces a pending one within this window. */
+    const val FOCUSED_PENDING_REPLACE_WINDOW_MS: Long = 300L
+
+    /** Same-center FOCUSED repeats inside this window are one tap, not two. */
+    const val FOCUS_REPEAT_WINDOW_MS: Long = 450L
+
+    /** Same viewId / same text-input class duplicates inside this window are one tap. */
+    const val EXPANDING_BAR_DEDUPE_MS: Long = 250L
+
+    /** A real click this soon after an already-emitted FOCUSED retracts it. */
+    const val REAL_CLICK_RETRACT_AFTER_EMIT_MS: Long = 200L
+
+    /** Same-center repeat tolerance in current-display pixels. */
+    const val REPEAT_CENTER_TOLERANCE_PX: Int = 24
+
+    fun shouldCancelPendingFocused(pendingAtUptime: Long, incomingRealAtUptime: Long): Boolean =
+        abs(incomingRealAtUptime - pendingAtUptime) <= FOCUSED_REAL_CLICK_GRACE_MS
+
+    fun isSameCenterRepeat(
+        previousAtUptime: Long,
+        previousCenterXPx: Int,
+        previousCenterYPx: Int,
+        atUptime: Long,
+        centerXPx: Int,
+        centerYPx: Int,
+    ): Boolean =
+        atUptime - previousAtUptime in 0L..FOCUS_REPEAT_WINDOW_MS &&
+            abs(centerXPx - previousCenterXPx) <= REPEAT_CENTER_TOLERANCE_PX &&
+            abs(centerYPx - previousCenterYPx) <= REPEAT_CENTER_TOLERANCE_PX
+
+    /**
+     * Expanding-bar duplicate: same package, and either the same viewId or
+     * the same text-input class, within [EXPANDING_BAR_DEDUPE_MS] — regardless
+     * of how far the rect shifted while the bar animated open.
+     */
+    fun isExpandingBarDuplicate(
+        previousPackage: String?,
+        previousViewId: String?,
+        previousClassName: String?,
+        previousIsTextInput: Boolean,
+        previousAtUptime: Long,
+        packageName: String?,
+        viewId: String?,
+        className: String?,
+        isTextInput: Boolean,
+        atUptime: Long,
+    ): Boolean {
+        if (previousPackage != packageName) return false
+        if (atUptime - previousAtUptime !in 0L..EXPANDING_BAR_DEDUPE_MS) return false
+        val sameViewId = previousViewId != null && previousViewId == viewId
+        val sameInputClass = previousIsTextInput && isTextInput &&
+            previousClassName != null && previousClassName == className
+        return sameViewId || sameInputClass
+    }
+
+    /**
+     * A `TYPE_VIEW_FOCUSED` source captured once at event time stays
+     * acceptable even if `isFocused` has already flipped false by the second
+     * read (an opening sheet stole focus): the OS fired the focus event on
+     * that node, and visible+enabled plus a text-input or small-button match
+     * is the real acceptance test. `isFocused` is deliberately not a parameter.
+     */
+    fun isAcceptableFocusedWithoutLiveFocus(
+        isVisibleToUser: Boolean,
+        isEnabled: Boolean,
+        isTextInput: Boolean,
+        isButtonCandidate: Boolean,
+    ): Boolean =
+        isVisibleToUser && isEnabled && (isTextInput || isButtonCandidate)
+
+    /**
+     * Distance-free retract window: a real click this close (either order —
+     * out-of-order retries can carry the earlier eventTime) to a semantic
+     * FOCUSED for the same package supersedes it, however far the rects sit
+     * apart. The Ask-bar phantom (FOCUSED rel19398 cy=0.5077, CLICKED
+     * rel19399 cy=0.9468, +1 ms) escaped the spatial same-center dedupe
+     * across the layout shift; this temporal check is the backstop.
+     */
+    fun isWithinRealClickRetractWindow(focusedAtUptime: Long, realAtUptime: Long): Boolean =
+        abs(realAtUptime - focusedAtUptime) <= REAL_CLICK_RETRACT_AFTER_EMIT_MS
+
+    /**
+     * [previousSemantic] tap is retracted by a real click when the click is
+     * not itself semantic, shares the (non-null) package, and lands inside
+     * [isWithinRealClickRetractWindow] — regardless of cx/cy distance.
+     */
+    fun shouldRetractSemanticForRealClick(
+        semanticSource: String?,
+        semanticAtUptime: Long?,
+        semantic: Boolean,
+        realSource: String?,
+        realAtUptime: Long,
+    ): Boolean =
+        semantic && semanticSource != null && semanticSource == realSource &&
+            semanticAtUptime != null &&
+            isWithinRealClickRetractWindow(semanticAtUptime, realAtUptime)
+
+    /**
+     * A pending/emitted FOCUSED must not emit when the most recent accepted
+     * tap for the same package is a *real* click inside the retract window
+     * (the click was processed first — retry/out-of-order — so arbitrator
+     * cancellation never sees the focused tap). Distance-free by design.
+     */
+    fun shouldSuppressFocusedEmitForRealClick(
+        previousSource: String?,
+        previousSemantic: Boolean,
+        previousAtUptime: Long?,
+        pendingSource: String?,
+        pendingAtUptime: Long,
+    ): Boolean =
+        !previousSemantic && previousSource != null && previousSource == pendingSource &&
+            previousAtUptime != null &&
+            isWithinRealClickRetractWindow(previousAtUptime, pendingAtUptime)
+}
+
+/**
+ * Stateful half of [FocusArbitration]: at most one pending semantic FOCUSED,
+ * plus the last emitted FOCUSED for post-emit repeat/expanding dedupe and
+ * real-click retraction. Pure — no Android types, no clocks (callers supply
+ * uptimes), so the exact forensic sequences replay as unit tests.
+ */
+class FocusArbitrator {
+
+    data class Pending(
+        val atUptime: Long,
+        val pkg: String?,
+        val viewId: String?,
+        val className: String?,
+        val isTextInput: Boolean,
+        val centerXPx: Int,
+        val centerYPx: Int,
+        val cx: Double,
+        val cy: Double,
+        val targetWidth: Double,
+        val targetHeight: Double,
+    )
+
+    sealed interface FocusOutcome {
+        data class Deferred(val pending: Pending) : FocusOutcome
+        data class Replaced(val pending: Pending, val replaced: Pending) : FocusOutcome
+        data class DeferredWithFlushedPrevious(
+            val pending: Pending,
+            val flushed: Pending,
+        ) : FocusOutcome
+        object SuppressedRepeat : FocusOutcome
+        object SuppressedExpanding : FocusOutcome
+    }
+
+    sealed interface RealClickOutcome {
+        data class CancelledPending(val pending: Pending) : RealClickOutcome
+        data class RetractedEmitted(val pending: Pending) : RealClickOutcome
+        object None : RealClickOutcome
+    }
+
+    var pending: Pending? = null
+        private set
+
+    private var lastEmitted: Pending? = null
+
+    var suppressedByClick: Int = 0
+        private set
+
+    var emittedCount: Int = 0
+        private set
+
+    fun reset() {
+        pending = null
+        lastEmitted = null
+        suppressedByClick = 0
+        emittedCount = 0
+    }
+
+    fun hasPendingFor(pkg: String?): Boolean = pending?.pkg == pkg
+
+    fun onFocused(candidate: Pending): FocusOutcome {
+        val current = pending
+        if (current != null) {
+            val delta = abs(candidate.atUptime - current.atUptime)
+            val replaceable = candidate.pkg == current.pkg &&
+                delta <= FocusArbitration.FOCUSED_PENDING_REPLACE_WINDOW_MS
+            if (replaceable) {
+                // Same-center repeat of the pending tap: keep the first
+                // (earliest-correct eventTime); a shifted rect (expanding
+                // bar) is the cleaner, later sighting and wins.
+                if (FocusArbitration.isSameCenterRepeat(
+                        current.atUptime, current.centerXPx, current.centerYPx,
+                        candidate.atUptime, candidate.centerXPx, candidate.centerYPx,
+                    ) || candidate.atUptime < current.atUptime
+                ) {
+                    return FocusOutcome.SuppressedRepeat
+                }
+                pending = candidate
+                return FocusOutcome.Replaced(candidate, current)
+            }
+            // Different package, or the pending tap outlived its replace
+            // window unsent (its grace timer missed): emit it now, defer this one.
+            pending = candidate
+            lastEmitted = current
+            emittedCount++
+            return FocusOutcome.DeferredWithFlushedPrevious(candidate, current)
+        }
+        val emitted = lastEmitted
+        if (emitted != null && emitted.pkg == candidate.pkg) {
+            if (FocusArbitration.isExpandingBarDuplicate(
+                    emitted.pkg, emitted.viewId, emitted.className, emitted.isTextInput,
+                    emitted.atUptime,
+                    candidate.pkg, candidate.viewId, candidate.className,
+                    candidate.isTextInput, candidate.atUptime,
+                )
+            ) {
+                return FocusOutcome.SuppressedExpanding
+            }
+            if (FocusArbitration.isSameCenterRepeat(
+                    emitted.atUptime, emitted.centerXPx, emitted.centerYPx,
+                    candidate.atUptime, candidate.centerXPx, candidate.centerYPx,
+                )
+            ) {
+                return FocusOutcome.SuppressedRepeat
+            }
+        }
+        pending = candidate
+        return FocusOutcome.Deferred(candidate)
+    }
+
+    /**
+     * A real click for [pkg] at [atUptime]: cancels a pending FOCUSED for the
+     * same package inside the grace window regardless of distance, or reports
+     * an already-emitted FOCUSED for the caller to retract when the real
+     * click lands just after emission.
+     */
+    fun onRealClick(pkg: String?, atUptime: Long): RealClickOutcome {
+        val current = pending
+        if (current != null && current.pkg == pkg &&
+            FocusArbitration.shouldCancelPendingFocused(current.atUptime, atUptime)
+        ) {
+            pending = null
+            suppressedByClick++
+            return RealClickOutcome.CancelledPending(current)
+        }
+        val emitted = lastEmitted
+        if (emitted != null && emitted.pkg == pkg &&
+            abs(atUptime - emitted.atUptime) <= FocusArbitration.REAL_CLICK_RETRACT_AFTER_EMIT_MS
+        ) {
+            lastEmitted = null
+            return RealClickOutcome.RetractedEmitted(emitted)
+        }
+        return RealClickOutcome.None
+    }
+
+    /** Emits the pending FOCUSED once the grace window has elapsed at [nowUptime]. */
+    fun onGraceExpired(nowUptime: Long): Pending? {
+        val current = pending ?: return null
+        if (nowUptime - current.atUptime < FocusArbitration.FOCUSED_REAL_CLICK_GRACE_MS) {
+            return null
+        }
+        pending = null
+        lastEmitted = current
+        emittedCount++
+        return current
+    }
+
+    /** Emits the pending FOCUSED immediately (session/clock end), if any. */
+    fun flushPending(): Pending? {
+        val current = pending ?: return null
+        pending = null
+        lastEmitted = current
+        emittedCount++
+        return current
+    }
+}
+
+/**
+ * Origin alignment for the first encoded frame: a pair whose down-time
+ * strictly precedes the aligned origin belongs to encoder pre-roll, not to
+ * the video — it is dropped (and counted) instead of being clamped onto
+ * `0 ms` as a fake startup burst. Pure arithmetic for JVM tests.
+ */
+object OriginAlignment {
+
+    fun elapsedMs(rawUptimeMs: Long, originUptimeMs: Long, pausedMs: Long): Long =
+        rawUptimeMs - originUptimeMs - pausedMs
+
+    fun isPreOrigin(rawUptimeMs: Long, originUptimeMs: Long, pausedMs: Long): Boolean =
+        elapsedMs(rawUptimeMs, originUptimeMs, pausedMs) < 0L
+
+    fun shouldDropPair(
+        downRawUptimeMs: Long,
+        originUptimeMs: Long,
+        downPausedMs: Long,
+    ): Boolean = isPreOrigin(downRawUptimeMs, originUptimeMs, downPausedMs)
+}
+
+/**
+ * Late/out-of-order click ordering: a click whose eventTime precedes the
+ * pending click's eventTime (a bounds retry landing after a newer tap was
+ * already accepted) inserts its own pair without clobbering the pending
+ * click or its real release timestamp. Pure comparison for JVM tests.
+ */
+object ClickPairOrdering {
+
+    fun isLateOutOfOrder(pendingClickAtUptime: Long?, incomingAtUptime: Long): Boolean =
+        pendingClickAtUptime != null && incomingAtUptime < pendingClickAtUptime
+}
+
+/**
+ * Main-thread IPC gate for `TYPE_WINDOW_CONTENT_CHANGED`: reading
+ * `event.source` there is a blocking binder call on the highest-volume
+ * event type, so it happens only when the event reports a control-state
+ * change (a toggle may need the node) or when the per-window sample
+ * throttle (250 ms since the last rect sample for that window) is due.
+ * Pure comparison for JVM tests; the caller supplies the control mask.
+ */
+object WinContentSourceGate {
+
+    const val SAMPLE_THROTTLE_MS: Long = 250L
+
+    fun shouldReadSource(
+        contentChangeTypes: Int,
+        controlStateChangesMask: Int,
+        lastSampleAtUptime: Long,
+        nowUptime: Long,
+    ): Boolean {
+        if (controlStateChangesMask != 0 &&
+            contentChangeTypes and controlStateChangesMask != 0
+        ) {
+            return true
+        }
+        if (lastSampleAtUptime == 0L) return true
+        return nowUptime - lastSampleAtUptime >= SAMPLE_THROTTLE_MS
+    }
+}
+
+/** Deadline arithmetic for bounded main-thread node walks (Home icons). */
+object WalkBudget {
+
+    /** A slow launcher can never hold the accessibility main thread longer than this. */
+    const val HOME_ICON_BUDGET_MS: Long = 700L
+
+    fun deadline(startedAtUptimeMs: Long, budgetMs: Long): Long = startedAtUptimeMs + budgetMs
+
+    fun isExpired(startedAtUptimeMs: Long, nowUptimeMs: Long, budgetMs: Long): Boolean =
+        nowUptimeMs - startedAtUptimeMs >= budgetMs
+}
+
+/**
+ * IME-open tap stamping: when the keyboard window opens shortly after a
+ * FOCUSED text-input event for the same package, the tap belongs at the
+ * focus eventTime — the finger landed then; the SoftInputWindow animation
+ * event is later bookkeeping. Pure comparison for JVM tests.
+ */
+object ImeTapStamping {
+
+    const val RECENT_FOCUS_WINDOW_MS: Long = 1200L
+
+    fun stampAt(
+        focusedAtUptime: Long?,
+        detectedAtUptime: Long,
+        samePackage: Boolean,
+    ): Long =
+        if (samePackage && focusedAtUptime != null && focusedAtUptime > 0L &&
+            detectedAtUptime - focusedAtUptime in 0L..RECENT_FOCUS_WINDOW_MS
+        ) {
+            focusedAtUptime
+        } else {
+            detectedAtUptime
+        }
 }
 
 /**
@@ -592,6 +1346,14 @@ object TouchTelemetry {
     private const val SCREEN_TRANSITION_MAX_MS = 700L
 
     /**
+     * After [stopSession], a bounds retry whose original eventTime fell inside
+     * the just-ended segment may still emit for this long (the retry ladder
+     * answers at +100/+550 ms, so a tap right before Stop with a slow first
+     * snapshot lands inside the drain instead of vanishing).
+     */
+    private const val STOP_DRAIN_MS = 350L
+
+    /**
      * Uptime of a sample, kept alongside `timeMs` so the origin can be moved
      * once the first encoded frame's timestamp is known. Stripped from
      * [TouchTelemetry.samples].
@@ -636,11 +1398,40 @@ object TouchTelemetry {
     private var lastAcceptedClick: PendingClick? = null
     private var lastAcceptedClickSample: JSONObject? = null
 
+    /**
+     * Latest accepted tap time per source package, for
+     * [hasAcceptedTapFrom]: covers paths that never leave a
+     * [lastAcceptedClick] behind (out-of-order inserts, late retries).
+     * Cleared at session boundaries; never projected across takes.
+     */
+    private val lastAcceptedTapAtByPkg = HashMap<String, Long>()
+
+    /**
+     * Semantic-FOCUSED deferral (see [FocusArbitration]): a FOCUSED tap waits
+     * [FocusArbitration.FOCUSED_REAL_CLICK_GRACE_MS] for a real click to
+     * supersede it, then emits at its original eventTime. Flushed early by
+     * [stopSession]/[pauseClock] so a final-tap FOCUSED is never lost at Stop.
+     */
+    private val focusArbitrator = FocusArbitrator()
+    private var lastEmittedFocusedPair: Pair<JSONObject, JSONObject>? = null
+
+    /** Stop-drain window for late bounds retries (see [acceptLateRetryClick]). */
+    @Volatile
+    private var stoppedAtUptime = 0L
+
+    @Volatile
+    private var stopDrainUntilUptime = 0L
+
+    @Volatile
+    private var drainSegmentStartUptime = 0L
+
     /** Used to close a click when no release event ever shows up. Set by the service. */
     @Volatile
     private var handler: Handler? = null
 
     private val releaseGrace = Runnable { synchronized(lock) { flushLocked() } }
+
+    private val focusedGraceRunnable = Runnable { emitPendingFocusedAfterGrace() }
 
     /**
      * Current display size in the orientation taps are happening in now.
@@ -730,6 +1521,7 @@ object TouchTelemetry {
     /** Begins a recording session when capture starts. */
     fun startSession() {
         handler?.removeCallbacks(releaseGrace)
+        handler?.removeCallbacks(focusedGraceRunnable)
         synchronized(lock) {
             samples.clear()
             signals.clear()
@@ -748,6 +1540,12 @@ object TouchTelemetry {
             pendingClick = null
             lastAcceptedClick = null
             lastAcceptedClickSample = null
+            lastAcceptedTapAtByPkg.clear()
+            focusArbitrator.reset()
+            lastEmittedFocusedPair = null
+            stoppedAtUptime = 0L
+            stopDrainUntilUptime = 0L
+            drainSegmentStartUptime = 0L
         }
         // The session origin is what a capture timestamp gets aligned against:
         // `screenrecord` starts at a known uptime, and sample times are relative
@@ -755,9 +1553,22 @@ object TouchTelemetry {
         Log.i(TAG, "session started at uptime $sessionStartUptime")
     }
 
-    /** Stops and closes any tap still waiting for its release. */
+    /**
+     * Stops and closes any tap still waiting for its release.
+     *
+     * A deferred semantic FOCUSED still inside its grace window is flushed at
+     * its original eventTime (a final-tap focus right before Stop must not be
+     * lost with the session), and the stop-drain window opens so a bounds
+     * retry for a tap inside this segment can still emit shortly after Stop
+     * (see [acceptLateRetryClick]).
+     */
     fun stopSession() = synchronized(lock) {
         flushLocked()
+        flushPendingFocusedLocked()
+        val now = android.os.SystemClock.uptimeMillis()
+        stoppedAtUptime = now
+        drainSegmentStartUptime = collectingSinceUptime
+        stopDrainUntilUptime = now + STOP_DRAIN_MS
         started = false
         paused = false
         pauseStartedUptime = 0L
@@ -787,6 +1598,9 @@ object TouchTelemetry {
             if (!started || paused) return@synchronized pausedTotalMs
             countSignal("pause")
             flushLocked(releaseUptime = atUptime)
+            // A deferred FOCUSED belongs to the segment being paused, not the
+            // next one: flush it at its original eventTime before the cut.
+            flushPendingFocusedLocked()
             pressDownUptime = 0L
             paused = true
             pauseStartedUptime = atUptime
@@ -829,11 +1643,38 @@ object TouchTelemetry {
     fun alignOriginTo(originUptime: Long) = synchronized(lock) {
         if (!started) return@synchronized
         sessionStartUptime = originUptime
-        for (sample in samples) {
-            val raw = sample.optLong(KEY_RAW_UPTIME, Long.MIN_VALUE)
-            if (raw != Long.MIN_VALUE) {
-                sample.put("timeMs", max(0L, raw - originUptime - sample.optLong(KEY_PAUSED_TIME, 0L)))
+        // Drop whole pairs whose down-time strictly precedes the aligned
+        // origin (encoder pre-roll taps): clamping them onto 0 ms collapsed
+        // startup taps into a fake burst at the first frame. Remaining pairs
+        // rebase exactly as before.
+        var preOrigin = 0
+        val kept = ArrayList<JSONObject>(samples.size)
+        for (pair in samples.chunked(2)) {
+            val down = pair[0]
+            val downRaw = down.optLong(KEY_RAW_UPTIME, Long.MIN_VALUE)
+            if (downRaw != Long.MIN_VALUE &&
+                OriginAlignment.shouldDropPair(
+                    downRaw, originUptime, down.optLong(KEY_PAUSED_TIME, 0L),
+                )
+            ) {
+                preOrigin++
+                continue
             }
+            for (sample in pair) {
+                val raw = sample.optLong(KEY_RAW_UPTIME, Long.MIN_VALUE)
+                if (raw != Long.MIN_VALUE) {
+                    sample.put(
+                        "timeMs",
+                        max(0L, raw - originUptime - sample.optLong(KEY_PAUSED_TIME, 0L)),
+                    )
+                }
+            }
+            kept.addAll(pair)
+        }
+        samples.clear()
+        samples.addAll(kept)
+        if (preOrigin > 0) {
+            signals["preOrigin"] = (signals["preOrigin"] ?: 0) + preOrigin
         }
     }
 
@@ -878,6 +1719,23 @@ object TouchTelemetry {
             if (last.source != pkg) return@synchronized false
             (nowUptime - last.atUptime) in 0L..windowMs
         }
+
+    /**
+     * True when TouchTelemetry accepted a tap from [pkg] stamped at/after
+     * [sinceUptime]: the latch query for Home launches, where only a real
+     * accepted launcher tap may suppress the synthetic one. Covers direct,
+     * out-of-order, deferred-FOCUSED and late-retry acceptances alike.
+     */
+    fun hasAcceptedTapFrom(pkg: String, sinceUptime: Long): Boolean =
+        synchronized(lock) {
+            val at = lastAcceptedTapAtByPkg[pkg] ?: return@synchronized false
+            at >= sinceUptime
+        }
+
+    /** Caller holds [lock]. */
+    private fun noteAcceptedTapLocked(source: String?, atUptime: Long) {
+        if (!source.isNullOrBlank()) lastAcceptedTapAtByPkg[source] = atUptime
+    }
 
     /** Distinguish delayed callbacks from different takes and pause segments. */
     fun activeSegment(): Long? = activeSegmentFast
@@ -945,12 +1803,12 @@ object TouchTelemetry {
      * Records one accessibility event. Called on the service thread; must stay
      * cheap because it runs for every event while recording.
      */
-    fun onEvent(event: AccessibilityEvent, bounds: () -> Rect?) {
-        if (!isCollecting()) return
+    fun onEvent(event: AccessibilityEvent, bounds: () -> Rect?): Boolean {
+        if (!isCollecting()) return false
         val at = event.eventTime.let { if (it > 0) it else android.os.SystemClock.uptimeMillis() }
         lastEventAt.set(at)
 
-        when (event.eventType) {
+        return when (event.eventType) {
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ->
                 synchronized(lock) {
                     if (started && !paused && at >= collectingSinceUptime) {
@@ -958,6 +1816,9 @@ object TouchTelemetry {
                         pressDownUptime = at
                         lastAcceptedClick = null
                         lastAcceptedClickSample = null
+                        true
+                    } else {
+                        false
                     }
                 }
 
@@ -966,19 +1827,24 @@ object TouchTelemetry {
                     if (at >= collectingSinceUptime && at >= pressDownUptime) {
                         flushLocked(releaseUptime = at)
                         pressDownUptime = 0L
+                        true
+                    } else {
+                        false
                     }
                 }
 
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
             -> {
-                acceptClick(at, event.packageName?.toString(), bounds() ?: return, semantic = false)
+                val rect = bounds() ?: return false
+                acceptClick(at, event.packageName?.toString(), rect, semantic = false)
             }
 
             // A swipe is not an interaction. Touch framing is tap-anchored, and
             // emitting a scroll position used to look like cursor motion to the
             // dwell/camera heuristics. The scroll stays in the video; it adds no
             // telemetry.
+            else -> false
         }
     }
 
@@ -995,16 +1861,25 @@ object TouchTelemetry {
         event: AccessibilityEvent,
         rect: Rect,
         onlyIfNoRecentTap: Boolean = false,
-    ): Boolean = onSemanticActivation(event.eventTime, event.packageName?.toString(), rect, onlyIfNoRecentTap)
+        cancelsPendingFocused: Boolean = false,
+    ): Boolean = onSemanticActivation(
+        event.eventTime, event.packageName?.toString(), rect, onlyIfNoRecentTap,
+        cancelsPendingFocused,
+    )
 
     fun onSemanticActivation(
         atUptime: Long,
         source: String?,
         rect: Rect,
         onlyIfNoRecentTap: Boolean = false,
+        cancelsPendingFocused: Boolean = false,
     ): Boolean {
         val at = atUptime.takeIf { it > 0 } ?: android.os.SystemClock.uptimeMillis()
-        return acceptClick(at, source, rect, semantic = true, onlyIfNoRecentTap = onlyIfNoRecentTap)
+        return acceptClick(
+            at, source, rect, semantic = true,
+            onlyIfNoRecentTap = onlyIfNoRecentTap,
+            cancelsPendingFocused = cancelsPendingFocused,
+        )
     }
 
     private fun acceptClick(
@@ -1013,6 +1888,7 @@ object TouchTelemetry {
         rect: Rect,
         semantic: Boolean,
         onlyIfNoRecentTap: Boolean = false,
+        cancelsPendingFocused: Boolean = !semantic,
     ): Boolean {
         if (rect.isEmpty) return false
         return synchronized(lock) {
@@ -1047,6 +1923,47 @@ object TouchTelemetry {
             val cy = mapped.cy
             val targetWidth = mapped.targetWidth
             val targetHeight = mapped.targetHeight
+            // A real click supersedes a deferred semantic FOCUSED for the
+            // same package within the grace window, regardless of distance
+            // (the Chrome triple-burst: cross-distance dedupe missed, the
+            // temporal arbitration does not). Runs before the dedupe below
+            // reads lastAcceptedClick, and retracts an already-emitted
+            // FOCUSED a real click just missed by.
+            if (cancelsPendingFocused) {
+                when (focusArbitrator.onRealClick(source, effectiveAt)) {
+                    is FocusArbitrator.RealClickOutcome.CancelledPending -> {
+                        countSignal("focusSuppressedByClick")
+                        handler?.removeCallbacks(focusedGraceRunnable)
+                    }
+                    is FocusArbitrator.RealClickOutcome.RetractedEmitted -> {
+                        countSignal("focusRetractedByClick")
+                        retractEmittedFocusedLocked()
+                    }
+                    FocusArbitrator.RealClickOutcome.None -> Unit
+                }
+            }
+            // Distance-free backstop for semantic FOCUSED taps that bypassed
+            // the arbitrator (a pending semantic click, or an already-flushed
+            // pair at the tail of [samples]): a real click for the same
+            // package inside the retract window supersedes them however far
+            // the rects sit apart. Runs before the spatial dedupe below reads
+            // [lastAcceptedClick] and before [flushLocked] can append the
+            // phantom pair, so exactly one (real) pair survives.
+            if (cancelsPendingFocused) {
+                val pend = pendingClick
+                if (pend != null && FocusArbitration.shouldRetractSemanticForRealClick(
+                        pend.source, pend.atUptime, pend.semantic, source, effectiveAt,
+                    )
+                ) {
+                    pendingClick = null
+                    handler?.removeCallbacks(releaseGrace)
+                    countSignal("focusSuppressedByClick")
+                    if (lastAcceptedClick === pend) lastAcceptedClick = null
+                }
+                if (retractLastSemanticPairLocked(source, effectiveAt)) {
+                    countSignal("focusRetractedByClick")
+                }
+            }
             val previous = lastAcceptedClick
             // A row click and a nested switch's state change may identify the
             // same activation, in either order. Never suppress a different
@@ -1071,10 +1988,26 @@ object TouchTelemetry {
                     return@synchronized false
                 }
             }
+            // Late/out-of-order click (a bounds retry landing after a newer
+            // tap was accepted): insert its pair directly without flushing
+            // or clobbering the pending click's real release timestamp.
+            val currentPending = pendingClick
+            if (currentPending != null &&
+                ClickPairOrdering.isLateOutOfOrder(currentPending.atUptime, effectiveAt)
+            ) {
+                appendPairLocked(
+                    cx, cy, targetWidth, targetHeight, effectiveAt, semantic,
+                    releaseUptime = if (semantic) effectiveAt else null,
+                )
+                noteAcceptedTapLocked(source, effectiveAt)
+                countSignal("outOfOrderClick")
+                return@synchronized true
+            }
             flushLocked()
             val click = PendingClick(cx, cy, targetWidth, targetHeight, effectiveAt, source, semantic)
             lastAcceptedClick = click
             pendingClick = click
+            noteAcceptedTapLocked(source, effectiveAt)
             if (semantic) flushLocked(releaseUptime = effectiveAt)
             else handler?.postDelayed(releaseGrace, RELEASE_GRACE_MS)
             true
@@ -1120,8 +2053,30 @@ object TouchTelemetry {
         // The previous tap's grace timer must never close a later tap.
         handler?.removeCallbacks(releaseGrace)
 
-        val clickAt = pending.atUptime
-        val matchWindow = if (pending.semantic) SEMANTIC_PRESS_MATCH_WINDOW_MS else PRESS_MATCH_WINDOW_MS
+        val pair = appendPairLocked(
+            pending.cx, pending.cy, pending.targetWidth, pending.targetHeight,
+            pending.atUptime, pending.semantic, releaseUptime,
+        )
+        lastAcceptedClickSample = pair.first
+        pressDownUptime = 0L
+    }
+
+    /**
+     * Appends the press/release pair for one tap without touching
+     * [pendingClick] (the out-of-order and deferred-FOCUSED paths own their
+     * pairs directly; [flushLocked] adds the pending-click bookkeeping).
+     * Caller holds [lock].
+     */
+    private fun appendPairLocked(
+        cx: Double,
+        cy: Double,
+        targetWidth: Double,
+        targetHeight: Double,
+        clickAt: Long,
+        semantic: Boolean,
+        releaseUptime: Long?,
+    ): Pair<JSONObject, JSONObject> {
+        val matchWindow = if (semantic) SEMANTIC_PRESS_MATCH_WINDOW_MS else PRESS_MATCH_WINDOW_MS
         val press = if (
             pressDownUptime in 1..clickAt &&
             clickAt - pressDownUptime <= matchWindow
@@ -1131,17 +2086,291 @@ object TouchTelemetry {
 
         val clickSample = point(
             down,
-            pending.cx,
-            pending.cy,
+            cx,
+            cy,
             "click",
             button = 1,
-            targetWidth = pending.targetWidth,
-            targetHeight = pending.targetHeight,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
         )
+        val upSample = point(up, cx, cy, "mouseup", button = 1)
         samples.add(clickSample)
-        samples.add(point(up, pending.cx, pending.cy, "mouseup", button = 1))
-        lastAcceptedClickSample = clickSample
-        pressDownUptime = 0L
+        samples.add(upSample)
+        return clickSample to upSample
+    }
+
+    // --- Deferred semantic FOCUSED arbitration (see FocusArbitration) -----
+
+    /** True while a semantic FOCUSED for [pkg] waits out its grace window. */
+    fun hasPendingFocused(pkg: String?): Boolean =
+        synchronized(lock) { focusArbitrator.hasPendingFor(pkg) }
+
+    /**
+     * Entry point for `TYPE_VIEW_FOCUSED` activations: defers the tap by
+     * [FocusArbitration.FOCUSED_REAL_CLICK_GRACE_MS] so a real click for the
+     * same tap supersedes it (cross-distance), emits it at its original
+     * eventTime when the grace expires or the session/clock flushes it, and
+     * suppresses same-center / expanding-bar repeats. Returns true when the
+     * tap was deferred (or flushed a previous pending tap) — i.e. accepted.
+     */
+    fun onFocusedActivation(
+        atUptime: Long,
+        source: String?,
+        rect: Rect,
+        viewId: String?,
+        className: String?,
+        isTextInput: Boolean,
+    ): Boolean {
+        if (rect.isEmpty) return false
+        return synchronized(lock) {
+            if (!started || paused) return@synchronized false
+            val atRaw = atUptime.takeIf { it > 0L } ?: android.os.SystemClock.uptimeMillis()
+            val effectiveAt = if (atRaw < collectingSinceUptime) {
+                if (collectingSinceUptime - atRaw <= 500L) collectingSinceUptime else {
+                    countSignal("stale")
+                    return@synchronized false
+                }
+            } else {
+                atRaw
+            }
+            val mapped = CaptureGeometry.mapPoint(
+                centerXpx = rect.exactCenterX().toDouble(),
+                centerYpx = rect.exactCenterY().toDouble(),
+                rectWidthPx = rect.width(),
+                rectHeightPx = rect.height(),
+                currentWidth = screenWidth,
+                currentHeight = screenHeight,
+                lockedWidth = lockedCaptureWidth,
+                lockedHeight = lockedCaptureHeight,
+            )
+            val candidate = FocusArbitrator.Pending(
+                atUptime = effectiveAt,
+                pkg = source,
+                viewId = viewId,
+                className = className,
+                isTextInput = isTextInput,
+                centerXPx = rect.centerX(),
+                centerYPx = rect.centerY(),
+                cx = mapped.cx,
+                cy = mapped.cy,
+                targetWidth = mapped.targetWidth,
+                targetHeight = mapped.targetHeight,
+            )
+            when (val outcome = focusArbitrator.onFocused(candidate)) {
+                is FocusArbitrator.FocusOutcome.Deferred -> {
+                    scheduleFocusedGraceLocked(outcome.pending)
+                    true
+                }
+                is FocusArbitrator.FocusOutcome.Replaced -> {
+                    scheduleFocusedGraceLocked(outcome.pending)
+                    true
+                }
+                is FocusArbitrator.FocusOutcome.DeferredWithFlushedPrevious -> {
+                    emitFocusedLocked(outcome.flushed)
+                    scheduleFocusedGraceLocked(outcome.pending)
+                    true
+                }
+                FocusArbitrator.FocusOutcome.SuppressedRepeat -> {
+                    countSignal("focusedRepeatSuppressed")
+                    false
+                }
+                FocusArbitrator.FocusOutcome.SuppressedExpanding -> {
+                    countSignal("focusedExpandingSuppressed")
+                    false
+                }
+            }
+        }
+    }
+
+    private fun scheduleFocusedGraceLocked(pending: FocusArbitrator.Pending) {
+        val currentHandler = handler ?: return
+        currentHandler.removeCallbacks(focusedGraceRunnable)
+        val delay = (pending.atUptime + FocusArbitration.FOCUSED_REAL_CLICK_GRACE_MS -
+            android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        currentHandler.postDelayed(focusedGraceRunnable, delay)
+    }
+
+    private fun emitPendingFocusedAfterGrace() {
+        synchronized(lock) {
+            val emitted = focusArbitrator.onGraceExpired(android.os.SystemClock.uptimeMillis())
+            if (emitted != null) {
+                emitFocusedLocked(emitted)
+            } else {
+                // EventTime ran ahead of the wall clock (skew): re-arm.
+                focusArbitrator.pending?.let(::scheduleFocusedGraceLocked)
+            }
+        }
+    }
+
+    /** Caller holds [lock]. */
+    private fun flushPendingFocusedLocked() {
+        val pending = focusArbitrator.flushPending() ?: return
+        handler?.removeCallbacks(focusedGraceRunnable)
+        emitFocusedLocked(pending)
+    }
+
+    /**
+     * Emits one deferred FOCUSED pair at its original eventTime, unless a
+     * recent same-package tap already covers it (`onlyIfNoRecentTap`
+     * semantics). Never touches [pendingClick]: a real click awaiting its
+     * release keeps its own pair and timestamp. Caller holds [lock].
+     */
+    private fun emitFocusedLocked(pending: FocusArbitrator.Pending) {
+        val previous = lastAcceptedClick
+        // Temporal, distance-free arm: a real click for the same package
+        // already accepted inside the retract window (processed first via a
+        // retry/out-of-order path, so arbitrator cancellation never saw this
+        // FOCUSED) supersedes it however far the rects shifted. This is the
+        // Ask-bar phantom guard: FOCUSED cy=0.5077 must never emit beside
+        // CLICKED cy=0.9468 stamped 1 ms later.
+        if (previous != null && FocusArbitration.shouldSuppressFocusedEmitForRealClick(
+                previous.source, previous.semantic, previous.atUptime,
+                pending.pkg, pending.atUptime,
+            )
+        ) {
+            countSignal("focusSuppressedByClick")
+            return
+        }
+        if (previous != null && previous.source == pending.pkg) {
+            val delta = abs(pending.atUptime - previous.atUptime)
+            val dx = abs(pending.cx - previous.cx)
+            val dy = abs(pending.cy - previous.cy)
+            val sameCenter = dx < 0.03 && dy < 0.03
+            val nested = dx <= abs(pending.targetWidth - previous.targetWidth) / 2 + 0.005 &&
+                dy <= abs(pending.targetHeight - previous.targetHeight) / 2 + 0.005 &&
+                (pending.targetWidth - previous.targetWidth) *
+                    (pending.targetHeight - previous.targetHeight) >= 0
+            if ((sameCenter || nested) && delta <= FOCUS_SUPPRESS_MS) {
+                countSignal("focusSuppressedByRecentTap")
+                return
+            }
+        }
+        val pair = appendPairLocked(
+            pending.cx, pending.cy, pending.targetWidth, pending.targetHeight,
+            pending.atUptime, semantic = true, releaseUptime = pending.atUptime,
+        )
+        lastAcceptedClick = PendingClick(
+            pending.cx, pending.cy, pending.targetWidth, pending.targetHeight,
+            pending.atUptime, pending.pkg, semantic = true,
+        )
+        noteAcceptedTapLocked(pending.pkg, pending.atUptime)
+        lastAcceptedClickSample = pair.first
+        lastEmittedFocusedPair = pair
+    }
+
+    /**
+     * Removes the already-flushed semantic pair at the tail of [samples]
+     * that a same-package real click inside the retract window supersedes,
+     * regardless of distance. Identifies the pair by its click sample (the
+     * mouseup follows it directly); clears the focused bookkeeping so the
+     * acceptClick spatial dedupe cannot suppress the real click itself.
+     * Returns true only when a pair was actually removed. Caller holds [lock].
+     */
+    private fun retractLastSemanticPairLocked(source: String?, realAtUptime: Long): Boolean {
+        val last = lastAcceptedClick ?: return false
+        if (!FocusArbitration.shouldRetractSemanticForRealClick(
+                last.source, last.atUptime, last.semantic, source, realAtUptime,
+            )
+        ) {
+            return false
+        }
+        val clickSample = lastAcceptedClickSample
+        var removed = false
+        if (clickSample != null) {
+            val index = samples.indexOfFirst { it === clickSample }
+            if (index >= 0) {
+                samples.removeAt(index)
+                removed = true
+                if (index < samples.size &&
+                    samples[index].optString("interactionType") == "mouseup"
+                ) {
+                    samples.removeAt(index)
+                }
+            }
+        }
+        if (lastEmittedFocusedPair?.first === clickSample) lastEmittedFocusedPair = null
+        if (lastAcceptedClickSample === clickSample) lastAcceptedClickSample = null
+        lastAcceptedClick = null
+        if (removed) {
+            val pkg = last.source
+            if (pkg != null && lastAcceptedTapAtByPkg[pkg] == last.atUptime) {
+                lastAcceptedTapAtByPkg.remove(pkg)
+            }
+        }
+        return removed
+    }
+
+    /** Removes an emitted FOCUSED pair a late real click superseded. Caller holds [lock]. */
+    private fun retractEmittedFocusedLocked() {
+        val pair = lastEmittedFocusedPair ?: return
+        samples.remove(pair.first)
+        samples.remove(pair.second)
+        lastEmittedFocusedPair = null
+        if (lastAcceptedClickSample === pair.first) lastAcceptedClickSample = null
+        val last = lastAcceptedClick
+        if (last != null && last.semantic) {
+            val pkg = last.source
+            if (pkg != null && lastAcceptedTapAtByPkg[pkg] == last.atUptime) {
+                lastAcceptedTapAtByPkg.remove(pkg)
+            }
+            lastAcceptedClick = null
+        }
+    }
+
+    // --- Stop-drain late retries (see STOP_DRAIN_MS) ------------------------
+
+    /**
+     * True while a bounds retry for a tap inside the just-ended segment may
+     * still emit after Stop: the session has stopped, the retry arrived
+     * within the drain window, and its original eventTime fell inside the
+     * segment that just ended.
+     */
+    fun isInStopDrainWindow(atUptime: Long): Boolean {
+        if (isStarted()) return false
+        val at = atUptime.takeIf { it > 0L } ?: return false
+        val stopAt = stoppedAtUptime
+        if (stopAt <= 0L) return false
+        if (android.os.SystemClock.uptimeMillis() > stopDrainUntilUptime) return false
+        return at in drainSegmentStartUptime..stopAt
+    }
+
+    /**
+     * Emits a late bounds-retry click whose segment has just ended. The
+     * samples list outlives the session (the capture service reads it right
+     * after stop), so a retry answering inside the drain window still lands
+     * in the sidecar at its original eventTime.
+     */
+    fun acceptLateRetryClick(atUptime: Long, source: String?, rect: Rect): Boolean {
+        if (rect.isEmpty) return false
+        return synchronized(lock) {
+            if (started || paused) return@synchronized false
+            val at = atUptime.takeIf { it > 0L } ?: return@synchronized false
+            if (stoppedAtUptime <= 0L ||
+                android.os.SystemClock.uptimeMillis() > stopDrainUntilUptime ||
+                at < drainSegmentStartUptime || at > stoppedAtUptime
+            ) {
+                return@synchronized false
+            }
+            val mapped = CaptureGeometry.mapPoint(
+                centerXpx = rect.exactCenterX().toDouble(),
+                centerYpx = rect.exactCenterY().toDouble(),
+                rectWidthPx = rect.width(),
+                rectHeightPx = rect.height(),
+                currentWidth = screenWidth,
+                currentHeight = screenHeight,
+                lockedWidth = lockedCaptureWidth,
+                lockedHeight = lockedCaptureHeight,
+            )
+            focusArbitrator.onRealClick(source, at)
+            val pair = appendPairLocked(
+                mapped.cx, mapped.cy, mapped.targetWidth, mapped.targetHeight,
+                at, semantic = false, releaseUptime = null,
+            )
+            noteAcceptedTapLocked(source, at)
+            lastAcceptedClickSample = pair.first
+            signals["retryAfterStop"] = (signals["retryAfterStop"] ?: 0) + 1
+            true
+        }
     }
 
     private fun point(
@@ -1195,6 +2424,59 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private data class DiagReset(val header: String)
     private object DiagFinish
 
+    /**
+     * Pre-read source fields for one diag line. [buildDiagLine] only ever
+     * formats this snapshot — it never touches `event.source` itself, whose
+     * IPC can block the accessibility main thread for seconds on heavy
+     * WINDOW_CONTENT events (2,857 ms stall in the 12:49 take).
+     */
+    private data class DiagSourceSnapshot(
+        val srcNull: Boolean,
+        val srcCls: String = "-",
+        val srcId: String = "-",
+        val srcBounds: String = "-",
+        val srcFlags: String = "-",
+    )
+
+    /**
+     * One `TYPE_VIEW_FOCUSED` source read, captured once and shared by the
+     * DEBUG diag line and the focused-tap acceptance below. Reading the
+     * source a second time raced the opening sheet stealing focus
+     * (`isFocused` flipped false between the diag read and the acceptance
+     * read, silently dropping a real tap), so acceptance judges this
+     * snapshot — visible + enabled + text-input/button match — and never
+     * requires the live `isFocused` flag.
+     */
+    private data class FocusedNodeCapture(
+        val className: String?,
+        val viewId: String?,
+        val rect: Rect,
+        val isClickable: Boolean,
+        val isLongClickable: Boolean,
+        val isFocusable: Boolean,
+        val isSelected: Boolean,
+        val isCheckable: Boolean,
+        val isVisibleToUser: Boolean,
+        val isEnabled: Boolean,
+        val isFocused: Boolean,
+        val isEditable: Boolean,
+    )
+
+    /** An accepted FOCUSED/IME tap: normalized rect plus its arbitration identity. */
+    private data class FocusedAcceptance(
+        val rect: Rect,
+        val viewId: String?,
+        val className: String?,
+        val isTextInput: Boolean,
+    )
+
+    /** An IME-open tap: acceptance plus the (possibly backdated) tap time. */
+    private data class ImeTap(
+        val atUptime: Long,
+        val pkg: String,
+        val acceptance: FocusedAcceptance,
+    )
+
     private data class ClickSnapshot(
         val startedAt: Long,
         val finishedAt: Long,
@@ -1247,6 +2529,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
     // keyed by windowId (insertion order, eldest window evicted first).
     // Main-thread confined like [clickSnapshots]; cleared with the click cache.
     private val recentEventRects = LinkedHashMap<Int, ArrayDeque<EventRect>>()
+    // Per-window last WIN_CONTENT source-sample uptime (see WinContentSourceGate).
+    private val lastWinContentSampleAt = HashMap<Int, Long>()
     @Volatile
     private var clickCacheGeneration = 0
     private var clickSnapshotsInFlight = 0
@@ -1300,6 +2584,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private var unanchoredMenu: ChromeProbe? = null
     private var homeGeneration = 0
     private var visibleHomeIcons = emptyMap<String, Rect>()
+    // Last-known-good Home icons for the current launcher/display (see
+    // HomeIconCache). Survives clearHome() on ordinary Home returns; cleared
+    // only on rotation/display-size change and session boundaries.
+    private val lastGoodHomeCache = HomeIconCache()
     private var homePackageName: String? = null
     private var homeWindowId = -1
     private var homeEnteredAt = 0L
@@ -1312,6 +2600,13 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private var lastFocusedPackage: String? = null
     private var lastFocusedRect: Rect? = null
     private var lastFocusedAt = 0L
+    private var lastFocusedViewId: String? = null
+    private var lastFocusedClassName: String? = null
+    private var lastFocusedIsTextInput = false
+    // True when the last recorded FOCUSED already became (or was covered by)
+    // a telemetry tap; false when it was only recorded (window-settle reject)
+    // so the IME-open path can still emit it stamped at the focus time.
+    private var lastFocusedTapCovered = false
     private var cachedHomePackages: Set<String>? = null
     @Volatile private var cachedLaunchLabels: Map<String, String>? = null
     private var launchLabelsInFlight = false
@@ -1343,6 +2638,17 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private var diagWriter: java.io.BufferedWriter? = null
 
     private data class DockSplash(val target: String, val atUptime: Long)
+
+    /**
+     * One Home icon read: the icons found plus whether the walk was cut
+     * short (node cap, time budget, or unreadable root/labels). Incomplete
+     * reads merge additively and keep the settle-refresh chain open; they
+     * never replace a fuller map.
+     */
+    private data class HomeIconRead(
+        val icons: Map<String, Rect>,
+        val incomplete: Boolean,
+    )
 
     // Android 16 can bind twice when a pending process restart races a
     // Settings toggle. Both bindings use the same framework client. The losing
@@ -1577,10 +2883,17 @@ class TelemetryAccessibilityService : AccessibilityService() {
             segment = active
             clearClickCache()
             clearHome()
+            // Segment boundaries are capture-session boundaries (start, stop,
+            // resume): last-good Home bounds never carry across takes.
+            lastGoodHomeCache.clear()
             clearChrome()
             lastFocusedPackage = null
             lastFocusedRect = null
             lastFocusedAt = 0L
+            lastFocusedViewId = null
+            lastFocusedClassName = null
+            lastFocusedIsTextInput = false
+            lastFocusedTapCovered = false
             lastWindowPackage = null
             lastActivityClass = null
             lastExternalWindowOpenAt = 0L
@@ -1599,6 +2912,9 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 // locked capture geometry. Bounds caches were just cleared
                 // above for the segment change.
                 TouchTelemetry.setCurrentDisplaySize(displaySize.first, displaySize.second)
+                // A take can start while Home is already frontmost: prime the
+                // Home state now so an immediate icon tap still resolves.
+                primeHomeIfActive()
                 scheduleClickCacheRefresh()
                 // Fresh take (or a direct segment switch): restart the DEBUG
                 // dump. A resume after pause keeps the same file and header.
@@ -1672,9 +2988,20 @@ class TelemetryAccessibilityService : AccessibilityService() {
                             val atUptime = event.eventTime.takeIf { it > 0L }
                                 ?: SystemClock.uptimeMillis()
                             val size = currentDisplaySizePx()
+                            // Bounds from the window already fetched above:
+                            // inference must not walk the windows list again.
+                            val prefetchedPopupRect = window?.let { candidate ->
+                                val rect = Rect()
+                                try {
+                                    candidate.getBoundsInScreen(rect)
+                                } catch (_: RuntimeException) {
+                                    return@let null
+                                }
+                                if (!rect.isEmpty) rect else null
+                            }
                             observeGenericPopup(
                                 event, pkg, atUptime, size.first, size.second,
-                                resources.displayMetrics.density,
+                                resources.displayMetrics.density, prefetchedPopupRect,
                             )
                         }
                     }
@@ -1718,9 +3045,49 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 TouchTelemetry.countSignal("filteredSys")
             }
         }
-        offerDiagLine(event, diagGate)
+        // One source read per CLICKED/SELECTED/FOCUSED event, shared by the
+        // DEBUG diag line and the handler branch below (the diag snapshot
+        // used to read event.source, then the handler read it again — a
+        // second blocking IPC, and for FOCUSED a race with focus moving).
+        // [preReadNode] ownership transfers to its branch (which recycles
+        // it) or is recycled at the filter returns below; [focusedCapture]
+        // is plain metadata copied out of a node recycled inside the capture.
+        var preReadNode: AccessibilityNodeInfo? = null
+        var focusedCapture: FocusedNodeCapture? = null
+        var focusedCaptureAttempted = false
+        if (BuildConfig.DEBUG && diagActive && event.eventType in DIAG_NODE_EVENT_TYPES) {
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                    focusedCaptureAttempted = true
+                    focusedCapture = captureFocusedNode(event)
+                }
+                AccessibilityEvent.TYPE_VIEW_CLICKED,
+                AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+                AccessibilityEvent.TYPE_VIEW_SELECTED -> {
+                    preReadNode = try {
+                        eventSource(event)
+                    } catch (_: RuntimeException) {
+                        null
+                    }
+                }
+                else -> Unit
+            }
+        }
+        offerDiagLine(event, diagGate) {
+            when {
+                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED &&
+                    focusedCaptureAttempted ->
+                    focusedCapture?.let(::diagSnapshotFromFocused)
+                        ?: DiagSourceSnapshot(srcNull = true)
+                preReadNode != null -> diagSnapshotFromNode(preReadNode!!)
+                else -> diagSourceSnapshotFor(event)
+            }
+        }
         // Even bounds and control IDs are read only during active capture.
-        if (active == null) return
+        if (active == null) {
+            preReadNode?.recycle()
+            return
+        }
         TouchTelemetry.countSignal("events")
         // Rotation changes the space every bound below is read in. Track the
         // current size on every event rather than only on window-state
@@ -1739,10 +3106,16 @@ class TelemetryAccessibilityService : AccessibilityService() {
             )
             clearClickCache()
             clearHome()
+            // Cached Home bounds live in the previous orientation's space.
+            lastGoodHomeCache.onDisplaySizeChanged(displaySize.first, displaySize.second)
             clearChrome()
             lastFocusedPackage = null
             lastFocusedRect = null
             lastFocusedAt = 0L
+            lastFocusedViewId = null
+            lastFocusedClassName = null
+            lastFocusedIsTextInput = false
+            lastFocusedTapCovered = false
         }
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ||
             event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END
@@ -1753,19 +3126,38 @@ class TelemetryAccessibilityService : AccessibilityService() {
         // Our own controls and the system UI are not part of the demo. The
         // notification's Pause/Stop taps used to become zoom regions at the end
         // of every take; they are recorded in the video, not as interactions.
-        val source = event.packageName?.toString() ?: return
+        val source = event.packageName?.toString() ?: run {
+            preReadNode?.recycle()
+            return
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event.className?.toString() == "android.inputmethodservice.SoftInputWindow"
         ) {
             // Opening an IME is not navigation. Preserve the focused field's
             // identity even when keyboard startup takes longer than a tap.
             keyboardPackage = source
-            imeOpenedInputBounds(event, source)?.let { (at, targetPkg, rect) ->
-                TouchTelemetry.onSemanticActivation(at, targetPkg, rect, onlyIfNoRecentTap = true)
+            imeOpenedInputBounds(event, source)?.let { tap ->
+                // Stamped at the recent FOCUSED time when one exists (see
+                // ImeTapStamping) and arbitrated like a FOCUSED tap through
+                // FocusArbitrator: still pending -> suppressed as its repeat;
+                // settle-rejected -> emitted once, backdated to the finger
+                // landing. "Covered" is latched only when arbitration
+                // accepted, deferred, or already covers this sighting —
+                // keyboard-shift events never bypass click arbitration.
+                val imeAccepted = TouchTelemetry.onFocusedActivation(
+                    tap.atUptime, tap.pkg, tap.acceptance.rect,
+                    tap.acceptance.viewId, tap.acceptance.className, tap.acceptance.isTextInput,
+                )
+                lastFocusedTapCovered = imeAccepted ||
+                    TouchTelemetry.hasPendingFocused(tap.pkg) ||
+                    TouchTelemetry.hasAcceptedTapFrom(tap.pkg, tap.atUptime)
             }
             return
         }
-        if (source == keyboardPackage || source == packageName || source in SYSTEM_PACKAGES) return
+        if (source == keyboardPackage || source == packageName || source in SYSTEM_PACKAGES) {
+            preReadNode?.recycle()
+            return
+        }
         TouchTelemetry.countSignal("external")
         // Keep a small in-memory map of clickable node bounds for the active
         // external window. It lets a click with a stale/missing source recover
@@ -1798,19 +3190,44 @@ class TelemetryAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
             -> {
                 TouchTelemetry.countSignal("clicks")
-                val direct = boundsOf(event)
+                // Ownership of the diag pre-read node transfers here;
+                // boundsOfNode recycles it exactly once.
+                val direct = if (preReadNode != null) {
+                    val node = preReadNode!!
+                    preReadNode = null
+                    boundsOfNode(node)
+                } else {
+                    boundsOf(event)
+                }
                 if (direct != null) {
                     if (cachedClickBounds(event) != null) TouchTelemetry.countSignal("cacheMatch")
-                    TouchTelemetry.onEvent(event) { direct }
+                    val accepted = TouchTelemetry.onEvent(event) { direct }
                     TouchTelemetry.countSignal("bounded")
-                    if (source in resolveHomePackages()) homeClickSeen = true
+                    // Latch only on an actually accepted launcher tap at/after
+                    // Home entry — a rejected/suppressed tap must never
+                    // suppress the synthetic launch that follows it live.
+                    val tapAt = event.eventTime.takeIf { it > 0L }
+                        ?: SystemClock.uptimeMillis()
+                    if (HomeLaunchPolicy.shouldLatchHomeClick(
+                            accepted, source, homePackageName, tapAt, homeEnteredAt,
+                        )
+                    ) {
+                        homeClickSeen = true
+                    }
                 } else {
                     val cached = cachedClickBounds(event)
                     if (cached != null) {
                         TouchTelemetry.countSignal("cachedSource")
-                        TouchTelemetry.onEvent(event) { cached }
+                        val accepted = TouchTelemetry.onEvent(event) { cached }
                         TouchTelemetry.countSignal("bounded")
-                        if (source in resolveHomePackages()) homeClickSeen = true
+                        val tapAt = event.eventTime.takeIf { it > 0L }
+                            ?: SystemClock.uptimeMillis()
+                        if (HomeLaunchPolicy.shouldLatchHomeClick(
+                                accepted, source, homePackageName, tapAt, homeEnteredAt,
+                            )
+                        ) {
+                            homeClickSeen = true
+                        }
                     } else {
                         TouchTelemetry.countSignal("clickPending")
                         scheduleClickCacheRetry(event, source)
@@ -1820,45 +3237,117 @@ class TelemetryAccessibilityService : AccessibilityService() {
 
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
                 TouchTelemetry.countSignal("focused")
-                focusedInputBounds(event, source)?.let { rect ->
-                    TouchTelemetry.countSignal("focusedAccepted")
-                    TouchTelemetry.onSemanticActivation(event, rect, onlyIfNoRecentTap = true)
+                // Capture once (already done for the diag line in DEBUG;
+                // here in release): acceptance judges this snapshot, never
+                // a second live read whose isFocused may have flipped.
+                if (!focusedCaptureAttempted) {
+                    focusedCaptureAttempted = true
+                    focusedCapture = captureFocusedNode(event)
+                }
+                val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+                val acceptance = focusedCapture?.let { capture ->
+                    focusedAcceptanceFromCapture(at, source, capture)
+                }
+                if (acceptance != null) {
+                    val accepted = TouchTelemetry.onFocusedActivation(
+                        at, source, acceptance.rect,
+                        acceptance.viewId, acceptance.className, acceptance.isTextInput,
+                    )
+                    // Deferred, emitted, or suppressed as a repeat of an
+                    // emitted/pending tap: covered for the IME path. A stale
+                    // rejection (session already ended) covers nothing.
+                    lastFocusedTapCovered = accepted ||
+                        TouchTelemetry.hasPendingFocused(source) ||
+                        TouchTelemetry.hasAcceptedTapFrom(source, at)
+                    if (accepted) TouchTelemetry.countSignal("focusedAccepted")
                 }
             }
 
             AccessibilityEvent.TYPE_VIEW_SELECTED -> {
                 TouchTelemetry.countSignal("selections")
-                selectedTabBounds(event)?.let {
+                // Ownership of the diag pre-read node transfers here;
+                // selectedTabBounds recycles it exactly once.
+                val tabBounds = if (preReadNode != null) {
+                    val node = preReadNode!!
+                    preReadNode = null
+                    selectedTabBounds(event, node)
+                } else {
+                    selectedTabBounds(event)
+                }
+                tabBounds?.let {
                     TouchTelemetry.countSignal("tabs")
-                    TouchTelemetry.onSemanticActivation(event, it)
+                    TouchTelemetry.onSemanticActivation(
+                        event, it, cancelsPendingFocused = true,
+                    )
                 }
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 // Buffer this event's own interactive source rect (no tree
                 // walk): a later popup may need it when every snapshot missed
-                // the tapped control. Also gives a still-empty Home icon map
-                // another chance to settle once Home content actually arrives.
-                recordEventRect(event, source, displaySize.first, displaySize.second)
-                if (homePackageName == source && visibleHomeIcons.isEmpty()) {
-                    maybeRefreshHomeIcons(source)
-                }
-                if (source == CHROME) {
-                    val now = SystemClock.uptimeMillis()
-                    if (event.windowId != chromeObservedWindowId ||
-                        (chromeMenuAnchor == null && now - lastChromeProbeAt >= 250L)
-                    ) {
-                        lastChromeProbeAt = now
-                        observeChromeWindow(event)
+                // the tapped control. Also refreshes Home icons (merged,
+                // throttled) whenever Home content changes while Home is
+                // active, so drawer/folder icons join the map.
+                // The event.source read is gated (see WinContentSourceGate):
+                // WIN_CONTENT is the flood type, and its blocking binder IPC
+                // stalled this thread before — read only for control-state
+                // changes (a toggle may need the node) or when the per-window
+                // 250 ms sample throttle is due; recordEventRect and
+                // toggledControlBounds share the one node when it is read.
+                val gateNow = SystemClock.uptimeMillis()
+                val shouldReadSource = WinContentSourceGate.shouldReadSource(
+                    event.contentChangeTypes, CONTROL_STATE_CHANGES,
+                    lastWinContentSampleAt[event.windowId] ?: 0L, gateNow,
+                )
+                @Suppress("DEPRECATION")
+                val contentNode = if (shouldReadSource) {
+                    lastWinContentSampleAt[event.windowId] = gateNow
+                    try {
+                        event.source
+                    } catch (_: RuntimeException) {
+                        null
                     }
+                } else {
+                    null
                 }
-                toggledControlBounds(event)?.let { rect ->
-                    TouchTelemetry.onSemanticActivation(event, rect)
+                try {
+                    if (contentNode != null) {
+                        recordEventRect(
+                            contentNode, event, source,
+                            displaySize.first, displaySize.second,
+                        )
+                    }
+                    if (homePackageName == source) {
+                        // Refresh whenever Home is active (drawer/folder icons
+                        // merge in even with page-1 icons present); pane
+                        // changes bypass the 300 ms throttle.
+                        maybeRefreshHomeIcons(source, force = paneChanged)
+                    }
+                    if (source == CHROME) {
+                        val now = SystemClock.uptimeMillis()
+                        if (event.windowId != chromeObservedWindowId ||
+                            (chromeMenuAnchor == null && now - lastChromeProbeAt >= 250L)
+                        ) {
+                            lastChromeProbeAt = now
+                            observeChromeWindow(event)
+                        }
+                    }
+                    if (contentNode != null) {
+                        toggledControlBounds(event, contentNode)?.let { rect ->
+                            TouchTelemetry.onSemanticActivation(event, rect)
+                        }
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    contentNode?.recycle()
                 }
             }
 
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> if (source == CHROME) observeChromeWindow(event)
         }
+        // Any pre-read node no branch consumed (filtered event types above
+        // return earlier; this covers the paths that fall through).
+        preReadNode?.recycle()
     }
 
     // --- DEBUG-only touch-diag.txt (see the field block above) ------------
@@ -1961,10 +3450,129 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun offerDiagLine(event: AccessibilityEvent, gate: String) {
+    private fun offerDiagLine(
+        event: AccessibilityEvent,
+        gate: String,
+        sourceSnapshot: () -> DiagSourceSnapshot? = { null },
+    ) {
         if (!BuildConfig.DEBUG || !diagActive) return
-        val line = buildDiagLine(event, gate) ?: return
+        val line = buildDiagLine(event, gate, sourceSnapshot()) ?: return
         offerDiagText(line)
+    }
+
+    /**
+     * The diag source snapshot for [event], read at most once here and
+     * passed to [buildDiagLine] as plain fields. Only low-volume event
+     * types pay the `event.source` IPC for diagnostics; the high-volume
+     * WINDOW_CONTENT / WINDOWS flood types return null (skipped) so diag
+     * never adds a second source read — on WIN_CONTENT the handler's one
+     * functional read (recordEventRect/toggledControlBounds sharing a
+     * node below) is the only IPC, and no diag read can stall the main
+     * thread the way buildDiagLine's inline `event.source` did.
+     */
+    private fun diagSourceSnapshotFor(event: AccessibilityEvent): DiagSourceSnapshot? =
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_SELECTED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            -> readDiagSourceSnapshot(event)
+            else -> null
+        }
+
+    private fun readDiagSourceSnapshot(event: AccessibilityEvent): DiagSourceSnapshot {
+        val source = try {
+            event.source
+        } catch (_: RuntimeException) {
+            null
+        } ?: return DiagSourceSnapshot(srcNull = true)
+        try {
+            return diagSnapshotFromNode(source)
+        } finally {
+            @Suppress("DEPRECATION")
+            source.recycle()
+        }
+    }
+
+    /** Diag fields from an already-read node (no recycle: the owner recycles). */
+    private fun diagSnapshotFromNode(source: AccessibilityNodeInfo): DiagSourceSnapshot {
+        var snapshot = DiagSourceSnapshot(srcNull = false)
+        try {
+            val rect = Rect().also(source::getBoundsInScreen)
+            val bounds = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
+            val flags = StringBuilder()
+            if (source.isClickable) flags.append('C')
+            if (source.isLongClickable) flags.append('L')
+            if (source.isFocusable) flags.append('F')
+            if (source.isSelected) flags.append('S')
+            if (source.isCheckable) flags.append('K')
+            if (source.isVisibleToUser) flags.append('V')
+            snapshot = DiagSourceSnapshot(
+                srcNull = false,
+                srcCls = source.className?.toString()?.replace(' ', '_') ?: "-",
+                srcId = source.viewIdResourceName?.replace(' ', '_') ?: "-",
+                srcBounds = bounds,
+                srcFlags = if (flags.isEmpty()) "-" else flags.toString(),
+            )
+        } catch (_: RuntimeException) {
+            // A stale source keeps the "-" placeholders.
+        }
+        return snapshot
+    }
+
+    /** Diag fields from the single captured FOCUSED node read (no extra IPC). */
+    private fun diagSnapshotFromFocused(capture: FocusedNodeCapture): DiagSourceSnapshot {
+        val flags = StringBuilder()
+        if (capture.isClickable) flags.append('C')
+        if (capture.isLongClickable) flags.append('L')
+        if (capture.isFocusable) flags.append('F')
+        if (capture.isSelected) flags.append('S')
+        if (capture.isCheckable) flags.append('K')
+        if (capture.isVisibleToUser) flags.append('V')
+        val rect = capture.rect
+        return DiagSourceSnapshot(
+            srcNull = false,
+            srcCls = capture.className?.replace(' ', '_') ?: "-",
+            srcId = capture.viewId?.replace(' ', '_') ?: "-",
+            srcBounds = "${rect.left},${rect.top},${rect.right},${rect.bottom}",
+            srcFlags = if (flags.isEmpty()) "-" else flags.toString(),
+        )
+    }
+
+    /**
+     * The one `event.source` read for a FOCUSED event: copies every field
+     * acceptance and diagnostics need, then recycles the node. Null when the
+     * event carries no (readable) source.
+     */
+    private fun captureFocusedNode(event: AccessibilityEvent): FocusedNodeCapture? {
+        val node = try {
+            event.source
+        } catch (_: RuntimeException) {
+            null
+        } ?: return null
+        return try {
+            val rect = Rect().also(node::getBoundsInScreen)
+            FocusedNodeCapture(
+                className = node.className?.toString(),
+                viewId = node.viewIdResourceName,
+                rect = rect,
+                isClickable = node.isClickable,
+                isLongClickable = node.isLongClickable,
+                isFocusable = node.isFocusable,
+                isSelected = node.isSelected,
+                isCheckable = node.isCheckable,
+                isVisibleToUser = node.isVisibleToUser,
+                isEnabled = node.isEnabled,
+                isFocused = node.isFocused,
+                isEditable = node.isEditable,
+            )
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            @Suppress("DEPRECATION")
+            node.recycle()
+        }
     }
 
     /**
@@ -2001,11 +3609,18 @@ class TelemetryAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * One compact line per event. Reads only this event's own source node
-     * (recycled below) — no child/parent walks — and never the text or
-     * description strings, only their lengths.
+     * One compact line per event. Never reads `event.source` — that IPC
+     * blocked this thread for 2,857 ms on a heavy WIN_CONTENT event — so
+     * source fields come solely from the caller's [DiagSourceSnapshot]
+     * (null when skipped, emitted as `srcNull=- srcSkipped=true`). Reads
+     * only scalar event fields and never the text or description strings,
+     * only their lengths.
      */
-    private fun buildDiagLine(event: AccessibilityEvent, gate: String): String? {
+    private fun buildDiagLine(
+        event: AccessibilityEvent,
+        gate: String,
+        sourceSnapshot: DiagSourceSnapshot?,
+    ): String? {
         return try {
             val eventTime = event.eventTime
             val effective = eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
@@ -2026,36 +3641,11 @@ class TelemetryAccessibilityService : AccessibilityService() {
             } catch (_: RuntimeException) {
                 -1
             }
-            val source = try {
-                event.source
-            } catch (_: RuntimeException) {
-                null
-            }
-            var srcCls = "-"
-            var srcId = "-"
-            var srcBounds = "-"
-            var srcFlags = "-"
-            if (source != null) {
-                try {
-                    srcCls = source.className?.toString()?.replace(' ', '_') ?: "-"
-                    srcId = source.viewIdResourceName?.replace(' ', '_') ?: "-"
-                    source.getBoundsInScreen(diagRect)
-                    srcBounds = "${diagRect.left},${diagRect.top},${diagRect.right},${diagRect.bottom}"
-                    val flags = StringBuilder()
-                    if (source.isClickable) flags.append('C')
-                    if (source.isLongClickable) flags.append('L')
-                    if (source.isFocusable) flags.append('F')
-                    if (source.isSelected) flags.append('S')
-                    if (source.isCheckable) flags.append('K')
-                    if (source.isVisibleToUser) flags.append('V')
-                    if (flags.isNotEmpty()) srcFlags = flags.toString()
-                } catch (_: RuntimeException) {
-                    // A stale source keeps the "-" placeholders above.
-                } finally {
-                    @Suppress("DEPRECATION")
-                    source.recycle()
-                }
-            }
+            val srcSkipped = sourceSnapshot == null
+            val srcCls = sourceSnapshot?.srcCls ?: "-"
+            val srcId = sourceSnapshot?.srcId ?: "-"
+            val srcBounds = sourceSnapshot?.srcBounds ?: "-"
+            val srcFlags = sourceSnapshot?.srcFlags ?: "-"
             // TYPE_WINDOWS_CHANGED carries its payload in windowChanges, not
             // contentChangeTypes (windowChanges needs API 28; minSdk is 29).
             val chg = if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
@@ -2067,7 +3657,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 "type=${diagTypeName(event.eventType)} pkg=$pkg cls=$cls " +
                 "winId=${event.windowId} act=$act " +
                 "chg=0x${chg.toString(16)} gate=$gate " +
-                "textLen=$textLen descLen=$descLen srcNull=${source == null} " +
+                "textLen=$textLen descLen=$descLen " +
+                "srcNull=${sourceSnapshot?.srcNull?.toString() ?: "-"} srcSkipped=$srcSkipped " +
                 "srcCls=$srcCls srcId=$srcId srcBounds=$srcBounds srcFlags=$srcFlags"
         } catch (_: RuntimeException) {
             null
@@ -2146,6 +3737,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
         clickCacheGeneration++
         clickSnapshots = emptyList()
         recentEventRects.clear()
+        lastWinContentSampleAt.clear()
         // Segment changes and rotations both reach here; bounds cached in the
         // previous space are stale, and so is every evaluated popup windowId.
         evaluatedPopupWindowIds.clear()
@@ -2366,8 +3958,14 @@ class TelemetryAccessibilityService : AccessibilityService() {
         val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
         for (snapshot in clickSnapshots) {
             // A recycled node ID on the next screen is not the tapped view.
-            // Age is measured from when the build finished, not started.
-            if (at - snapshot.finishedAt !in 0L..CLICK_CACHE_MAX_AGE_MS) continue
+            // A build that started before the tap and finished just after it
+            // still describes the tapped screen (see SnapshotEligibility).
+            if (!SnapshotEligibility.isSnapshotEligible(
+                    snapshot.startedAt, snapshot.finishedAt, at, CLICK_CACHE_MAX_AGE_MS,
+                )
+            ) {
+                continue
+            }
             if (snapshot.windowId != event.windowId || snapshot.packageName != packageName) continue
             val cached = snapshot.bounds[nodeId] ?: continue
             val normalized = TouchTelemetry.normalizeInteractiveBounds(Rect(cached))
@@ -2392,9 +3990,29 @@ class TelemetryAccessibilityService : AccessibilityService() {
             private fun answer(rect: Rect) {
                 answered = true
                 TouchTelemetry.countSignal("retryClick")
-                TouchTelemetry.onEvent(copy) { rect }
-                TouchTelemetry.countSignal("bounded")
-                if (source != null && source in resolveHomePackages()) homeClickSeen = true
+                // Segment ended (Stop) but the retry answered inside the
+                // drain window: emit into the retained samples at the
+                // original eventTime instead of dropping the tap.
+                val accepted = if (TouchTelemetry.isCollecting()) {
+                    TouchTelemetry.onEvent(copy) { rect }
+                } else {
+                    TouchTelemetry.acceptLateRetryClick(
+                        copy.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis(),
+                        source, rect,
+                    )
+                }
+                if (accepted) TouchTelemetry.countSignal("bounded")
+                // Latch only on acceptance while Home is still active: a
+                // retry answering after Home was consumed must not poison
+                // the next Home visit's synthetic launch.
+                val retryTapAt = copy.eventTime.takeIf { it > 0L }
+                    ?: SystemClock.uptimeMillis()
+                if (HomeLaunchPolicy.shouldLatchHomeClick(
+                        accepted, source, homePackageName, retryTapAt, homeEnteredAt,
+                    )
+                ) {
+                    homeClickSeen = true
+                }
                 scheduleClickCacheRefresh()
             }
 
@@ -2403,8 +4021,11 @@ class TelemetryAccessibilityService : AccessibilityService() {
                     recycle()
                     return
                 }
-                if (generation != clickCacheGeneration ||
-                    TouchTelemetry.activeSegment() != observedSegment
+                // Stop-drain: a retry for a tap inside the just-ended segment
+                // may still answer after the segment/generation moved on.
+                val drainAllowed = TouchTelemetry.isInStopDrainWindow(copy.eventTime)
+                if (!drainAllowed && (generation != clickCacheGeneration ||
+                    TouchTelemetry.activeSegment() != observedSegment)
                 ) {
                     recycle()
                     return
@@ -2444,8 +4065,9 @@ class TelemetryAccessibilityService : AccessibilityService() {
                     }
                     handler.post {
                         if (!answered && found != null &&
-                            generation == clickCacheGeneration &&
-                            TouchTelemetry.activeSegment() == observedSegment
+                            ((generation == clickCacheGeneration &&
+                                TouchTelemetry.activeSegment() == observedSegment) ||
+                                TouchTelemetry.isInStopDrainWindow(copy.eventTime))
                         ) {
                             TouchTelemetry.countSignal("searchClick")
                             answer(found)
@@ -2544,6 +4166,13 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Clears only the *visible* Home state (and abandons any pending icon
+     * refresh chain via the generation bump). The last-known-good icon map
+     * deliberately survives: a 2nd Home visit whose reads race the launcher
+     * animation must not lose the icons the 1st visit read. It is dropped
+     * separately on rotation/display-size change and session boundaries.
+     */
     private fun clearHome() {
         homeGeneration++
         visibleHomeIcons = emptyMap()
@@ -2554,44 +4183,254 @@ class TelemetryAccessibilityService : AccessibilityService() {
         dockSplash = null
     }
 
+    /**
+     * Publishes a non-empty Home icon read into both the visible map and
+     * the last-known-good cache for [homePkg] at the current display size,
+     * merging per-package: rects in this read win, newly seen packages are
+     * added, and packages absent from this read (another page, a drawer or
+     * folder just opened, a capped [incomplete] walk) are retained. Empty
+     * reads change nothing: the retry chain keeps running and the cached
+     * map stays available as a launch fallback.
+     */
+    private fun rememberHomeIcons(
+        homePkg: String,
+        icons: Map<String, Rect>,
+        incomplete: Boolean = false,
+    ) {
+        if (icons.isEmpty()) return
+        visibleHomeIcons = visibleHomeIcons + icons
+        val size = currentDisplaySizePx()
+        lastGoodHomeCache.merge(
+            homePkg,
+            icons.mapValues { (_, rect) ->
+                PopupAnchorInference.IntRect(rect.left, rect.top, rect.right, rect.bottom)
+            },
+            size.first,
+            size.second,
+            incomplete,
+        )
+    }
+
+    /** Last-known-good icons for [homePkg] at the current display size, or empty. */
+    private fun lastGoodHomeIcons(homePkg: String): Map<String, Rect> {
+        val size = currentDisplaySizePx()
+        val cached = lastGoodHomeCache.fallbackFor(homePkg, size.first, size.second)
+            ?: return emptyMap()
+        return cached.mapValues { (_, rect) ->
+            Rect(rect.left, rect.top, rect.right, rect.bottom)
+        }
+    }
+
+    /**
+     * Primes Home state when a recording segment starts while a Home
+     * launcher is already the active window (bounded windows scan, every
+     * root recycled, zero-crash: any failure simply leaves Home unprimed
+     * and the next WIN_STATE entry establishes it normally).
+     */
+    private fun primeHomeIfActive() {
+        try {
+            val homePkgs = resolveHomePackages()
+            var foundWindowId = -1
+            var foundPkg: String? = null
+            for (window in windows) {
+                if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                @Suppress("DEPRECATION")
+                val root = window.root ?: continue
+                val pkg = root.packageName?.toString()
+                root.recycle()
+                if (pkg != null && pkg in homePkgs) {
+                    foundWindowId = window.id
+                    foundPkg = pkg
+                    break
+                }
+            }
+            val homePkg = foundPkg ?: return
+            homePackageName = homePkg
+            homeWindowId = foundWindowId
+            homeEnteredAt = SystemClock.uptimeMillis()
+            val read = readHomeIcons(foundWindowId, homePkg)
+            if (read.icons.isNotEmpty()) {
+                rememberHomeIcons(homePkg, read.icons, read.incomplete)
+            }
+            offerDiagText(
+                "# HOME action=prime pkg=$homePkg winId=$foundWindowId " +
+                    "icons=${visibleHomeIcons.size} incomplete=${read.incomplete}",
+            )
+            scheduleHomeIconRefresh(homeGeneration, foundWindowId, homePkg, segment, 0)
+        } catch (_: Throwable) {
+            // Priming is best-effort only; never break segment setup.
+        }
+    }
+
+    /**
+     * Generation/segment-guarded dock-splash timeout flush: if the splash
+     * never yields a distinct main-activity WIN_STATE (warm resume,
+     * single-activity Compose app), emit the synthetic launch tap at
+     * +[HomeLaunchPolicy.DOCK_SPLASH_FLUSH_MS] instead of losing it. A main
+     * WIN_STATE arriving first consumes Home (generation bump) and this
+     * runnable no-ops, so the launch can never double-emit.
+     */
+    private fun scheduleDockSplashFlush(
+        generation: Int,
+        observedSegment: Long?,
+        delayMs: Long = HomeLaunchPolicy.DOCK_SPLASH_FLUSH_MS,
+    ) {
+        handler.postDelayed({
+            if (generation != homeGeneration ||
+                TouchTelemetry.activeSegment() != observedSegment
+            ) {
+                return@postDelayed
+            }
+            val splash = dockSplash ?: return@postDelayed
+            val homePkg = homePackageName ?: return@postDelayed
+            val now = SystemClock.uptimeMillis()
+            val hasTap = TouchTelemetry.hasAcceptedTapFrom(homePkg, homeEnteredAt)
+            if (homeClickSeen || hasTap) {
+                // A real launcher tap already covers this launch.
+                clearHome()
+                return@postDelayed
+            }
+            if (!HomeLaunchPolicy.shouldFlushDockSplash(
+                    now, splash.atUptime, splash.target, homePkg, homeClickSeen, hasTap,
+                )
+            ) {
+                // EventTime ran ahead of the wall clock: re-arm for the rest.
+                val remaining = (splash.atUptime + HomeLaunchPolicy.DOCK_SPLASH_FLUSH_MS - now)
+                    .coerceAtLeast(0L)
+                scheduleDockSplashFlush(generation, observedSegment, remaining)
+                return@postDelayed
+            }
+            val effective = HomeLaunchPolicy.effectiveIcons(
+                lastGoodHomeIcons(homePkg), visibleHomeIcons,
+            )
+            val icon = effective[splash.target]
+            if (icon == null) {
+                offerDiagText(
+                    "# HOME action=launchMiss pkg=${splash.target} homePkg=$homePkg " +
+                        "icons=${effective.size} reason=dockSplashNoIcon",
+                )
+                return@postDelayed
+            }
+            val activationAt = (splash.atUptime - 80L).coerceAtLeast(homeEnteredAt)
+            val accepted = TouchTelemetry.onSemanticActivation(activationAt, homePkg, icon)
+            if (HomeLaunchPolicy.shouldClearHomeOnLaunch(iconPresent = true, activationAccepted = accepted)) {
+                TouchTelemetry.countSignal("launch")
+                clearHome()
+            }
+        }, delayMs)
+    }
+
+    /**
+     * Resolves the Home root for [windowId], re-resolving by package when
+     * the entry-captured window id no longer carries Home (launcher
+     * recreate remapped it), then falling back to the active window when it
+     * is Home. Every rejected root is recycled; ownership of the returned
+     * root transfers to the caller.
+     */
+    @Suppress("DEPRECATION")
+    private fun resolveHomeRoot(windowId: Int, homePkg: String): AccessibilityNodeInfo? {
+        val windowPkgs = ArrayList<Pair<Int, String?>>()
+        try {
+            for (window in windows) {
+                val root = try {
+                    window.root
+                } catch (_: RuntimeException) {
+                    null
+                } ?: continue
+                val pkg = root.packageName?.toString()
+                root.recycle()
+                windowPkgs.add(window.id to pkg)
+            }
+        } catch (_: RuntimeException) {
+            // Fall through with whatever was collected.
+        }
+        val targetId = HomeLaunchPolicy.windowIdForPackage(windowPkgs, windowId, homePkg)
+        if (targetId != null) {
+            try {
+                for (window in windows) {
+                    if (window.id != targetId) continue
+                    val candidate = window.root ?: break
+                    if (candidate.packageName?.toString() == homePkg) return candidate
+                    candidate.recycle()
+                    break
+                }
+            } catch (_: RuntimeException) {
+                // Fall through to the active window below.
+            }
+        }
+        val active = try {
+            rootInActiveWindow
+        } catch (_: RuntimeException) {
+            null
+        } ?: return null
+        return if (active.packageName?.toString() == homePkg) {
+            active
+        } else {
+            active.recycle()
+            null
+        }
+    }
+
     private fun updateWindowTransitions(event: AccessibilityEvent, source: String?) {
-        val cls = event.className?.toString() ?: return
+        // Null-class WIN_STATEs still track the window package: leaving Home
+        // (or entering an app) must fire the transition regardless of class
+        // equality, or the settle guards keep judging against the old window.
+        val cls = event.className?.toString()
         if (source == null || source == packageName || source in SYSTEM_PACKAGES) return
-        val looksLikeActivity = '.' in cls &&
+        val looksLikeActivity = cls != null && '.' in cls &&
             !cls.startsWith("android.widget.") &&
             !cls.startsWith("android.view.") &&
             !cls.startsWith("android.inputmethodservice.")
-        if (source != lastWindowPackage || (looksLikeActivity && cls.endsWith("Activity") && cls != lastActivityClass)) {
-            if (source != lastWindowPackage) {
-                // A rebind can prime the toolbar before Chrome's first event
-                // (often the popup itself). Keep that anchor until we leave.
-                if (source != CHROME) clearChrome()
-                lastFocusedPackage = null
-                lastFocusedRect = null
-                lastFocusedAt = 0L
-            }
-            lastWindowPackage = source
-            if (looksLikeActivity) lastActivityClass = cls
-            val at = event.eventTime
-            if (at > 0L) {
-                lastExternalWindowOpenAt = at
-                TouchTelemetry.onWindowTransition(at)
-            }
+        if (!HomeLaunchPolicy.shouldFireWindowTransition(
+                lastWindowPackage, source, lastActivityClass, cls, looksLikeActivity,
+            )
+        ) {
+            return
+        }
+        if (source != lastWindowPackage) {
+            // A rebind can prime the toolbar before Chrome's first event
+            // (often the popup itself). Keep that anchor until we leave.
+            if (source != CHROME) clearChrome()
+            lastFocusedPackage = null
+            lastFocusedRect = null
+            lastFocusedAt = 0L
+            lastFocusedViewId = null
+            lastFocusedClassName = null
+            lastFocusedIsTextInput = false
+            lastFocusedTapCovered = false
+        }
+        lastWindowPackage = source
+        if (looksLikeActivity && cls != null) lastActivityClass = cls
+        val at = event.eventTime
+        if (at > 0L) {
+            lastExternalWindowOpenAt = at
+            TouchTelemetry.onWindowTransition(at)
         }
     }
 
     private fun resolveHomePackages(): Set<String> {
         cachedHomePackages?.let { return it }
-        val resolved = linkedSetOf<String>().apply {
-            addAll(KNOWN_HOME_PACKAGES)
+        val queried = linkedSetOf<String>()
+        try {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             @Suppress("DEPRECATION")
             val entries = packageManager.queryIntentActivities(intent, 0)
             for (info in entries) {
-                info.activityInfo?.packageName?.let(::add)
+                info.activityInfo?.packageName?.let(queried::add)
             }
+        } catch (_: RuntimeException) {
+            // Transient PackageManager failure: fall back uncached below.
         }
-        cachedHomePackages = resolved
+        val resolved = linkedSetOf<String>().apply {
+            addAll(KNOWN_HOME_PACKAGES)
+            addAll(queried)
+        }
+        // A known-packages-only fallback (PackageManager transiently empty)
+        // must never be cached permanently: the real third-party launcher
+        // would stay invisible for the life of this binding.
+        if (HomeLaunchPolicy.shouldCacheHomePackages(queried.size)) {
+            cachedHomePackages = resolved
+        }
         return resolved
     }
 
@@ -2611,16 +4450,19 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 }
                 handler.post {
                     launchLabelsInFlight = false
-                    cachedLaunchLabels = built
+                    // Never cache an empty build forever: the next read
+                    // retries instead of pinning a transient failure.
+                    if (built.isNotEmpty()) cachedLaunchLabels = built
                     val home = homePackageName
                     val wid = homeWindowId
-                    if (home != null && wid >= 0 && visibleHomeIcons.isEmpty()) {
+                    if (home != null && wid >= 0) {
                         val refreshed = readHomeIcons(wid, home)
-                        if (refreshed.isNotEmpty()) {
-                            visibleHomeIcons = refreshed
+                        if (refreshed.icons.isNotEmpty()) {
+                            rememberHomeIcons(home, refreshed.icons, refreshed.incomplete)
                             offerDiagText(
                                 "# HOME action=refresh pkg=$home winId=$wid " +
-                                    "icons=${refreshed.size} reason=labelsReady",
+                                    "icons=${refreshed.icons.size} reason=labelsReady " +
+                                    "incomplete=${refreshed.incomplete}",
                             )
                         }
                     }
@@ -2636,28 +4478,21 @@ class TelemetryAccessibilityService : AccessibilityService() {
         @Suppress("DEPRECATION")
         val entries = pm.queryIntentActivities(intent, 0)
         val map = HashMap<String, String>()
-        val ambiguous = HashSet<String>()
         for (info in entries) {
             val pkg = info.activityInfo?.packageName ?: continue
             val label = info.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            val existing = map[label]
-            if (existing != null && existing != pkg) {
-                ambiguous.add(label)
-            } else {
-                map[label] = pkg
-            }
+            // Ambiguous labels keep the first package instead of deleting
+            // both: a usable (if possibly wrong) icon beats no icon at all.
+            HomeLaunchPolicy.putLabelFirstWins(map, label, pkg)
         }
-        for (label in ambiguous) map.remove(label)
         return map
     }
 
     private fun isHomeActivityClass(source: String?, eventClass: String?): Boolean {
-        if (source == null || eventClass == null) return false
-        if (source !in resolveHomePackages()) return false
-        if (eventClass == OXYGEN_HOME_ACTIVITY || eventClass == PIXEL_HOME_ACTIVITY) return true
-        return (eventClass.endsWith(".Launcher") || eventClass.endsWith("LauncherActivity") ||
-            eventClass.contains("Launcher", ignoreCase = false)) &&
-            !eventClass.contains("Recents", ignoreCase = true)
+        // Any resolved Home package counts (null class, third-party
+        // launchers); only the Recents switcher is excluded. The legacy
+        // Oxygen/Pixel activities satisfy this generically as well.
+        return HomeLaunchPolicy.isHomeEntry(source, eventClass, resolveHomePackages())
     }
 
     /**
@@ -2673,57 +4508,121 @@ class TelemetryAccessibilityService : AccessibilityService() {
             (source == PLAY_STORE && eventClass == "android.view.ViewGroup")
         ) return
         if (source != null && isHomeActivityClass(source, eventClass)) {
+            val windowId = event.windowId
+            val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            if (source == homePackageName) {
+                // Same-package re-entry (page switch, drawer/folder WIN_STATE
+                // while Home is active): refresh icons into the merged maps
+                // without clobbering an active dock splash or a latched
+                // launcher click, and without bumping the generation the
+                // settle chain and splash flush are guarded by.
+                homeWindowId = windowId
+                if (dockSplash == null && !homeClickSeen) homeEnteredAt = at
+                val read = readHomeIcons(windowId, source)
+                if (read.icons.isNotEmpty()) {
+                    rememberHomeIcons(source, read.icons, read.incomplete)
+                }
+                TouchTelemetry.countSignal("home")
+                offerDiagText(
+                    "# HOME action=reenter pkg=$source winId=$windowId " +
+                        "icons=${visibleHomeIcons.size} incomplete=${read.incomplete}",
+                )
+                scheduleHomeIconRefresh(homeGeneration, windowId, source, segment, 0)
+                return
+            }
             clearHome()
             val generation = homeGeneration
-            val windowId = event.windowId
             homePackageName = source
             homeWindowId = windowId
-            homeEnteredAt = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-            visibleHomeIcons = readHomeIcons(windowId, source)
+            homeEnteredAt = at
+            // Empty read: visible stays empty (retry chain below keeps
+            // trying) and the last-known-good map is left intact for the
+            // launch fallback. Non-empty reads merge per-package.
+            val entryRead = readHomeIcons(windowId, source)
+            if (entryRead.icons.isNotEmpty()) {
+                rememberHomeIcons(source, entryRead.icons, entryRead.incomplete)
+            }
             TouchTelemetry.countSignal("home")
             if (visibleHomeIcons.isNotEmpty()) TouchTelemetry.countSignal("icons")
             offerDiagText(
                 "# HOME action=enter pkg=$source winId=$windowId " +
-                    "icons=${visibleHomeIcons.size} reason=winState",
+                    "icons=${visibleHomeIcons.size} incomplete=${entryRead.incomplete} " +
+                    "reason=winState",
             )
             // Settle refreshes so page switches and "Apps list" drawer
             // transitions update visible icon bounds cleanly — and, while the
-            // map is still empty, bounded retries: the WIN_STATE-time read
-            // races the active-window switch, the Home animation, and the
-            // asynchronously-built label cache, and a single 140 ms attempt
-            // was enough to leave every later Home visit icon-less.
+            // map is still empty or the last read was capped, bounded
+            // retries: the WIN_STATE-time read races the active-window
+            // switch, the Home animation, and the asynchronously-built
+            // label cache, and a single 140 ms attempt was enough to leave
+            // every later Home visit icon-less.
             scheduleHomeIconRefresh(generation, windowId, source, segment, 0)
             return
         }
         // Recents / non-home windows or already-clicked launcher launches must not synthesize another tap.
-        if (homePackageName == null || visibleHomeIcons.isEmpty()) {
-            if (homePackageName != null && source != null && source != homePackageName) {
+        // Unmatched intermediate WIN_STATEs (folder, drawer, search, an
+        // unmapped splash) never destroy Home state: it is consumed only by
+        // a matched launch whose synthetic activation was accepted, by a
+        // latched real launcher click, or by the staleness expiry below.
+        // Effective icons always merge the last-known-good underlay with
+        // the visible read (visible wins per key, never across packages or
+        // rotations — HomeIconCache enforces both).
+        val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+        val launcherPkgEarly = homePackageName ?: return
+        if (HomeLaunchPolicy.isHomeStateExpired(homeEnteredAt, at)) {
+            offerDiagText(
+                "# HOME action=expire pkg=$source homePkg=$launcherPkgEarly " +
+                    "ageMs=${at - homeEnteredAt}",
+            )
+            clearHome()
+            return
+        }
+        if (homeClickSeen) {
+            // The real launcher tap already recorded this launch.
+            clearHome()
+            return
+        }
+        val lastGood = lastGoodHomeIcons(launcherPkgEarly)
+        val effectiveIcons = HomeLaunchPolicy.effectiveIcons(lastGood, visibleHomeIcons)
+        val effectiveSrc = HomeLaunchPolicy.effectiveSource(visibleHomeIcons.size, lastGood.size)
+        if (effectiveIcons.isEmpty()) {
+            if (source != null && source != launcherPkgEarly) {
                 offerDiagText(
-                    "# HOME action=launchMiss pkg=$source homePkg=$homePackageName " +
+                    "# HOME action=launchMiss pkg=$source homePkg=$launcherPkgEarly " +
                         "icons=${visibleHomeIcons.size} reason=noIcons",
                 )
             }
             return
         }
-        if (homeClickSeen) {
-            clearHome()
-            return
-        }
         val splash = dockSplash
-        val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-        if (source != null && source in visibleHomeIcons &&
+        if (source != null && source in effectiveIcons &&
             eventClass == "android.widget.FrameLayout" &&
             (splash == null || splash.target == source)
         ) {
-            if (splash == null) dockSplash = DockSplash(source, at)
+            if (splash == null) {
+                dockSplash = DockSplash(source, at)
+                // Warm resumes / single-activity apps may never emit a
+                // distinct main-activity WIN_STATE: flush the splash tap
+                // after the timeout instead of waiting forever.
+                scheduleDockSplashFlush(homeGeneration, segment)
+            }
             return
         }
         val isSplashMatch = splash != null && splash.target == source &&
             at - splash.atUptime in 0L..DOCK_SPLASH_TIMEOUT_MS
-        val isDirectLaunch = source != null && source in visibleHomeIcons &&
+        val isDirectLaunch = source != null && source in effectiveIcons &&
             eventClass != "android.widget.FrameLayout"
-        val icon = if (isSplashMatch || isDirectLaunch) visibleHomeIcons[source] else null
+        val icon = if (isSplashMatch || isDirectLaunch) effectiveIcons[source] else null
         val launcherPkg = homePackageName
+        if (icon == null) {
+            // Intermediate folder/drawer/search pane or unmapped splash:
+            // keep Home state intact for the real launch WIN_STATE.
+            offerDiagText(
+                "# HOME action=launchMiss pkg=${source ?: "-"} homePkg=${launcherPkg ?: "-"} " +
+                    "icons=${effectiveIcons.size} src=$effectiveSrc reason=unmatched",
+            )
+            return
+        }
         val activationAt = if (splash != null && splash.target == source) {
             (splash.atUptime - 80L).coerceAtLeast(homeEnteredAt)
         } else {
@@ -2731,12 +4630,18 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
         offerDiagText(
             "# HOME action=launch pkg=${source ?: "-"} homePkg=${launcherPkg ?: "-"} " +
-                "icons=${visibleHomeIcons.size} matched=${icon != null}",
+                "icons=${effectiveIcons.size} matched=true src=$effectiveSrc",
         )
-        clearHome()
-        if (icon != null && launcherPkg != null) {
-            TouchTelemetry.countSignal("launch")
-            TouchTelemetry.onSemanticActivation(activationAt, launcherPkg, icon)
+        if (launcherPkg != null) {
+            val accepted = TouchTelemetry.onSemanticActivation(activationAt, launcherPkg, icon)
+            if (HomeLaunchPolicy.shouldClearHomeOnLaunch(
+                    iconPresent = true, activationAccepted = accepted,
+                )
+            ) {
+                TouchTelemetry.countSignal("launch")
+                if (effectiveSrc != "visible") TouchTelemetry.countSignal("launchLastGood")
+                clearHome()
+            }
         }
     }
 
@@ -2752,8 +4657,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         homePkg: String,
         observedSegment: Long?,
         attempt: Int,
+        incomplete: Boolean = false,
     ) {
-        val delay = HomeRefreshPolicy.nextDelayMs(attempt, visibleHomeIcons.size) ?: return
+        val delay = HomeRefreshPolicy.nextDelayMs(attempt, visibleHomeIcons.size, incomplete)
+            ?: return
         handler.postDelayed({
             if (generation != homeGeneration ||
                 TouchTelemetry.activeSegment() != observedSegment
@@ -2761,132 +4668,136 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
             val refreshed = readHomeIcons(windowId, homePkg)
-            if (refreshed.isNotEmpty()) {
-                visibleHomeIcons = refreshed
+            if (refreshed.icons.isNotEmpty()) {
+                rememberHomeIcons(homePkg, refreshed.icons, refreshed.incomplete)
                 TouchTelemetry.countSignal("icons")
                 offerDiagText(
                     "# HOME action=refresh pkg=$homePkg winId=$windowId " +
-                        "icons=${refreshed.size} reason=settle attempt=$attempt",
+                        "icons=${refreshed.icons.size} reason=settle attempt=$attempt " +
+                        "incomplete=${refreshed.incomplete}",
                 )
             } else {
                 offerDiagText(
                     "# HOME action=refreshEmpty pkg=$homePkg winId=$windowId " +
-                        "icons=0 reason=settle attempt=$attempt",
+                        "icons=0 reason=settle attempt=$attempt " +
+                        "incomplete=${refreshed.incomplete}",
                 )
-                scheduleHomeIconRefresh(generation, windowId, homePkg, observedSegment, attempt + 1)
             }
+            // The chain continues while empty or incomplete (HomeRefreshPolicy
+            // gates the next attempt); reads always merge, never replace.
+            scheduleHomeIconRefresh(
+                generation, windowId, homePkg, observedSegment, attempt + 1,
+                refreshed.incomplete,
+            )
         }, delay)
     }
 
     /**
-     * Throttled re-read when Home content changes arrive while the icon map
-     * is still empty (page settles, drawer opens). The bounded settle chain
-     * covers the common case; this covers a Home that settles late.
+     * Throttled re-read when Home content changes arrive (page settles,
+     * drawer/folder opens) — whenever Home is active for [homePkg], not
+     * only while the map is empty: drawer icons must merge into the map
+     * even when page-1 icons already exist. [force] (PANE_CHANGES) skips
+     * the 300 ms throttle; reads merge and never replace fuller data.
      */
-    private fun maybeRefreshHomeIcons(homePkg: String) {
+    private fun maybeRefreshHomeIcons(homePkg: String, force: Boolean = false) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastHomeRefreshAttemptAt < 300L) return
+        if (!force && now - lastHomeRefreshAttemptAt < 300L) return
         lastHomeRefreshAttemptAt = now
         val windowId = homeWindowId
         if (windowId < 0) return
         val refreshed = readHomeIcons(windowId, homePkg)
-        if (refreshed.isNotEmpty()) {
-            visibleHomeIcons = refreshed
+        if (refreshed.icons.isNotEmpty()) {
+            rememberHomeIcons(homePkg, refreshed.icons, refreshed.incomplete)
             TouchTelemetry.countSignal("icons")
             offerDiagText(
                 "# HOME action=refresh pkg=$homePkg winId=$windowId " +
-                    "icons=${refreshed.size} reason=winContent",
+                    "icons=${refreshed.icons.size} reason=winContent " +
+                    "incomplete=${refreshed.incomplete} force=$force",
             )
         }
     }
 
-    private fun readHomeIcons(windowId: Int, homePkg: String): Map<String, Rect> {
-        // Target the Home window directly: at WIN_STATE time (and briefly
-        // after) rootInActiveWindow can still be the previous app, which
-        // made every read on later Home visits come back empty. Fall back
-        // to the active window only when the targeted root is unavailable.
-        var root: AccessibilityNodeInfo? = null
-        try {
-            for (window in windows) {
-                if (window.id != windowId) continue
-                @Suppress("DEPRECATION")
-                val candidate = window.root ?: continue
-                if (candidate.packageName?.toString() == homePkg) {
-                    root = candidate
-                } else {
-                    @Suppress("DEPRECATION")
-                    candidate.recycle()
-                }
-                break
-            }
-        } catch (_: RuntimeException) {
-            // Fall through to the active-window root below.
-        }
-        if (root == null) {
-            val active = rootInActiveWindow
-            if (active != null) {
-                if (active.windowId == windowId &&
-                    active.packageName?.toString() == homePkg
-                ) {
-                    root = active
-                } else {
-                    @Suppress("DEPRECATION")
-                    active.recycle()
-                }
-            }
-        }
-        val homeRoot = root ?: return emptyMap()
+    private fun readHomeIcons(windowId: Int, homePkg: String): HomeIconRead {
+        // Target the Home window directly, re-resolving by package when the
+        // entry-captured window id was remapped: at WIN_STATE time (and
+        // briefly after) rootInActiveWindow can still be the previous app,
+        // which made every read on later Home visits come back empty.
+        val homeRoot = resolveHomeRoot(windowId, homePkg)
+            ?: return HomeIconRead(emptyMap(), incomplete = true)
         val labels = resolveLaunchLabels()
         if (labels.isEmpty()) {
             @Suppress("DEPRECATION")
             homeRoot.recycle()
-            return emptyMap()
+            return HomeIconRead(emptyMap(), incomplete = true)
         }
         val matched = HashMap<String, Rect>()
-        val duplicated = HashSet<String>()
         var visited = 0
+        var incomplete = false
+        // A slow launcher must never freeze this main thread indefinitely:
+        // the walk stops at the budget deadline (checked per node below).
+        // Hitting the deadline or the node cap marks the read incomplete:
+        // callers merge it additively and keep the retry chain open instead
+        // of replacing a fuller map with a partial one.
+        val walkDeadline = WalkBudget.deadline(
+            SystemClock.uptimeMillis(), WalkBudget.HOME_ICON_BUDGET_MS,
+        )
 
-        fun collectChildLabel(node: AccessibilityNodeInfo, depth: Int = 0): String? {
-            val own = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: node.contentDescription?.toString()?.trim()
-                    ?.removePrefix(PIXEL_PREDICTED_PREFIX)?.trim()?.takeIf { it.isNotEmpty() }
-            if (own != null) return own
-            if (depth >= 2) return null
+        fun collectLabelCandidates(
+            node: AccessibilityNodeInfo,
+            out: MutableList<String?>,
+            depth: Int = 0,
+        ) {
+            if (SystemClock.uptimeMillis() >= walkDeadline) {
+                incomplete = true
+                return
+            }
+            out.add(node.text?.toString())
+            out.add(
+                node.contentDescription?.toString()
+                    ?.removePrefix(PIXEL_PREDICTED_PREFIX),
+            )
+            if (depth >= 2) return
             val childCount = node.childCount.coerceAtMost(6)
             for (i in 0 until childCount) {
                 val child = node.getChild(i) ?: continue
                 try {
-                    val found = collectChildLabel(child, depth + 1)
-                    if (found != null) return found
+                    collectLabelCandidates(child, out, depth + 1)
                 } finally {
                     @Suppress("DEPRECATION")
                     child.recycle()
                 }
             }
-            return null
         }
 
         fun visit(node: AccessibilityNodeInfo) {
-            if (visited++ >= MAX_HOME_ICON_NODES || !node.isVisibleToUser) return
+            if (SystemClock.uptimeMillis() >= walkDeadline) {
+                incomplete = true
+                return
+            }
+            visited++
+            if (visited > MAX_HOME_ICON_NODES) {
+                incomplete = true
+                return
+            }
+            if (!node.isVisibleToUser) return
             if (node.isClickable) {
                 val rect = Rect().also(node::getBoundsInScreen)
                 if (TouchTelemetry.isLauncherIcon(rect)) {
-                    val directText = node.text?.toString()?.trim()
-                    val directDesc = node.contentDescription?.toString()?.trim()
-                        ?.removePrefix(PIXEL_PREDICTED_PREFIX)?.trim()
-                    val labelCandidate = listOfNotNull(directText, directDesc)
-                        .firstOrNull { it.isNotEmpty() }
-                        ?: collectChildLabel(node)
-                    val pkg = labelCandidate?.let { labels[it] }
-                    if (pkg != null && pkg !in duplicated) {
-                        val existing = matched[pkg]
-                        if (existing != null && existing != rect) {
-                            matched.remove(pkg)
-                            duplicated.add(pkg)
-                        } else {
-                            matched[pkg] = rect
-                        }
+                    // Try text, contentDescription, then child labels until
+                    // one resolves (numeric badges and Predicted prefixes
+                    // never match) — see HomeLaunchPolicy.
+                    val candidates = ArrayList<String?>().also { out ->
+                        out.add(node.text?.toString())
+                        out.add(
+                            node.contentDescription?.toString()
+                                ?.removePrefix(PIXEL_PREDICTED_PREFIX),
+                        )
+                        collectLabelCandidates(node, out)
                     }
+                    val pkg = HomeLaunchPolicy.firstMatchingPackage(candidates, labels)
+                    // Dock + workspace duplicates keep the first valid rect;
+                    // the app is never banned for sitting in both places.
+                    if (pkg != null) HomeLaunchPolicy.putFirstWins(matched, pkg, rect)
                 }
             }
             val count = node.childCount
@@ -2907,7 +4818,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
             @Suppress("DEPRECATION")
             homeRoot.recycle()
         }
-        return matched
+        return HomeIconRead(matched, incomplete)
     }
 
     /**
@@ -2915,7 +4826,13 @@ class TelemetryAccessibilityService : AccessibilityService() {
      * (bottom bars, Material `TabLayout`, Compose `NavigationBar`/`TabRow`), while
      * rejecting initial launch selections, sliders/progress indicators, and ViewPager swipes.
      */
-    private fun selectedTabBounds(event: AccessibilityEvent): Rect? {
+    private fun selectedTabBounds(
+        event: AccessibilityEvent,
+        // Pre-read node (diag/handler share one read): ownership transfers
+        // here and the finally below recycles it exactly once, including on
+        // the early returns.
+        preReadNode: AccessibilityNodeInfo? = null,
+    ): Rect? {
         val cls = event.className?.toString()
         if (cls != null && (
                 cls == "androidx.viewpager.widget.ViewPager" ||
@@ -2925,6 +4842,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
                     cls.endsWith("RatingBar")
                 )
         ) {
+            @Suppress("DEPRECATION")
+            preReadNode?.recycle()
             return null
         }
         val at = event.eventTime
@@ -2932,9 +4851,12 @@ class TelemetryAccessibilityService : AccessibilityService() {
             at - lastExternalWindowOpenAt in 0L until TAB_SETTLE_AFTER_WINDOW_MS
         ) {
             TouchTelemetry.countSignal("settlingSelection")
+            @Suppress("DEPRECATION")
+            preReadNode?.recycle()
             return null
         }
-        val source = event.source ?: run {
+        @Suppress("DEPRECATION")
+        val source = preReadNode ?: event.source ?: run {
             TouchTelemetry.countSignal("noSelectionSource")
             return null
         }
@@ -3002,8 +4924,18 @@ class TelemetryAccessibilityService : AccessibilityService() {
         if (source.isScrollable) return null
         if (!source.isSelected || !source.isVisibleToUser) {
             // Accessibility caches nodes between events. Refresh just this
-            // selection before consulting either the node or its children.
-            if (source.refresh() && source.isSelected) TouchTelemetry.countSignal("refreshedTab")
+            // selection before consulting either the node or its children —
+            // unless the initial bounds are already valid and the node is
+            // visible+enabled (the caller then judges selection via the tab
+            // bar peers, no blocking refresh IPC needed on this thread).
+            val initialBounds = runCatching {
+                Rect().also(source::getBoundsInScreen)
+            }.getOrDefault(Rect())
+            val boundsUsable = !initialBounds.isEmpty &&
+                source.isVisibleToUser && source.isEnabled
+            if (!boundsUsable && source.refresh() && source.isSelected) {
+                TouchTelemetry.countSignal("refreshedTab")
+            }
         }
         if (source.isScrollable) return null
         if (source.isSelected && source.isVisibleToUser) return source
@@ -3040,53 +4972,144 @@ class TelemetryAccessibilityService : AccessibilityService() {
         return found ?: source.takeIf { it.isVisibleToUser && it.isEnabled && it.isClickable }
     }
 
-    private fun isTextInputNode(node: AccessibilityNodeInfo): Boolean {
-        if (node.isEditable) return true
-        val cls = node.className?.toString() ?: return false
-        return cls == "android.widget.EditText" ||
-            cls == "android.widget.AutoCompleteTextView" ||
-            cls == "android.widget.MultiAutoCompleteTextView" ||
-            cls == "androidx.appcompat.widget.SearchView"
+    private fun isTextInputNode(node: AccessibilityNodeInfo): Boolean =
+        isTextInputClass(node.className?.toString(), node.isEditable)
+
+    private fun isTextInputClass(className: String?, isEditable: Boolean): Boolean {
+        if (isEditable) return true
+        return className == "android.widget.EditText" ||
+            className == "android.widget.AutoCompleteTextView" ||
+            className == "android.widget.MultiAutoCompleteTextView" ||
+            className == "androidx.appcompat.widget.SearchView"
     }
 
-    private fun acceptFocusedInputRect(at: Long, pkg: String?, rect: Rect): Rect? {
-        val previousRect = lastFocusedRect
-        if (pkg == lastFocusedPackage && previousRect != null &&
-            at - lastFocusedAt in 0L..FOCUS_REPEAT_WINDOW_MS &&
-            abs(rect.centerX() - previousRect.centerX()) <= 24 &&
-            abs(rect.centerY() - previousRect.centerY()) <= 24
-        ) {
-            return null
-        }
+    /** Records the latest FOCUSED sighting (see [acceptFocusedInputRect]). */
+    private fun recordLastFocused(
+        at: Long,
+        pkg: String?,
+        rect: Rect,
+        viewId: String?,
+        className: String?,
+        isTextInput: Boolean,
+        tapCovered: Boolean? = null,
+    ) {
         lastFocusedPackage = pkg
         lastFocusedRect = Rect(rect)
         lastFocusedAt = at
+        lastFocusedViewId = viewId
+        lastFocusedClassName = className
+        lastFocusedIsTextInput = isTextInput
+        if (tapCovered != null) lastFocusedTapCovered = tapCovered
+    }
+
+    /**
+     * Dedupes a FOCUSED sighting against the last recorded one: same-center
+     * repeats inside [FOCUS_REPEAT_WINDOW_MS] (450 ms — a deliberate second
+     * tap on the same button within 2 s is a real second tap) and
+     * expanding-bar duplicates (same viewId / same input class within 250 ms,
+     * regardless of shift) are suppressed. While a FOCUSED for the package
+     * is still pending in TouchTelemetry the sighting passes through: the
+     * arbitrator there replaces the pending rect (latest wins) or suppresses
+     * the repeat, which needs to see it.
+     */
+    private fun acceptFocusedInputRect(
+        at: Long,
+        pkg: String?,
+        rect: Rect,
+        viewId: String? = null,
+        className: String? = null,
+        isTextInput: Boolean = false,
+    ): Rect? {
+        val previousRect = lastFocusedRect
+        if (!TouchTelemetry.hasPendingFocused(pkg) &&
+            pkg == lastFocusedPackage && previousRect != null
+        ) {
+            if (FocusArbitration.isExpandingBarDuplicate(
+                    lastFocusedPackage, lastFocusedViewId, lastFocusedClassName,
+                    lastFocusedIsTextInput, lastFocusedAt,
+                    pkg, viewId, className, isTextInput, at,
+                )
+            ) {
+                return null
+            }
+            if (FocusArbitration.isSameCenterRepeat(
+                    lastFocusedAt, previousRect.centerX(), previousRect.centerY(),
+                    at, rect.centerX(), rect.centerY(),
+                )
+            ) {
+                return null
+            }
+        }
+        recordLastFocused(at, pkg, rect, viewId, className, isTextInput)
         return rect
     }
 
-    private fun focusedInputBounds(event: AccessibilityEvent, sourcePkg: String?): Rect? {
-        val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-        if (lastExternalWindowOpenAt > 0L && at - lastExternalWindowOpenAt in 0L..FOCUS_WINDOW_SETTLE_MS) {
+    /**
+     * Acceptance for a captured FOCUSED node (see [FocusedNodeCapture]): the
+     * window-settle guard and the repeat/expanding dedupe in
+     * [acceptFocusedInputRect] still apply, and arbitration against a real
+     * CLICKED happens in TouchTelemetry ([TouchTelemetry.onFocusedActivation]
+     * defers the tap), but the live `isFocused` flag is NOT required — the
+     * OS fired TYPE_VIEW_FOCUSED on this node, and a sheet opening over the
+     * tap can flip the flag before any second read. Visible + enabled +
+     * text-input/small-button is the test. A text input rejected here by the
+     * settle guard is still recorded (uncovered) so the IME-open path can
+     * emit it stamped at the focus time.
+     */
+    private fun focusedAcceptanceFromCapture(
+        at: Long,
+        sourcePkg: String?,
+        capture: FocusedNodeCapture,
+    ): FocusedAcceptance? {
+        val isTextInput = isTextInputClass(capture.className, capture.isEditable)
+        if (lastExternalWindowOpenAt > 0L &&
+            at - lastExternalWindowOpenAt in 0L..FOCUS_WINDOW_SETTLE_MS
+        ) {
+            if (isTextInput) {
+                TouchTelemetry.normalizeInteractiveBounds(capture.rect)?.let { rect ->
+                    recordLastFocused(
+                        at, sourcePkg, rect, capture.viewId, capture.className,
+                        isTextInput, tapCovered = false,
+                    )
+                }
+            }
             return null
         }
-        val node = event.source ?: return null
-        return try {
-            if (!node.isFocused || !node.isVisibleToUser || !node.isEnabled || !isTextInputNode(node)) {
-                return null
-            }
-            val raw = Rect().also(node::getBoundsInScreen)
-            val rect = TouchTelemetry.normalizeInteractiveBounds(raw) ?: return null
-            acceptFocusedInputRect(at, sourcePkg, rect)
-        } finally {
-            @Suppress("DEPRECATION")
-            node.recycle()
+        val size = currentDisplaySizePx()
+        // Small real buttons (e.g. a WebView "+" attach Button) can be tapped
+        // with FOCUSED as the only event — no CLICKED ever arrives. Accept
+        // those too, under FocusedButtonPolicy's class/geometry/clickable
+        // guards; text inputs keep their existing behavior (IME taps too).
+        val isButtonCandidate = !isTextInput &&
+            FocusedButtonPolicy.isFocusableButtonCandidate(
+                className = capture.className,
+                rect = PopupAnchorInference.IntRect(
+                    capture.rect.left, capture.rect.top,
+                    capture.rect.right, capture.rect.bottom,
+                ),
+                displayW = size.first,
+                displayH = size.second,
+                isClickable = capture.isClickable,
+            )
+        if (!FocusArbitration.isAcceptableFocusedWithoutLiveFocus(
+                capture.isVisibleToUser, capture.isEnabled,
+                isTextInput, isButtonCandidate,
+            )
+        ) {
+            return null
         }
+        val rect = TouchTelemetry.normalizeInteractiveBounds(capture.rect) ?: return null
+        val accepted = acceptFocusedInputRect(
+            at, sourcePkg, rect, capture.viewId, capture.className, isTextInput,
+        ) ?: return null
+        if (isButtonCandidate) TouchTelemetry.countSignal("focusedButtonAccepted")
+        return FocusedAcceptance(accepted, capture.viewId, capture.className, isTextInput)
     }
 
     private fun imeOpenedInputBounds(
         event: AccessibilityEvent,
         sourcePkg: String?,
-    ): Triple<Long, String, Rect>? {
+    ): ImeTap? {
         val cls = event.className?.toString() ?: return null
         if (cls != "android.inputmethodservice.SoftInputWindow") return null
         if (event.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED != 0) {
@@ -3104,8 +5127,46 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 if (focusedPkg == packageName || focusedPkg in SYSTEM_PACKAGES || focusedPkg == sourcePkg) continue
                 val rect = TouchTelemetry.normalizeInteractiveBounds(Rect().also(focused::getBoundsInScreen))
                     ?: continue
-                val accepted = acceptFocusedInputRect(at, focusedPkg, rect) ?: continue
-                return Triple(at, focusedPkg, accepted)
+                val viewId = focused.viewIdResourceName
+                val className = focused.className?.toString()
+                // Stamp at the recent FOCUSED time (same package, ≤1200 ms)
+                // when one exists: the finger landed at focus, not at this
+                // late SoftInputWindow animation event.
+                val samePackage = focusedPkg == lastFocusedPackage
+                val stampAt = ImeTapStamping.stampAt(
+                    lastFocusedAt.takeIf { samePackage }, at, samePackage,
+                )
+                val prevRect = lastFocusedRect
+                val accepted = acceptFocusedInputRect(
+                    at, focusedPkg, rect, viewId, className, isTextInput = true,
+                )
+                if (accepted == null) {
+                    // Duplicate of the recorded FOCUSED sighting. Emit it
+                    // (stamped) only when that sighting never became a tap
+                    // (window-settle reject); covered sightings already
+                    // emitted or are pending arbitration.
+                    val uncoveredDuplicate = samePackage && !lastFocusedTapCovered &&
+                        stampAt != at && prevRect != null && (
+                            FocusArbitration.isSameCenterRepeat(
+                                lastFocusedAt, prevRect.centerX(), prevRect.centerY(),
+                                at, rect.centerX(), rect.centerY(),
+                            ) || FocusArbitration.isExpandingBarDuplicate(
+                                lastFocusedPackage, lastFocusedViewId,
+                                lastFocusedClassName, lastFocusedIsTextInput,
+                                lastFocusedAt,
+                                focusedPkg, viewId, className, true, at,
+                            )
+                            )
+                    if (!uncoveredDuplicate) continue
+                    return ImeTap(
+                        stampAt, focusedPkg,
+                        FocusedAcceptance(rect, viewId, className, isTextInput = true),
+                    )
+                }
+                return ImeTap(
+                    stampAt, focusedPkg,
+                    FocusedAcceptance(accepted, viewId, className, isTextInput = true),
+                )
             } finally {
                 @Suppress("DEPRECATION")
                 focused?.recycle()
@@ -3141,7 +5202,14 @@ class TelemetryAccessibilityService : AccessibilityService() {
      * recycled. Null when no bounds are readable yet.
      */
     @Suppress("DEPRECATION")
-    private fun popupRectForWindow(windowId: Int, event: AccessibilityEvent?): Rect? {
+    private fun popupRectForWindow(
+        windowId: Int,
+        event: AccessibilityEvent?,
+        prefetchedPopupRect: Rect? = null,
+    ): Rect? {
+        if (prefetchedPopupRect != null && !prefetchedPopupRect.isEmpty) {
+            return Rect(prefetchedPopupRect)
+        }
         try {
             for (window in windows) {
                 if (window.id != windowId) continue
@@ -3186,10 +5254,14 @@ class TelemetryAccessibilityService : AccessibilityService() {
         displayW: Int,
         displayH: Int,
         density: Float,
+        prefetchedPopupRect: Rect? = null,
     ) {
         val windowId = event.windowId
         if (windowId < 0 || windowId in evaluatedPopupWindowIds) return
-        evaluateGenericPopup(windowId, pkg, atUptime, displayW, displayH, density, 0, event)
+        evaluateGenericPopup(
+            windowId, pkg, atUptime, displayW, displayH, density, 0, event,
+            prefetchedPopupRect,
+        )
     }
 
     private fun evaluateGenericPopup(
@@ -3201,9 +5273,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         density: Float,
         attempt: Int,
         event: AccessibilityEvent?,
+        prefetchedPopupRect: Rect? = null,
     ) {
         if (windowId < 0 || windowId in evaluatedPopupWindowIds) return
-        val popupRect = popupRectForWindow(windowId, event)
+        val popupRect = popupRectForWindow(windowId, event, prefetchedPopupRect)
         if (popupRect == null) {
             // Bounds not readable yet: inconclusive, retry shortly.
             offerPopupDiag(windowId, pkg, null, "none", 0, null, null, 0, "noBounds", -1, attempt)
@@ -3238,6 +5311,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
             packageOf = { it.packageName },
             finishedAtOf = { it.finishedAt },
             completeOf = { it.complete },
+            startedAtOf = { it.startedAt },
             rectsOf = { it.rects },
             popup = popup,
             displayW = displayW,
@@ -3386,22 +5460,19 @@ class TelemetryAccessibilityService : AccessibilityService() {
 
     /**
      * Records the event's own source rect when it is a small visible
-     * interactive control. One node read, no tree walk; the node is recycled.
-     * The buffer is pruned on insert (age, per-window cap, window count).
+     * interactive control. No node read here: the caller owns the one
+     * shared WIN_CONTENT node and recycles it. No tree walk. The buffer is
+     * pruned on insert (age, per-window cap, window count).
      */
     @Suppress("DEPRECATION")
     private fun recordEventRect(
+        node: AccessibilityNodeInfo,
         event: AccessibilityEvent,
         pkg: String,
         displayW: Int,
         displayH: Int,
     ) {
         val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-        val node = try {
-            event.source
-        } catch (_: RuntimeException) {
-            null
-        } ?: return
         try {
             if (!node.isVisibleToUser) return
             if (!node.isClickable && !node.isLongClickable && !node.isCheckable) return
@@ -3432,8 +5503,6 @@ class TelemetryAccessibilityService : AccessibilityService() {
             while (deque.size > EVENT_RECT_MAX_PER_WINDOW) deque.removeFirst()
         } catch (_: RuntimeException) {
             // A stale source keeps nothing.
-        } finally {
-            node.recycle()
         }
     }
 
@@ -3644,7 +5713,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
      * `CONTENT_CHANGE_TYPE_STATE_DESCRIPTION` without emitting `TYPE_VIEW_CLICKED`.
      * Accept only checkable, visible, enabled controls outside the window-settle window.
      */
-    private fun toggledControlBounds(event: AccessibilityEvent): Rect? {
+    private fun toggledControlBounds(
+        event: AccessibilityEvent,
+        node: AccessibilityNodeInfo,
+    ): Rect? {
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return null
         if (event.contentChangeTypes and CONTROL_STATE_CHANGES == 0) {
             return null
@@ -3653,14 +5725,14 @@ class TelemetryAccessibilityService : AccessibilityService() {
         if (lastExternalWindowOpenAt > 0L && at - lastExternalWindowOpenAt in 0L..FOCUS_WINDOW_SETTLE_MS) {
             return null
         }
-        val node = event.source ?: return null
+        // The caller owns [node] (the branch's one shared source read) and
+        // recycles it; a stale node here simply yields no toggle.
         return try {
             if (!node.isCheckable || !node.isVisibleToUser || !node.isEnabled || !node.isClickable) return null
             val raw = Rect().also(node::getBoundsInScreen)
             TouchTelemetry.normalizeInteractiveBounds(raw)
-        } finally {
-            @Suppress("DEPRECATION")
-            node.recycle()
+        } catch (_: RuntimeException) {
+            null
         }
     }
 
@@ -3688,6 +5760,11 @@ class TelemetryAccessibilityService : AccessibilityService() {
             TouchTelemetry.countSignal("noClickSource")
             return null
         }
+        return boundsOfNode(node)
+    }
+
+    /** Bounds of an already-read node (recycled here exactly once). */
+    private fun boundsOfNode(node: AccessibilityNodeInfo): Rect? {
         return try {
             node.getBoundsInScreen(boundsRect)
             val normalized = TouchTelemetry.normalizeInteractiveBounds(boundsRect)
@@ -3846,7 +5923,16 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val CHROME_TOOLBAR_RECOVERY_MS = 8_000L
         private const val TAB_SETTLE_AFTER_WINDOW_MS = 150L
         private const val FOCUS_WINDOW_SETTLE_MS = 350L
-        private const val FOCUS_REPEAT_WINDOW_MS = 2000L
+        // Same-center FOCUSED repeats: 450 ms (mirrors
+        // FocusArbitration.FOCUS_REPEAT_WINDOW_MS) so a deliberate second tap
+        // on the same button inside 2 s is a real second tap.
+        private const val FOCUS_REPEAT_WINDOW_MS = 450L
+        private val DIAG_NODE_EVENT_TYPES = setOf(
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_SELECTED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+        )
         private const val MAX_HOME_ICON_NODES = 500
         private val KNOWN_HOME_PACKAGES = setOf(OXYGEN_HOME, PIXEL_HOME, AOSP_LAUNCHER)
 

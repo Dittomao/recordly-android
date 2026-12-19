@@ -2050,37 +2050,14 @@ class NativeBridge(
         if (CaptureSession.isRecording()) {
             return failure("Stop recording before deleting source files")
         }
-        val dir = runCatching { recordingsDir.canonicalFile }.getOrNull()
-            ?: return failure("Recordings directory is unavailable")
-        val protected = mutableSetOf<String>()
-        currentVideo?.let { video -> runCatching { video.canonicalPath }.getOrNull()?.let(protected::add) }
-        if (protectedSources != null) {
-            for (index in 0 until protectedSources.length()) {
-                val raw = protectedSources.optString(index, "")
-                if (raw.isEmpty()) continue
-                runCatching { File(raw).canonicalPath }.getOrNull()?.let(protected::add)
-            }
-        }
-
-        val deleted = JSONArray()
-        val errors = JSONArray()
-        for (index in 0 until paths.length()) {
-            val raw = paths.optString(index, "")
-            if (raw.isEmpty()) continue
-            val file = runCatching { File(raw).canonicalFile }.getOrNull()
-            if (file == null || file.parentFile != dir || !file.isFile) {
-                errors.put("Not a library recording: $raw")
-                continue
-            }
-            if (file.path in protected) {
-                errors.put("Kept ${file.name}: used by a saved project or the current editor")
-                continue
-            }
-            discardRecordingFiles(file)
-            if (file.exists()) {
-                errors.put("Could not delete ${file.name}")
-            } else {
-                deleted.put(raw)
+        val result = projects.trashRecordings(recordingsDir, paths, protectedSources) {
+            buildSet {
+                currentVideo?.let { video -> protectedCanonical(video)?.let(::add) }
+                currentSession?.let { session ->
+                    for (key in arrayOf("videoPath", "webcamPath", "micPath", "systemAudioPath")) {
+                        usableString(session, key)?.let { resolveProtectedMedia(it)?.let(::add) }
+                    }
+                }
             }
         }
         // Library cleanup is the other moment orphans are minted (a project
@@ -2088,14 +2065,8 @@ class NativeBridge(
         // here too. The sweep adds nothing to this answer's shape, and the
         // age/protection rules still apply in full — `force` only bypasses
         // the hourly throttle.
-        sweepOrphanMediaFiles(force = true)
-        return JSONObject().apply {
-            put("success", true)
-            put("value", JSONObject().apply {
-                put("deleted", deleted)
-                put("errors", errors)
-            })
-        }
+        if (result.optBoolean("success")) sweepOrphanMediaFiles(force = true)
+        return result
     }
 
     /**

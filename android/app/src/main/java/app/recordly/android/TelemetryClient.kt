@@ -262,10 +262,15 @@ object TelemetryClient {
             ?.getLong(TelemetryContract.KEY_VALUE, 0L) ?: 0L
     }
 
-    fun resumeClock(context: Context? = AppHost.applicationContext()): Long {
+    /**
+     * Null when the telemetry process could not answer: a fabricated `0L`
+     * offset would silently misalign every later tap against the resumed
+     * segment, so callers that resume video must refuse instead.
+     */
+    fun resumeClock(context: Context? = AppHost.applicationContext()): Long? {
         val reply = call(context, TelemetryContract.RESUME_CLOCK)
         return reply?.takeIf { it.getBoolean(TelemetryContract.KEY_OK, false) }
-            ?.getLong(TelemetryContract.KEY_VALUE, 0L) ?: 0L
+            ?.getLong(TelemetryContract.KEY_VALUE, 0L)
     }
 
     fun alignOriginTo(originUptime: Long, context: Context? = AppHost.applicationContext()) {

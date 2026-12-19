@@ -365,22 +365,6 @@ class ProjectStore(
         } else {
             emptySet()
         }
-        val preserved = if (includeSources) {
-            protectedSourcePaths(options?.optJSONArray("protectedSources")).also { kept ->
-                val selectedPaths = selected.mapNotNullTo(mutableSetOf()) {
-                    runCatching { it.second.canonicalPath }.getOrNull()
-                }
-                for (file in projectFiles()) {
-                    val canonical = runCatching { file.canonicalPath }.getOrNull()
-                    if (canonical != null && canonical !in selectedPaths) {
-                        kept.addAll(sourcePathsForProject(file))
-                    }
-                }
-            }
-        } else {
-            emptySet()
-        }
-
         for ((path, file) in selected) {
             val id = idOf(file)
             val removed = file.delete()
@@ -397,10 +381,16 @@ class ProjectStore(
             }
         }
 
-        if (includeSources) {
+        if (includeSources && owners.isNotEmpty()) {
+            // Check the documents that actually survived. A failed project
+            // deletion must leave its source files intact.
+            val referenced = referencedMediaCanonicalPaths()
+            val protected = protectedSourcePaths(options?.optJSONArray("protectedSources"))
+                .mapNotNullTo(mutableSetOf()) { runCatching { File(it).canonicalPath }.getOrNull() }
+            val preserved = referenced?.plus(protected)
             for (source in owners) {
                 val file = File(source)
-                if (source in preserved) {
+                if (preserved == null || isSourceProtected(file, preserved)) {
                     sourcesKept.put(source)
                 } else if (!file.exists()) {
                     // Already gone: nothing to report as deleted.
@@ -422,6 +412,47 @@ class ProjectStore(
             put("sourcesDeleted", sourcesDeleted)
             put("sourcesKept", sourcesKept)
         }
+    }
+
+    /** Serializes the reference check and removal with project saves and deletions. */
+    @Synchronized
+    fun trashRecordings(
+        recordingsDir: File,
+        paths: JSONArray,
+        protectedSources: JSONArray?,
+        livePaths: () -> Set<String>,
+    ): JSONObject {
+        val dir = runCatching { recordingsDir.canonicalFile }.getOrNull()
+            ?: return JSONObject().put("success", false).put("error", "Recordings directory is unavailable")
+        val saved = referencedMediaCanonicalPaths()
+            ?: return JSONObject().put("success", false)
+                .put("error", "Could not check whether saved projects use these recordings")
+        val live = livePaths() + protectedSourcePaths(protectedSources).mapNotNull {
+            runCatching { File(it).canonicalPath }.getOrNull()
+        }
+        val deleted = JSONArray()
+        val errors = JSONArray()
+        for (index in 0 until paths.length()) {
+            val raw = paths.optString(index, "")
+            if (raw.isEmpty()) continue
+            val file = runCatching { File(raw).canonicalFile }.getOrNull()
+            if (file == null || file.parentFile != dir || !file.isFile) {
+                errors.put("Not a library recording: $raw")
+                continue
+            }
+            when {
+                isSourceProtected(file, saved) ->
+                    errors.put("Kept ${file.name}: a saved project uses it. Delete the project first if you no longer need it.")
+                isSourceProtected(file, live) ->
+                    errors.put("Kept ${file.name}: it is open in Studio. Switch projects before deleting this recording.")
+                else -> {
+                    deleteSourceFiles(file)
+                    if (file.exists()) errors.put("Could not delete ${file.name}") else deleted.put(raw)
+                }
+            }
+        }
+        return JSONObject().put("success", true).put("value", JSONObject()
+            .put("deleted", deleted).put("errors", errors))
     }
 
     /** A library preview does not change the active project or capture session. */
@@ -868,16 +899,24 @@ class ProjectStore(
         return preserved
     }
 
+    private fun sourceFiles(file: File): List<File> {
+        val base = file.path.substringBeforeLast('.')
+        return buildList {
+            add(file)
+            add(File(file.path + CURSOR_SIDECAR_SUFFIX))
+            for (suffix in SOURCE_SIDECAR_SUFFIXES) add(File(base + suffix))
+        }
+    }
+
+    private fun isSourceProtected(file: File, paths: Set<String>): Boolean =
+        sourceFiles(file).any { candidate ->
+            val canonical = runCatching { candidate.canonicalPath }.getOrNull()
+            canonical == null || canonical in paths
+        }
+
     /** Deletes a source and every sidecar this host writes beside it. */
     private fun deleteSourceFiles(file: File) {
-        val base = file.path.substringBeforeLast('.')
-        val targets = buildList {
-            add(file.path)
-            add(file.path + CURSOR_SIDECAR_SUFFIX)
-            for (suffix in SOURCE_SIDECAR_SUFFIXES) add(base + suffix)
-        }
-        for (target in targets) {
-            val candidate = File(target)
+        for (candidate in sourceFiles(file)) {
             if (candidate.exists() && !candidate.delete()) {
                 Log.w(TAG, "could not delete ${candidate.path}")
             }

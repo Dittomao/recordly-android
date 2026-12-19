@@ -1137,7 +1137,13 @@ class ScreenCaptureService : Service() {
         // re-asserting the snapshot (already set at take start) is a no-op
         // for the window and never starts a camera track.
         CameraBubble.setPreviewWhileRecordingMode(showCameraPreviewWhileRecording)
-        val offset = TelemetryClient.resumeClock(this)
+        // A telemetry IPC failure must never resume the segment on a fake
+        // 0 offset (every later tap would misalign by the paused span):
+        // stay paused with the take so far safe instead.
+        val offset = TelemetryClient.resumeClock(this) ?: run {
+            Log.w(TAG, "tap-focus clock resume failed; staying paused")
+            return "Tap focus lost its connection. Stop and restart the recording to continue."
+        }
         // Snapshot the locked telemetry size before re-locking to the
         // resumed segment's: if the segment cannot start, the take stays
         // paused on the previous segment's geometry, and telemetry must
