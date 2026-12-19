@@ -1013,3 +1013,41 @@ Gboard opened, plus jarring `100 ms` wide bounces between normal-cadence taps:
   - Nord 5 real-device re-check pending reconnect (`b4ba93a8` disconnected
     during APK verification); `cache/last-tap-counts.txt` on the debug build
     will confirm exact Play Store counters on the next take.
+
+### B3 Liquid Spring connected pans (2026-12-19)
+
+Connected touch pans now use the B3 Liquid Spring instead of the warped
+quintic glide above. The user reviewed synced 60 fps side-by-side renders
+in `dev/verification/motion-experiments/` and approved B3: the spring
+carries velocity through the turn and is still settling under the echo
+at contact (~78–88% framed in unit tests), where the quintic parked
+≥97% framed and read as mechanical. `measure-zoom.py --clock` now checks
+the B3 behaviour (glide floor `1.40×`, contact `75–90%`) instead of the
+pre-B3 park.
+
+- **Contract:** critically damped analytic spring, `ω₀ = 14.0 rad/s`,
+  `ζ = 1.0`, precomputed at `240 Hz` and sampled by timestamp in preview
+  and export. Targets ramp with a `60 ms` smootherstep. A velocity-linked
+  breathing dip (max `0.08`, slope `0.16`, speed reference `0.85`, centered
+  Gaussian `σ = 50 ms`) briefly eases framing mid-pan — `1.50× → ~1.42×` —
+  then settles back. Gated on `zoomClassicMode && fitTransitions &&
+  !manual` connected pairs only; isolated/manual/focused motion is
+  unchanged. Directional camera blur is unchanged (velocity-scaled,
+  default `0.20`).
+- **Real Android export proof** (`dev/verification/android-motion-parity.mp4`,
+  `uv run … python dev/measure-zoom.py … --clock`, exit 0): H.264
+  `576×1280`, `1,104` frames, `60/1` CFR,
+  `maxFrameIntervalErrorMs = 0.000667 ms`, `11,160,712` B.
+  - `zoom-1 → zoom-2`: peak `1.501×`, breathing dip min **`1.419×`** at
+    `9.283 s` (simulation `1.420×`), `400/400 ms` in/out, end `1.003×`;
+    pan `24.63%`, `90–99%` `167 ms`, `80.21%` at contact (spring still
+    settling, as designed).
+  - `zoom-3`: peak `1.502×`, `400/400 ms`, `>=90%` `650 ms`,
+    `>=99%` `233 ms`, steps `+2.36%/−1.86%`, end `1.001×`.
+  - `zoom-4`: peak `1.501×`, `400/400 ms`, `>=90%` `633 ms`,
+    `>=99%` `250 ms`, steps `+2.36%/−1.86%`, end `1.000×`.
+  - `0` pure-black border rows/columns; crisp `#2563EB` echo ring.
+- **Gates:** bridge `20/20`, parity `--strict` OK (`127/234`), Vitest
+  7 files `150/150`, `tsc --noEmit` clean;
+  `patches/recordly-android.patch` `1,787,939` B / `0` CR / reverse
+  `git apply --check -R` clean.

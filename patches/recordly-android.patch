@@ -35776,10 +35776,10 @@ index 41ab1d2c..531cf3d2 100644
  		const canExpand = duration >= window.end - window.start && minStart <= maxStart;
 diff --git a/src/components/video-editor/touchZoomPolicy.test.ts b/src/components/video-editor/touchZoomPolicy.test.ts
 new file mode 100644
-index 00000000..6d6c5ca6
+index 00000000..62493618
 --- /dev/null
 +++ b/src/components/video-editor/touchZoomPolicy.test.ts
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,714 @@
 +import { describe, expect, it } from "vitest";
 +import { CURSOR_MOTION_PRESETS } from "./cursorMotionPresets";
 +import { buildInteractionZoomSuggestions } from "./timeline/zoomSuggestionUtils";
@@ -35790,6 +35790,11 @@ index 00000000..6d6c5ca6
 +	computeRegionStrength,
 +	findDominantRegion,
 +	getZoomRegionTiming,
++	TOUCH_SPRING_DIP_MAX,
++	TOUCH_SPRING_DIP_SIGMA_MS,
++	TOUCH_SPRING_HZ,
++	TOUCH_SPRING_OMEGA,
++	TOUCH_SPRING_TARGET_RAMP_MS,
 +} from "./videoPlayback/zoomRegionUtils";
 +import {
 +	TOUCH_CONNECTED_DURATION_MS,
@@ -35833,6 +35838,21 @@ index 00000000..6d6c5ca6
 +		...touchZoomParams(touch),
 +	});
 +}
++
++// Two cut-short touch visits 100 ms apart: an eligible B3 spring chain.
++// Switch to the second visit is at its startMs (1200), i.e. contact - 250 ms.
++function springPairRegions() {
++	return [
++		{ id: "a", startMs: 0, endMs: 1100, focus: { cx: 0.35, cy: 0.5 } },
++		{ id: "b", startMs: 1200, endMs: 3200, focus: { cx: 0.65, cy: 0.5 } },
++	].map((r) => ({ ...r, depth: 2 as const, mode: "auto" as const, fitTransitions: true as const }));
++}
++
++const springOptions = {
++	...CURSOR_MOTION_PRESETS.focused,
++	connectZooms: true,
++	zoomClassicMode: true,
++};
 +
 +describe("touch auto-zoom policy", () => {
 +	it("shortens holds between taps rather than shifting their leads or overlapping", () => {
@@ -35928,7 +35948,7 @@ index 00000000..6d6c5ca6
 +	});
 +
 +	it("glides through related keypad taps but returns wide for a spaced visit", () => {
-+		const options = { ...CURSOR_MOTION_PRESETS.focused, connectZooms: true, connectedZoomDurationMs: 500 };
++		const options = { ...CURSOR_MOTION_PRESETS.focused, connectZooms: true, connectedZoomDurationMs: 500, zoomClassicMode: true };
 +		const regions = [
 +			{ id: "1", startMs: 0, endMs: 1200, focus: { cx: 0.25, cy: 0.36 } },
 +			{ id: "5", startMs: 1300, endMs: 3300, focus: { cx: 0.5, cy: 0.48 } },
@@ -35937,11 +35957,13 @@ index 00000000..6d6c5ca6
 +		const sample = (ms: number) => findDominantRegion(regions, ms, options);
 +		expect(sample(1250).strength).toBe(1);
 +		expect(sample(1250).transition).not.toBeNull();
-+		// Arrive under the echo rather than stopping before the tap.
++		// B3 spring is still settling under the echo at contact (τ = 250 ms
++		// after the switch); it parks on the target shortly afterwards.
 +		const contact = sample(1550);
-+		expect(contact.transition?.progress).toBeGreaterThan(0.98);
++		expect(contact.transition?.progress).toBeGreaterThan(0.78);
++		expect(contact.transition?.progress).toBeLessThan(0.88);
 +		expect(contact.region?.focus.cx).toBeLessThan(0.5);
-+		expect(sample(1850).region?.focus.cx).toBe(0.5);
++		expect(sample(1850).region?.focus.cx).toBeCloseTo(0.5, 2);
 +		expect(sample(3400).strength).toBe(0);
 +		expect(findDominantRegion(regions, 1250, { ...options, connectZooms: false }).strength).toBe(0);
 +	});
@@ -36185,6 +36207,7 @@ index 00000000..6d6c5ca6
 +		const motionOptions = {
 +			...CURSOR_MOTION_PRESETS.focused,
 +			connectZooms: true,
++			zoomClassicMode: true,
 +			connectedZoomGapMs: TOUCH_CONNECTED_GAP_MS,
 +			connectedZoomDurationMs: TOUCH_CONNECTED_DURATION_MS,
 +		};
@@ -36202,11 +36225,12 @@ index 00000000..6d6c5ca6
 +		).filter((p): p is number => p !== undefined);
 +		expect(phases.length).toBeGreaterThanOrEqual(29);
 +		expect(phases[0]).toBeLessThan(0.004);
-+		expect(phases.at(-1)).toBeGreaterThan(0.9999);
-+		expect(Math.max(...phases.slice(1).map((p, i) => p - phases[i]))).toBeLessThan(0.051);
++		expect(phases.at(-1)).toBeGreaterThan(0.99);
++		// B3 peak spring velocity is ~omega/e per second (~0.085 per 60 fps frame).
++		expect(Math.max(...phases.slice(1).map((p, i) => p - phases[i]))).toBeLessThan(0.09);
 +		const velocity = phases.slice(1).map((p, i) => p - phases[i]);
 +		const acceleration = velocity.slice(1).map((v, i) => Math.abs(v - velocity[i]));
-+		expect(Math.max(...acceleration)).toBeLessThan(0.007);
++		expect(Math.max(...acceleration)).toBeLessThan(0.03);
 +		// Midpoint before the isolated tap 3 returns to wide (strength 0).
 +		const midPause = Math.round((regions[1].endMs + regions[2].startMs) / 2);
 +		const pauseSample = findDominantRegion(regions, midPause, motionOptions);
@@ -36218,7 +36242,7 @@ index 00000000..6d6c5ca6
 +			{ id: "left", startMs: 0, endMs: 1250, focus: { cx: 0.1, cy: 0.5 } },
 +			{ id: "next", startMs: 1350, endMs: 3350, focus: { cx, cy: 0.5 } },
 +		].map((r) => ({ ...r, depth: 2 as const, fitTransitions: true }));
-+		const options = { connectZooms: true, connectedZoomDurationMs: TOUCH_CONNECTED_DURATION_MS };
++		const options = { connectZooms: true, zoomClassicMode: true, connectedZoomDurationMs: TOUCH_CONNECTED_DURATION_MS };
 +		const x = (ms: number) => findDominantRegion(regions, ms, options).region!.focus.cx;
 +		const start = x(300);
 +		const end = x(2000);
@@ -36227,9 +36251,10 @@ index 00000000..6d6c5ca6
 +		);
 +		const crossing = (p: number) => positions.findIndex((v) => v >= p);
 +		// The old Clock clip took ~13–17 frames to coast from 90% to 99%.
-+		// A symmetric 500 ms smoothstep covered that stretch in four.
++		// A symmetric 500 ms smoothstep covered that stretch in four. The B3
++		// liquid spring coasts that stretch in ~11 frames (60 fps).
 +		const coast = crossing(0.99) - crossing(0.9);
-+		expect(coast).toBeGreaterThanOrEqual(12);
++		expect(coast).toBeGreaterThanOrEqual(9);
 +		expect(coast).toBeLessThanOrEqual(18);
 +		const steps = positions.slice(1).map((v, i) => v - positions[i]);
 +		expect(Math.min(...steps)).toBeGreaterThanOrEqual(-1e-12);
@@ -36239,7 +36264,7 @@ index 00000000..6d6c5ca6
 +			expect(steps[i]).toBeLessThanOrEqual(steps[i - 1] + 1e-12);
 +		}
 +		expect(x(1600)).toBeLessThan(x(1700));
-+		expect(x(2000)).toBeCloseTo(Math.min(2 / 3, cx), 10);
++		expect(x(2000)).toBeCloseTo(Math.min(2 / 3, cx), 2);
 +	});
 +
 +	it("schedules quick consecutive taps on different targets (480 ms apart) instead of dropping the second", () => {
@@ -36309,6 +36334,7 @@ index 00000000..6d6c5ca6
 +		// 6-frame dip to 1.0x between them.
 +		const shortOpts = {
 +			connectZooms: true,
++			zoomClassicMode: true,
 +			...CURSOR_MOTION_PRESETS.focused,
 +			connectedZoomGapMs: TOUCH_CONNECTED_GAP_MS,
 +			connectedZoomDurationMs: TOUCH_CONNECTED_DURATION_MS,
@@ -36338,7 +36364,10 @@ index 00000000..6d6c5ca6
 +		const midShort = findDominantRegion(shortened, 9035, shortOpts);
 +		expect(midShort.transition).not.toBeNull();
 +		expect(midShort.strength).toBeGreaterThan(0.9);
-+		expect(midShort.blendedScale).toBeCloseTo(ZOOM_DEPTH_SCALES[2], 3);
++		// B3 breathing dip has barely begun this early (50 ms before the
++		// switch), so the gap stays essentially at the 1.5x framing.
++		expect(midShort.blendedScale).toBeGreaterThan(1.49);
++		expect(midShort.blendedScale).toBeLessThanOrEqual(ZOOM_DEPTH_SCALES[2]);
 +
 +		const fullVisit = [
 +			{ ...shortened[0], endMs: shortened[0].startMs + TOUCH_DEFAULT_DURATION_MS },
@@ -36355,6 +36384,114 @@ index 00000000..6d6c5ca6
 +		);
 +		expect(midFull.transition).toBeNull();
 +		expect(midFull.strength).toBe(0);
++	});
++
++	it("B3 liquid spring hits its landmarks with no overshoot and a soft first frame", () => {
++		expect(TOUCH_SPRING_OMEGA).toBe(14.0);
++		expect(TOUCH_SPRING_HZ).toBe(240);
++		expect(TOUCH_SPRING_TARGET_RAMP_MS).toBe(60);
++		expect(TOUCH_SPRING_DIP_MAX).toBe(0.08);
++		expect(TOUCH_SPRING_DIP_SIGMA_MS).toBe(50);
++		const regions = springPairRegions();
++		const switchMs = 1200;
++		const focusAt = (ms: number) => findDominantRegion(regions, ms, springOptions).region!.focus;
++		const progressAt = (tauMs: number) => (focusAt(switchMs + tauMs).cx - 0.35) / 0.3;
++		// 60 ms smootherstep target ramp: the first 60 fps frame after the
++		// switch moves the camera by under 1% of the pan distance.
++		const firstFrame =
++			Math.abs(focusAt(switchMs + 1000 / 60).cx - focusAt(switchMs).cx) / 0.3;
++		expect(firstFrame).toBeLessThan(0.01);
++		expect(progressAt(250)).toBeGreaterThanOrEqual(0.78);
++		expect(progressAt(250)).toBeLessThanOrEqual(0.88);
++		expect(progressAt(600)).toBeGreaterThanOrEqual(0.995);
++		// Critically damped from rest: monotonic approach, no overshoot past B.
++		let maxCx = -Infinity;
++		let prevCx = -Infinity;
++		for (let t = switchMs; t <= switchMs + 1500; t += 1000 / 240) {
++			const cx = focusAt(t).cx;
++			maxCx = Math.max(maxCx, cx);
++			expect(cx).toBeGreaterThanOrEqual(prevCx - 1e-9);
++			prevCx = cx;
++		}
++		expect(maxCx).toBeLessThanOrEqual(0.65 + 1e-6);
++	});
++
++	it("B3 velocity-linked breathing dip dips a third-width pan and settles back to 1.5x", () => {
++		const regions = springPairRegions();
++		const switchMs = 1200;
++		// Zero dip during entry, well before the first switch.
++		const entry = findDominantRegion(regions, 400, springOptions);
++		expect(entry.blendedScale).toBeCloseTo(1.5, 6);
++		expect(entry.region?.focus.cx).toBeCloseTo(0.35, 5);
++		// Plateau (strength 1) samples on the 60 fps grid.
++		let minScale = Infinity;
++		for (let t = switchMs; t <= 2200; t += 1000 / 60) {
++			const sample = findDominantRegion(regions, t, springOptions);
++			expect(sample.strength).toBeGreaterThan(0.99);
++			minScale = Math.min(minScale, sample.blendedScale ?? ZOOM_DEPTH_SCALES[2]);
++		}
++		expect(minScale).toBeGreaterThanOrEqual(1.418);
++		expect(minScale).toBeLessThanOrEqual(1.424);
++		// Settled back to full framing 900 ms after the switch.
++		const settled = findDominantRegion(regions, switchMs + 900, springOptions);
++		expect(Math.abs((settled.blendedScale ?? 1.5) - 1.5)).toBeLessThanOrEqual(0.002);
++	});
++
++	it("B3 spring is deterministic under shuffled sampling and identical for split fragments", () => {
++		const regions = springPairRegions();
++		const times = Array.from({ length: 121 }, (_, i) => (i * 1000) / 60);
++		const sequential = times.map((t) => findDominantRegion(regions, t, springOptions));
++		const reversed = [...times]
++			.reverse()
++			.map((t) => findDominantRegion(regions, t, springOptions));
++		for (let i = 0; i < times.length; i++) {
++			expect(reversed[times.length - 1 - i]).toEqual(sequential[i]);
++		}
++		const split = [
++			{ ...regions[0], endMs: 600 },
++			{ ...regions[0], id: "a2", startMs: 600 },
++			regions[1],
++		];
++		for (let t = 0; t <= 3200; t += 1000 / 60) {
++			const wholeSample = findDominantRegion(regions, t, springOptions);
++			const splitSample = findDominantRegion(split, t, springOptions);
++			expect(splitSample.region?.focus ?? null).toEqual(wholeSample.region?.focus ?? null);
++			expect(splitSample.blendedScale).toBe(wholeSample.blendedScale);
++		}
++	});
++
++	it("B3 spring stays gated off without zoomClassicMode, for manual pairs, wide gaps and single visits", () => {
++		const regions = springPairRegions();
++		const contactMs = 1450; // switch (1200) + 250 ms lead to the tap
++		// Legacy glide arrives >98% framed at contact when the gate is off.
++		for (const options of [
++			{ ...CURSOR_MOTION_PRESETS.focused, connectZooms: true },
++			{ ...CURSOR_MOTION_PRESETS.focused, connectZooms: true, zoomClassicMode: false },
++		]) {
++			const legacy = findDominantRegion(regions, contactMs, options);
++			expect(legacy.transition?.progress).toBeGreaterThan(0.98);
++		}
++		expect(
++			findDominantRegion(regions, contactMs, springOptions).transition?.progress,
++		).toBeLessThan(0.88);
++		// Manual pair: independent blocks, parked focus, no blended spring scale.
++		const manual = regions.map((r) => ({ ...r, mode: "manual" as const }));
++		const manualSample = findDominantRegion(manual, contactMs, springOptions);
++		expect(manualSample.transition).toBeNull();
++		expect(manualSample.blendedScale).toBeNull();
++		expect(manualSample.region?.focus).toEqual({ cx: 0.65, cy: 0.5 });
++		// Gap over the 100 ms wide beat: wide in the gap, no dip applied.
++		const wide = [regions[0], { ...regions[1], startMs: 1300, endMs: 3300 }];
++		const gapSample = findDominantRegion(wide, 1200, springOptions);
++		expect(gapSample.strength).toBe(0);
++		expect(gapSample.region).toBeNull();
++		expect(gapSample.blendedScale).toBeNull();
++		// Single fit visit: parked focus at exactly the 1.5x depth scale.
++		const single = [{ ...regions[0], endMs: 2000 }];
++		const singleSample = findDominantRegion(single, 1000, springOptions);
++		expect(singleSample.region?.focus).toEqual({ cx: 0.35, cy: 0.5 });
++		expect(singleSample.blendedScale).toBeNull();
++		expect(ZOOM_DEPTH_SCALES[singleSample.region!.depth]).toBe(1.5);
 +	});
 +});
 diff --git a/src/components/video-editor/touchZoomPolicy.ts b/src/components/video-editor/touchZoomPolicy.ts
@@ -37426,10 +37563,10 @@ index 25ba7d4a..a6bc632b 100644
  		this.redactedTexture.source.update();
  		return this.redactedTexture;
 diff --git a/src/components/video-editor/videoPlayback/sceneMotion.test.ts b/src/components/video-editor/videoPlayback/sceneMotion.test.ts
-index 1da29f8f..9558a61d 100644
+index 1da29f8f..f3715df8 100644
 --- a/src/components/video-editor/videoPlayback/sceneMotion.test.ts
 +++ b/src/components/video-editor/videoPlayback/sceneMotion.test.ts
-@@ -103,6 +103,35 @@ describe("resolveSceneZoomTarget", () => {
+@@ -103,6 +103,71 @@ describe("resolveSceneZoomTarget", () => {
  		expect(target.focus.cx).toBeCloseTo(0.2);
  	});
  
@@ -37453,23 +37590,67 @@ index 1da29f8f..9558a61d 100644
 +			expect(target.progress).toBe(1);
 +		}
 +		const turn = sample(1520).focus;
-+		// Continue moving right while starting to turn upwards, without
-+		// cutting off the corner or jumping on the first frame of pan two.
++		// B3 spring settles onto B before the target switches to C at 1900 ms:
++		// still moving right at 1520 ms, not yet turning upwards, with no jump
++		// on the first frame of pan two. The upwards move then starts cleanly.
 +		expect(turn.cx).toBeGreaterThan(sample(1510).focus.cx);
 +		expect(turn.cx).toBeLessThan(0.65);
-+		expect(turn.cy).toBeLessThan(sample(1510).focus.cy);
++		expect(turn.cy).toBeCloseTo(sample(1510).focus.cy, 5);
 +		expect(turn.cy).toBeGreaterThan(0.64);
-+		expect(sample(2450).focus).toEqual(zoomRegions[2].focus);
++		expect(sample(2100).focus.cy).toBeLessThan(turn.cy);
++		expect(sample(2450).focus.cx).toBeCloseTo(zoomRegions[2].focus.cx, 2);
++		expect(sample(2450).focus.cy).toBeCloseTo(zoomRegions[2].focus.cy, 2);
++	});
++
++	it("B3 spring preview target is sampling-independent, including the breathing dip", () => {
++		const zoomRegions = [
++			{ id: "a", startMs: 0, endMs: 1100, focus: { cx: 0.35, cy: 0.5 } },
++			{ id: "b", startMs: 1200, endMs: 3200, focus: { cx: 0.65, cy: 0.5 } },
++		].map((r) => ({ ...r, depth: 2 as const, mode: "auto" as const, fitTransitions: true }));
++		const sample = (timeMs: number, cursorFollowCamera = createCursorFollowCameraState()) =>
++			resolveSceneZoomTarget({
++				zoomRegions, timeMs, cursorFollowCamera, zoomClassicMode: true,
++				connectZooms: true, connectedZoomDurationMs: 500,
++			});
++		// Sequential 60 fps playback with one live camera state.
++		const live = createCursorFollowCameraState();
++		const liveResults = new Map<number, ReturnType<typeof sample>>();
++		let minScale = Infinity;
++		for (let t = 0; t <= 2400; t += 1000 / 60) {
++			const target = sample(t, live);
++			liveResults.set(t, target);
++			if (t >= 1200 && t <= 2200) minScale = Math.min(minScale, target.scale);
++		}
++		// Sparse / off-grid timestamps with fresh camera state match exactly.
++		for (const t of [123.4, 999.9, 1200, 1450, 1777.7, 2100, 2399.9]) {
++			expect(sample(t)).toEqual(sample(t, live));
++		}
++		for (const [t, target] of liveResults) {
++			expect(sample(t)).toEqual(target);
++		}
++		// The dipped plateau scale breathes 1.5x -> ~1.42x and settles back.
++		expect(minScale).toBeGreaterThanOrEqual(1.418);
++		expect(minScale).toBeLessThanOrEqual(1.424);
++		expect(Math.abs(sample(2100).scale - 1.5)).toBeLessThanOrEqual(0.002);
++		expect(sample(2100).progress).toBe(1);
 +	});
 +
  	it("preserves automatic framing with a full-source crop", () => {
  		const args = { zoomRegions: [croppedRegion], timeMs: 2000 };
  		expect(
 diff --git a/src/components/video-editor/videoPlayback/sceneMotion.ts b/src/components/video-editor/videoPlayback/sceneMotion.ts
-index c2e520ee..ec30c398 100644
+index c2e520ee..d50a862a 100644
 --- a/src/components/video-editor/videoPlayback/sceneMotion.ts
 +++ b/src/components/video-editor/videoPlayback/sceneMotion.ts
-@@ -125,6 +125,11 @@ export function resolveSceneZoomTarget({
+@@ -113,6 +113,7 @@ export function resolveSceneZoomTarget({
+ 			zoomOutDurationMs,
+ 			connectedZoomGapMs,
+ 			connectedZoomDurationMs,
++			zoomClassicMode,
+ 			sourceCrop,
+ 		});
+ 
+@@ -125,6 +126,11 @@ export function resolveSceneZoomTarget({
  
  	const scale = blendedScale ?? ZOOM_DEPTH_SCALES[region.depth];
  	if (transition) {
@@ -40151,7 +40332,7 @@ index 97597eb3..97a45517 100644
  	}, [onError, timelineTime]);
  
 diff --git a/src/components/video-editor/videoPlayback/zoomRegionUtils.ts b/src/components/video-editor/videoPlayback/zoomRegionUtils.ts
-index f56d012c..bf5fb37d 100644
+index f56d012c..ca8da678 100644
 --- a/src/components/video-editor/videoPlayback/zoomRegionUtils.ts
 +++ b/src/components/video-editor/videoPlayback/zoomRegionUtils.ts
 @@ -1,4 +1,10 @@
@@ -40174,7 +40355,27 @@ index f56d012c..bf5fb37d 100644
  import { getZoomTransitionDurationMs, sampleZoomTransition } from "./zoomTransition";
  
  export type DominantRegionOptions = {
-@@ -25,6 +31,8 @@ type ConnectedRegionPair = {
+@@ -18,13 +24,28 @@ export type DominantRegionOptions = {
+ 	zoomOutDurationMs?: number;
+ 	connectedZoomGapMs?: number;
+ 	connectedZoomDurationMs?: number;
++	zoomClassicMode?: boolean;
+ };
+ 
++// B3 liquid spring (Android touch path only, gated by zoomClassicMode):
++// critically damped spring sampled at a fixed 240 Hz so preview and export
++// agree at any timestamp.
++export const TOUCH_SPRING_OMEGA = 14.0;
++export const TOUCH_SPRING_HZ = 240;
++export const TOUCH_SPRING_DT_S = 1 / 240;
++export const TOUCH_SPRING_TARGET_RAMP_MS = 60;
++export const TOUCH_SPRING_DIP_MAX = 0.08;
++export const TOUCH_SPRING_DIP_SLOPE = 0.16;
++export const TOUCH_SPRING_DIP_SPEED_REF = 0.85;
++export const TOUCH_SPRING_DIP_SIGMA_MS = 50;
++
+ type ConnectedRegionPair = {
+ 	currentRegion: ZoomRegion;
  	nextRegion: ZoomRegion;
  	transitionStart: number;
  	transitionEnd: number;
@@ -40183,7 +40384,7 @@ index f56d012c..bf5fb37d 100644
  };
  
  type ConnectedPanTransition = {
-@@ -44,11 +52,52 @@ function positiveDuration(value: number | undefined, fallback: number) {
+@@ -44,11 +65,52 @@ function positiveDuration(value: number | undefined, fallback: number) {
  	return Number.isFinite(value) ? Math.max(1, value!) : fallback;
  }
  
@@ -40238,7 +40439,7 @@ index f56d012c..bf5fb37d 100644
  	const cinematic = isCinematicZoomMotion(options);
  	const zoomInDurationMs = getZoomTransitionDurationMs(
  		positiveDuration(options.zoomInDurationMs, DEFAULT_ZOOM_IN_DURATION_MS),
-@@ -65,7 +114,7 @@ export function getZoomRegionTiming(
+@@ -65,7 +127,7 @@ export function getZoomRegionTiming(
  }
  
  export function computeRegionStrength(
@@ -40247,7 +40448,7 @@ index f56d012c..bf5fb37d 100644
  	timeMs: number,
  	options: Pick<DominantRegionOptions, "zoomInDurationMs" | "zoomOutDurationMs"> = {},
  ) {
-@@ -75,24 +124,32 @@ export function computeRegionStrength(
+@@ -75,24 +137,32 @@ export function computeRegionStrength(
  	const { zoomInEnd, zoomOutStart } = getZoomRegionTiming(region, options);
  	const cinematic = isCinematicZoomMotion(options);
  
@@ -40286,7 +40487,7 @@ index f56d012c..bf5fb37d 100644
  	const exitDurationMs = getZoomTransitionDurationMs(
  		positiveDuration(options.zoomOutDurationMs, DEFAULT_ZOOM_OUT_DURATION_MS),
  		isCinematicZoomMotion(options),
-@@ -100,37 +157,7 @@ export function getConnectedZoomEndMs(
+@@ -100,37 +170,7 @@ export function getConnectedZoomEndMs(
  	return Math.max(region.endMs, region.startMs + exitDurationMs);
  }
  
@@ -40325,7 +40526,7 @@ index f56d012c..bf5fb37d 100644
  	const strength = computeRegionStrength(chain, timeMs, options);
  	return {
  		strength,
-@@ -151,8 +178,33 @@ function getResolvedFocus(
+@@ -151,8 +191,173 @@ function getResolvedFocus(
  	return clampFocusToScale(projectZoomFocusToViewport(region, sourceCrop), zoomScale);
  }
  
@@ -40357,11 +40558,151 @@ index f56d012c..bf5fb37d 100644
 +	};
 +}
 +
++/** Shared touch-pan eligibility: legacy glide and B3 spring must not drift apart. */
++export function isTouchSpringPair(from: ZoomRegion, to: ZoomRegion, maxGapMs: number) {
++	return (
++		Boolean(from.fitTransitions) &&
++		Boolean(to.fitTransitions) &&
++		from.mode !== "manual" &&
++		to.mode !== "manual" &&
++		from.endMs - from.startMs < TOUCH_PAN_BELOW_MS &&
++		to.startMs - from.endMs <= maxGapMs
++	);
++}
++
++function springSmootherStep(u: number) {
++	const t = Math.max(0, Math.min(1, u));
++	return t ** 3 * (10 + t * (6 * t - 15));
++}
++
++type TouchSpringRun = {
++	startMs: number;
++	endMs: number;
++	dtMs: number;
++	xs: Float32Array;
++	ys: Float32Array;
++	dips: Float32Array;
++};
++
++const MAX_TOUCH_SPRING_SAMPLES = 200_000;
++
++function buildTouchSpringRuns(
++	regions: ZoomRegion[],
++	options: DominantRegionOptions,
++): TouchSpringRun[] {
++	if (options.zoomClassicMode !== true) return [];
++	const chains: ZoomRegion[][] = [];
++	for (const region of regions) {
++		const chain = chains[chains.length - 1];
++		const prev = chain?.[chain.length - 1];
++		if (prev && isTouchSpringPair(prev, region, TOUCH_WIDE_BEAT_MS)) {
++			chain.push(region);
++		} else {
++			chains.push([region]);
++		}
++	}
++	const runs: TouchSpringRun[] = [];
++	const dtMs = 1000 / TOUCH_SPRING_HZ;
++	const expStep = Math.exp(-TOUCH_SPRING_OMEGA * TOUCH_SPRING_DT_S);
++	for (const chain of chains) {
++		if (chain.length < 2) continue;
++		const runStartMs = chain[0].startMs;
++		const runEndMs = chain[chain.length - 1].endMs;
++		if (runEndMs <= runStartMs) continue;
++		const n = Math.max(2, Math.ceil(((runEndMs - runStartMs) * TOUCH_SPRING_HZ) / 1000) + 1);
++		if (n > MAX_TOUCH_SPRING_SAMPLES) continue;
++		const foci = chain.map((region) =>
++			getResolvedFocus(region, ZOOM_DEPTH_SCALES[region.depth], options.sourceCrop),
++		);
++		const switches = chain.map(
++			(region) => Math.min(region.endMs, region.startMs + TOUCH_ZOOM_LEAD_MS) - TOUCH_ZOOM_LEAD_MS,
++		);
++		const targetAt = (t: number) => {
++			let target = foci[0];
++			for (let i = 0; i < switches.length; i++) {
++				if (t < switches[i]) break;
++				if (t < switches[i] + TOUCH_SPRING_TARGET_RAMP_MS) {
++					const prevFocus = i > 0 ? foci[i - 1] : foci[0];
++					const u = springSmootherStep((t - switches[i]) / TOUCH_SPRING_TARGET_RAMP_MS);
++					return {
++						cx: prevFocus.cx + (foci[i].cx - prevFocus.cx) * u,
++						cy: prevFocus.cy + (foci[i].cy - prevFocus.cy) * u,
++					};
++				}
++				target = foci[i];
++			}
++			return target;
++		};
++		const xs = new Float32Array(n);
++		const ys = new Float32Array(n);
++		let x = foci[0].cx;
++		let y = foci[0].cy;
++		let vx = 0;
++		let vy = 0;
++		for (let i = 0; i < n; i++) {
++			xs[i] = x;
++			ys[i] = y;
++			if (i + 1 >= n) break;
++			const target = targetAt(runStartMs + i * dtMs);
++			const ax = x - target.cx;
++			const bx = vx + TOUCH_SPRING_OMEGA * ax;
++			const cx = ax + bx * TOUCH_SPRING_DT_S;
++			x = target.cx + expStep * cx;
++			vx = expStep * (bx - TOUCH_SPRING_OMEGA * cx);
++			const ay = y - target.cy;
++			const by = vy + TOUCH_SPRING_OMEGA * ay;
++			const cy = ay + by * TOUCH_SPRING_DT_S;
++			y = target.cy + expStep * cy;
++			vy = expStep * (by - TOUCH_SPRING_OMEGA * cy);
++		}
++		const rawDips = new Float32Array(n);
++		for (let i = 0; i < n; i++) {
++			let dx: number;
++			let dy: number;
++			if (i === 0) {
++				dx = (xs[1] - xs[0]) / TOUCH_SPRING_DT_S;
++				dy = (ys[1] - ys[0]) / TOUCH_SPRING_DT_S;
++			} else if (i === n - 1) {
++				dx = (xs[n - 1] - xs[n - 2]) / TOUCH_SPRING_DT_S;
++				dy = (ys[n - 1] - ys[n - 2]) / TOUCH_SPRING_DT_S;
++			} else {
++				const dt2 = 2 * TOUCH_SPRING_DT_S;
++				dx = (xs[i + 1] - xs[i - 1]) / dt2;
++				dy = (ys[i + 1] - ys[i - 1]) / dt2;
++			}
++			const speed = Math.hypot(dx, dy);
++			const scaled = Math.max(0, Math.min(1, speed / TOUCH_SPRING_DIP_SPEED_REF));
++			rawDips[i] = Math.min(TOUCH_SPRING_DIP_MAX, TOUCH_SPRING_DIP_SLOPE * scaled);
++		}
++		const sigmaSamples = (TOUCH_SPRING_DIP_SIGMA_MS * TOUCH_SPRING_HZ) / 1000;
++		const radius = Math.ceil(3 * sigmaSamples);
++		const kernel: number[] = [];
++		let kernelSum = 0;
++		for (let k = -radius; k <= radius; k++) {
++			const w = Math.exp(-0.5 * (k / sigmaSamples) ** 2);
++			kernel.push(w);
++			kernelSum += w;
++		}
++		const dips = new Float32Array(n);
++		for (let i = 0; i < n; i++) {
++			let sum = 0;
++			for (let k = -radius; k <= radius; k++) {
++				const idx = Math.max(0, Math.min(n - 1, i + k));
++				sum += (kernel[k + radius] / kernelSum) * rawDips[idx];
++			}
++			dips[i] = Math.max(0, Math.min(TOUCH_SPRING_DIP_MAX, sum));
++		}
++		runs.push({ startMs: runStartMs, endMs: runEndMs, dtMs, xs, ys, dips });
++	}
++	runs.sort((a, b) => a.startMs - b.startMs);
++	return runs;
++}
++
 +function getConnectedRegionPairs(sortedRegions: ZoomRegion[], options: DominantRegionOptions) {
  	const pairs: ConnectedRegionPair[] = [];
  
  	for (let index = sortedRegions.length - 2; index >= 0; index -= 1) {
-@@ -173,12 +225,14 @@ function getConnectedRegionPairs(regions: ZoomRegion[], options: DominantRegionO
+@@ -173,12 +378,14 @@ function getConnectedRegionPairs(regions: ZoomRegion[], options: DominantRegionO
  		}
  		const following = sortedRegions[index + 2];
  		const destinationEnd = getConnectedZoomEndMs(nextRegion, options);
@@ -40377,7 +40718,7 @@ index f56d012c..bf5fb37d 100644
  		) {
  			// Keep this zoom independent if a later block leaves no room for its
  			// connected exit. Rendering and the timeline must agree on its bounds.
-@@ -188,59 +242,76 @@ function getConnectedRegionPairs(regions: ZoomRegion[], options: DominantRegionO
+@@ -188,59 +395,67 @@ function getConnectedRegionPairs(regions: ZoomRegion[], options: DominantRegionO
  			options.connectedZoomDurationMs,
  			DEFAULT_CONNECTED_ZOOM_DURATION_MS,
  		);
@@ -40389,16 +40730,7 @@ index f56d012c..bf5fb37d 100644
 +		if (currentRegion.fitTransitions || nextRegion.fitTransitions) {
 +			// Only compressed touch visits need a pan. Leave manual edits and
 +			// spaced taps independent. The blank on the lane is not the pan clock.
-+			const currentMs = currentRegion.endMs - currentRegion.startMs;
-+			if (
-+				!currentRegion.fitTransitions ||
-+				!nextRegion.fitTransitions ||
-+				currentRegion.mode === "manual" ||
-+				nextRegion.mode === "manual" ||
-+				currentMs >= TOUCH_PAN_BELOW_MS ||
-+				gapMs > TOUCH_WIDE_BEAT_MS
-+			)
-+				continue;
++			if (!isTouchSpringPair(currentRegion, nextRegion, TOUCH_WIDE_BEAT_MS)) continue;
 +			({ transitionStart, transitionEnd } = touchPanTiming(
 +				currentRegion,
 +				nextRegion,
@@ -40490,7 +40822,7 @@ index f56d012c..bf5fb37d 100644
  
  	return {
  		region: {
-@@ -248,8 +319,8 @@ function getActiveRegion(
+@@ -248,8 +463,8 @@ function getActiveRegion(
  			focus: getResolvedFocus(activeRegion, activeScale, options.sourceCrop),
  			focusSpace: "viewport" as const,
  		},
@@ -40501,7 +40833,7 @@ index f56d012c..bf5fb37d 100644
  		blendedScale: null,
  		completedTransition:
  			incomingPair && timeMs >= incomingPair.transitionEnd
-@@ -269,6 +340,13 @@ function getActiveRegion(
+@@ -269,6 +484,13 @@ function getActiveRegion(
  	};
  }
  
@@ -40515,7 +40847,7 @@ index f56d012c..bf5fb37d 100644
  function getConnectedRegionTransition(
  	timeMs: number,
  	connectedPairs: ConnectedRegionPair[],
-@@ -276,29 +354,35 @@ function getConnectedRegionTransition(
+@@ -276,29 +498,35 @@ function getConnectedRegionTransition(
  ) {
  	for (const pair of connectedPairs) {
  		if (timeMs >= pair.transitionStart && timeMs < pair.transitionEnd) {
@@ -40566,7 +40898,7 @@ index f56d012c..bf5fb37d 100644
  				blendedScale: scale,
  				transition: {
  					key: connectionKey(pair),
-@@ -315,6 +399,78 @@ function getConnectedRegionTransition(
+@@ -315,6 +543,81 @@ function getConnectedRegionTransition(
  	return null;
  }
  
@@ -40587,11 +40919,13 @@ index f56d012c..bf5fb37d 100644
 +		key: string;
 +		segments: MotionSegment[];
 +		pairs: ConnectedRegionPair[];
++		springRuns: TouchSpringRun[];
 +	}
 +>();
 +
 +function getMotionPlan(input: ZoomRegion[], options: DominantRegionOptions) {
 +	const key = [
++		options.zoomClassicMode,
 +		options.connectZooms,
 +		options.connectedZoomGapMs,
 +		options.connectedZoomDurationMs,
@@ -40637,7 +40971,8 @@ index f56d012c..bf5fb37d 100644
 +			envelope: incomingPair?.envelope ?? outgoingPair?.envelope ?? region,
 +		};
 +	});
-+	const plan = { key, segments, pairs };
++	const springRuns = buildTouchSpringRuns(regions, options);
++	const plan = { key, segments, pairs, springRuns };
 +	motionPlans.set(input, plan);
 +	return plan;
 +}
@@ -40645,25 +40980,75 @@ index f56d012c..bf5fb37d 100644
  export function findDominantRegion(
  	regions: ZoomRegion[],
  	timeMs: number,
-@@ -327,7 +483,8 @@ export function findDominantRegion(
+@@ -327,17 +630,59 @@ export function findDominantRegion(
  	transition: ConnectedPanTransition | null;
  	completedTransition?: ConnectedPanTransition;
  } {
 -	const connectedPairs = options.connectZooms ? getConnectedRegionPairs(regions, options) : [];
 +	const plan = getMotionPlan(regions, options);
 +	const connectedPairs = plan.pairs;
++
++	const connectedTransition = options.connectZooms
++		? getConnectedRegionTransition(timeMs, connectedPairs, options)
++		: null;
++	const activeRegion = connectedTransition ? null : getActiveRegion(plan.segments, timeMs, options);
++	const result = connectedTransition
++		? connectedTransition
++		: activeRegion
++			? { ...activeRegion, transition: null }
++			: { region: null, strength: 0, zoomingOut: false, blendedScale: null, transition: null };
++
++	if (options.zoomClassicMode !== true || !result.region || result.strength <= 0) return result;
++	const run = plan.springRuns.find(
++		(candidate) => timeMs >= candidate.startMs && timeMs <= candidate.endMs,
++	);
++	if (!run) return result;
  
- 	if (options.connectZooms) {
- 		const connectedTransition = getConnectedRegionTransition(timeMs, connectedPairs, options);
-@@ -336,7 +493,7 @@ export function findDominantRegion(
+-	if (options.connectZooms) {
+-		const connectedTransition = getConnectedRegionTransition(timeMs, connectedPairs, options);
+-		if (connectedTransition) {
+-			return connectedTransition;
++	const pos = (timeMs - run.startMs) / run.dtMs;
++	const lastIndex = run.xs.length - 1;
++	const i0 = Math.max(0, Math.min(lastIndex, Math.floor(pos)));
++	const i1 = Math.min(lastIndex, i0 + 1);
++	const frac = i0 >= lastIndex ? 0 : Math.max(0, Math.min(1, pos - i0));
++	const cx = run.xs[i0] + (run.xs[i1] - run.xs[i0]) * frac;
++	const cy = run.ys[i0] + (run.ys[i1] - run.ys[i0]) * frac;
++	const dip = run.dips[i0] + (run.dips[i1] - run.dips[i0]) * frac;
++
++	const baseScale = result.blendedScale ?? ZOOM_DEPTH_SCALES[result.region.depth];
++	const scaleEnv = 1 + (baseScale - 1) * result.strength;
++	const sf = Math.max(0, Math.min(1, (scaleEnv - 1) / 0.5));
++	const dippedTargetScale =
++		result.strength > 1e-9 ? Math.max(1, baseScale - (dip * sf) / result.strength) : baseScale;
++	const focus = clampFocusToScale({ cx, cy }, dippedTargetScale);
++
++	let transition = result.transition;
++	if (transition) {
++		const dx = transition.endFocus.cx - transition.startFocus.cx;
++		const dy = transition.endFocus.cy - transition.startFocus.cy;
++		const len2 = dx * dx + dy * dy;
++		if (len2 > 1e-12) {
++			const progress = Math.max(
++				0,
++				Math.min(1, ((cx - transition.startFocus.cx) * dx + (cy - transition.startFocus.cy) * dy) / len2),
++			);
++			transition = { ...transition, progress };
  		}
  	}
  
 -	const activeRegion = getActiveRegion(regions, timeMs, connectedPairs, options);
-+	const activeRegion = getActiveRegion(plan.segments, timeMs, options);
- 	return activeRegion
- 		? { ...activeRegion, transition: null }
- 		: { region: null, strength: 0, zoomingOut: false, blendedScale: null, transition: null };
+-	return activeRegion
+-		? { ...activeRegion, transition: null }
+-		: { region: null, strength: 0, zoomingOut: false, blendedScale: null, transition: null };
++	return {
++		...result,
++		blendedScale: dippedTargetScale,
++		region: { ...result.region, focus },
++		transition,
++	};
+ }
 diff --git a/src/components/video-editor/videoPlayback/zoomTransform.ts b/src/components/video-editor/videoPlayback/zoomTransform.ts
 index 73650345..f9eab1a0 100644
 --- a/src/components/video-editor/videoPlayback/zoomTransform.ts

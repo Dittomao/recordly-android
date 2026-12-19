@@ -113,14 +113,18 @@ def check_clock(steps, report):
             direction = pan.sum(axis=0)
             distance = np.linalg.norm(direction)
             largest = np.linalg.norm(pan, axis=1).max()
-            if scales[window].min() < 1.45 or distance < .15 or largest > .025:
+            # B3 liquid spring intentionally breathes 1.50x -> ~1.42x mid-pan;
+            # 1.40 still catches an accidental drop toward wide.
+            if scales[window].min() < 1.40 or distance < .15 or largest > .025:
                 raise ValueError("Expected a continuous glide without a dip to wide")
             progress = pan.cumsum(axis=0) @ direction / distance**2
             coast = np.argmax(progress >= .99) - np.argmax(progress >= .90)
             at_tap = progress[tap - window.start]
             print(f"  pan displacement {distance:.2%}, largest step {largest:.2%}, "
                   f"90-99% {coast / .06:.0f} ms, {at_tap:.2%} at contact")
-            if not (10 <= coast <= 18 and .97 <= at_tap < .997):
+            # B3 spring is still settling at contact (~78-88% in unit tests);
+            # the pre-B3 quintic parked >=97% framed there.
+            if not (10 <= coast <= 18 and .75 <= at_tap < .90):
                 raise ValueError("Expected the keypad pan to ease through contact")
 
 

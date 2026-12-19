@@ -143,8 +143,9 @@ never commit its media.
   before their full 2000 ms default can glide into a neighbor across gaps up to
   100 ms with a distance-sensitive 1000–1300 ms pan when space allows. Ease
   through the tap
-  (~98.6% framed) and carry the settling tail into quick turns. Leave at
-  least 300 ms after the final release.
+  (~98.6% framed on legacy paths; B3 connected pans below are still
+  settling at contact) and carry the settling tail into quick turns.
+  Leave at least 300 ms after the final release.
 - Nearby rapid repeats can share a visit. Distinct targets get their own visit
   if both fit; a tap that cannot fit still keeps its pulse. On Android, the
   empty Zoom lane seeks; the **Add zoom** button creates manual blocks.
@@ -155,6 +156,12 @@ never commit its media.
 - Compact blocks fit the ramps around a short hold (`fitTransitions: true`);
   existing zoom edits keep their boundaries. Fresh and reopened takes use
   classic fixed focus. Identical split fragments share a camera envelope.
+- Connected pans use the **B3 Liquid Spring** (2026-12-19): critically
+  damped (`ω₀ = 14.0 rad/s`, `ζ = 1.0`), `240 Hz` analytic spring sampled
+  by timestamp, `60 ms` smootherstep target ramp, velocity-linked
+  breathing dip `1.50× → ~1.42×` mid-pan. Gated on `zoomClassicMode &&
+  fitTransitions && !manual` connected pairs; supersedes the warped
+  quintic glide there. Details and proof: `docs/MOTION-PARITY.md`.
 - Camera motion blur 0.20, only while moving; 150 ms outline before isolated
   contacts, blue `echo` tap pulse, 420 ms, `#2563EB`, `showCursor` false,
   idle hide off. Cues and pulses use edited timeline time and stop at cuts.
@@ -187,7 +194,7 @@ The reference measurements and the verified outputs are in
 | `scripts/check-parity.mjs` | Inventory ↔ shim ↔ Kotlin drift gate |
 | `patches/recordly-android.patch` | Every renderer change, against the pinned commit |
 
-## Verified state (2026-11-23)
+## Verified state (2026-11-23, updated 2026-12-19)
 
 - Bridge: 9/9 tests pass; strict parity clean; 127/234 inventory methods
   implemented in Kotlin, 107 on documented fallback.
@@ -196,6 +203,16 @@ The reference measurements and the verified outputs are in
   915 frames, constant 60 fps, peaks 1.50/1.25/1.50/1.50×.
 - OnePlus Nord 5: in-app export 870×1920 H.264 High, 2,166 frames at constant
   60 fps; two measurable segments confirmed 1.8× and return to wide.
+- **B3 Liquid Spring (2026-12-19):** real export
+  `dev/verification/android-motion-parity.mp4` (576×1280, 1,104 frames,
+  60/1 CFR, `0.000667 ms` max interval error) passes
+  `measure-zoom.py --clock`: `zoom-1→2` peak `1.501×`, dip `1.419×`,
+  `zoom-3/4` peaks `1.502×/1.501×`, all `400/400 ms`. Gates: bridge
+  `20/20`, parity `--strict` (`127/234`), Vitest `150/150`, `tsc` clean.
+  See `docs/MOTION-PARITY.md`.
+- **TouchTelemetry B1–B9 / Bug X fixes verified; Shizuku dropped.**
+  Tap recognition stays observe-only accessibility (plus the bounded
+  source-less click cache); do not reintroduce Shizuku.
 
 ### Recording performance (2026-12-18)
 
