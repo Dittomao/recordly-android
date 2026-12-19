@@ -20,6 +20,11 @@
     switches/checkboxes/chips that toggle without `typeViewClicked`. Ordinary
     content changes never generate a tap without a confirmed control activation.
 
+  * `typeWindowsChanged` is a diag-only probe (touch-diag.txt plus the
+    `windowsChanged` counter): no snapshot refresh and no tap logic runs off
+    it, so it can measure window churn for edge-swipe Back vs `←` taps without
+    costing inference work.
+
   * `canRetrieveWindowContent="true"` is required to read `event.source`, and
     `getBoundsInScreen` is the only way to turn a clicked *view* into a
     normalized point. During active capture, the recorder reads bounds and
@@ -30,7 +35,7 @@
     toolbar button behind it. No raw touch input is intercepted.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeViewClicked|typeViewLongClicked|typeViewFocused|typeViewSelected|typeWindowStateChanged|typeWindowContentChanged|typeTouchInteractionStart|typeTouchInteractionEnd"
+    android:accessibilityEventTypes="typeViewClicked|typeViewLongClicked|typeViewFocused|typeViewSelected|typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeTouchInteractionStart|typeTouchInteractionEnd"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"

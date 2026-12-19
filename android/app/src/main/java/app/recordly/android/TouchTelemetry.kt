@@ -28,9 +28,11 @@ import java.lang.reflect.Method
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Pure geometry for mapping taps into the locked capture frame.
@@ -289,6 +291,244 @@ object CaptureGeometry {
     ): Boolean =
         previousWidth > 0 && previousHeight > 0 && previousWidth != previousHeight &&
             newWidth == previousHeight && newHeight == previousWidth
+}
+
+/**
+ * Generic, app-agnostic popup-anchor inference (Heuristic A).
+ *
+ * A popup opened by tapping a small control sits flush against that control:
+ * one edge abuts the popup and a second edge aligns with one of the popup's
+ * side edges. When exactly one candidate control cluster from the pre-popup
+ * snapshot satisfies that two-axis alignment, it is the anchor the user
+ * tapped. Nested wrappers around the same button share (nearly) one center
+ * and form a single cluster; the smallest rect in the cluster — the actual
+ * icon/button rather than a padded wrapper — is the anchor.
+ *
+ * Tolerances are density-aware (16 dp) so Material/Compose offsets and
+ * margins of 8–16 dp still align at any display density, while staying far
+ * tighter than the spacing between neighbouring toolbar controls.
+ *
+ * Pure geometry over plain [IntRect]s — deliberately free of Android types so
+ * it is unit-testable on the JVM.
+ */
+object PopupAnchorInference {
+
+    data class IntRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+        val centerX: Double get() = (left + right) / 2.0
+        val centerY: Double get() = (top + bottom) / 2.0
+    }
+
+    /**
+     * Outcome of anchor inference. [NoMatch] (zero matching clusters) is
+     * distinct from [Ambiguous] (two or more): a missing node in a partial
+     * snapshot may legitimately be found in an older snapshot or the
+     * event-rect buffer, while genuine ambiguity in a complete snapshot
+     * must not be papered over by a stale single match elsewhere.
+     */
+    sealed interface MatchResult {
+        data class Matched(val rect: IntRect) : MatchResult
+        object NoMatch : MatchResult
+        data class Ambiguous(val clusterCount: Int) : MatchResult
+    }
+
+    private fun clampedDensity(density: Float): Float =
+        if (density.isNaN()) 2.625f else density.coerceIn(1f, 5f)
+
+    /** Alignment slack: 16 dp (42 px at 2.625x, 48 px at 3x). */
+    fun alignTol(density: Float): Int =
+        maxOf(12, (16f * clampedDensity(density)).roundToInt())
+
+    /** Off-screen slack, also 16 dp: rejects slide-in activities off by >> 1000 px. */
+    fun onscreenTol(density: Float): Int =
+        maxOf(4, (16f * clampedDensity(density)).roundToInt())
+
+    fun isQualifyingPopup(
+        popup: IntRect,
+        displayW: Int,
+        displayH: Int,
+        density: Float = 2.625f,
+    ): Boolean {
+        if (displayW <= 0 || displayH <= 0 || popup.width <= 0 || popup.height <= 0) return false
+        val tol = onscreenTol(density)
+        if (popup.left < -tol || popup.top < -tol ||
+            popup.right > displayW + tol || popup.bottom > displayH + tol
+        ) {
+            return false
+        }
+        val width = popup.width.toDouble()
+        val height = popup.height.toDouble()
+        if (width < 0.04 * displayW || width > 0.92 * displayW) return false
+        if (height < 0.03 * displayH || height > 0.85 * displayH) return false
+        val area = popup.width.toLong() * popup.height.toLong()
+        val displayArea = displayW.toLong() * displayH.toLong()
+        if (area * 5L > displayArea * 3L) return false
+        return true
+    }
+
+    fun findMatch(
+        popup: IntRect,
+        candidates: List<IntRect>,
+        displayW: Int,
+        displayH: Int,
+        density: Float = 2.625f,
+    ): MatchResult {
+        if (!isQualifyingPopup(popup, displayW, displayH, density)) return MatchResult.NoMatch
+        val tol = alignTol(density)
+        val matches = candidates.distinct().filter { cand ->
+            if (cand.width <= 0 || cand.height <= 0) return@filter false
+            if (cand.width > 0.28 * displayW || cand.height > 0.20 * displayH) return@filter false
+            val cx = cand.centerX
+            val cy = cand.centerY
+            if (cx >= popup.left - tol && cx <= popup.right + tol &&
+                cy >= popup.top - tol && cy <= popup.bottom + tol
+            ) {
+                return@filter false
+            }
+            val below = abs(cand.bottom - popup.top) <= tol &&
+                (abs(cand.right - popup.right) <= tol || abs(cand.left - popup.left) <= tol)
+            val above = abs(cand.top - popup.bottom) <= tol &&
+                (abs(cand.right - popup.right) <= tol || abs(cand.left - popup.left) <= tol)
+            val rightOf = abs(cand.right - popup.left) <= tol &&
+                (abs(cand.top - popup.top) <= tol || abs(cand.bottom - popup.bottom) <= tol)
+            val leftOf = abs(cand.left - popup.right) <= tol &&
+                (abs(cand.top - popup.top) <= tol || abs(cand.bottom - popup.bottom) <= tol)
+            below || above || rightOf || leftOf
+        }
+        if (matches.isEmpty()) return MatchResult.NoMatch
+        // Center-cluster dedupe: nested wrappers around one button share a
+        // center. Group by distance to each cluster's first member.
+        val clusterTol = maxOf(8.0, 0.015 * minOf(displayW, displayH))
+        val clusters = ArrayList<MutableList<IntRect>>()
+        for (rect in matches) {
+            val cluster = clusters.firstOrNull { existing ->
+                val rep = existing.first()
+                val dx = rect.centerX - rep.centerX
+                val dy = rect.centerY - rep.centerY
+                dx * dx + dy * dy <= clusterTol * clusterTol
+            }
+            if (cluster != null) cluster.add(rect) else clusters.add(mutableListOf(rect))
+        }
+        return if (clusters.size == 1) {
+            val smallest = clusters.single()
+                .minByOrNull { it.width.toLong() * it.height.toLong() } ?: matches.first()
+            MatchResult.Matched(smallest)
+        } else {
+            MatchResult.Ambiguous(clusters.size)
+        }
+    }
+}
+
+/**
+ * Ordered multi-snapshot selection for popup-anchor inference.
+ *
+ * Candidates are never merged across snapshots. Eligible snapshots
+ * (different window than the popup, finished within the age window) are
+ * tried complete-first, then same-package first, then newest first —
+ * within each group. The first unique match wins. A [PopupAnchorInference.MatchResult.NoMatch]
+ * falls through to the next source (the node may be missing from a partial
+ * or stale build); an [PopupAnchorInference.MatchResult.Ambiguous] from a
+ * *complete* snapshot stops immediately — a stale snapshot with a single
+ * match must never override genuine ambiguity in the exact current window.
+ * Ambiguity from an incomplete snapshot is recorded but does not stop the
+ * search, since its extra cluster may be an artifact of partial data while
+ * every complete source already returned zero matches.
+ *
+ * Pure and generic over the snapshot type so it is unit-testable on the JVM.
+ */
+object PopupSnapshotSelector {
+
+    sealed interface Selection<out T> {
+        data class Matched<T>(
+            val snapshot: T,
+            val rect: PopupAnchorInference.IntRect,
+            val tried: Int,
+        ) : Selection<T>
+
+        data class AmbiguousComplete<T>(
+            val snapshot: T,
+            val clusterCount: Int,
+            val tried: Int,
+        ) : Selection<T>
+
+        data class Exhausted<T>(
+            val tried: Int,
+            val incompleteAmbiguous: Int,
+        ) : Selection<T>
+    }
+
+    fun <T> select(
+        snapshots: List<T>,
+        popupWindowId: Int,
+        popupPackage: String,
+        atUptime: Long,
+        maxAgeMs: Long,
+        windowIdOf: (T) -> Int,
+        packageOf: (T) -> String,
+        finishedAtOf: (T) -> Long,
+        completeOf: (T) -> Boolean,
+        rectsOf: (T) -> List<PopupAnchorInference.IntRect>,
+        popup: PopupAnchorInference.IntRect,
+        displayW: Int,
+        displayH: Int,
+        density: Float,
+    ): Selection<T> {
+        val eligible = snapshots
+            .filter { snap ->
+                windowIdOf(snap) != popupWindowId &&
+                    (atUptime - finishedAtOf(snap)) in 0L..maxAgeMs
+            }
+            .sortedWith(
+                compareByDescending<T> { completeOf(it) }
+                    .thenByDescending { packageOf(it) == popupPackage }
+                    .thenByDescending { finishedAtOf(it) },
+            )
+        var incompleteAmbiguous = 0
+        for ((index, snap) in eligible.withIndex()) {
+            val tried = index + 1
+            when (val result = PopupAnchorInference.findMatch(
+                popup, rectsOf(snap), displayW, displayH, density,
+            )) {
+                is PopupAnchorInference.MatchResult.Matched -> {
+                    return Selection.Matched(snap, result.rect, tried)
+                }
+                is PopupAnchorInference.MatchResult.Ambiguous -> {
+                    if (completeOf(snap)) {
+                        return Selection.AmbiguousComplete(snap, result.clusterCount, tried)
+                    }
+                    incompleteAmbiguous++
+                }
+                PopupAnchorInference.MatchResult.NoMatch -> Unit
+            }
+        }
+        return Selection.Exhausted(eligible.size, incompleteAmbiguous)
+    }
+}
+
+/**
+ * Settle-refresh policy for launcher icon discovery on Home entry.
+ *
+ * The first refresh (140 ms) always runs — page switches change icon bounds
+ * — but further attempts only continue while no icons have been found yet:
+ * the window reported by a WIN_STATE event can lag the actually-active
+ * window, the Home animation can hide every icon at the first read, and the
+ * launcher-label cache can still be loading. One attempt is not enough.
+ */
+object HomeRefreshPolicy {
+
+    val RETRY_DELAYS_MS: List<Long> = listOf(140L, 400L, 900L)
+
+    /**
+     * Delay before refresh [attempt], or null when no further refresh should
+     * be scheduled. Attempt 0 is the unconditional settle refresh; later
+     * attempts continue only while [iconCount] is still zero.
+     */
+    fun nextDelayMs(attempt: Int, iconCount: Int): Long? {
+        if (attempt == 0) return RETRY_DELAYS_MS[0]
+        if (iconCount > 0) return null
+        return RETRY_DELAYS_MS.getOrNull(attempt)
+    }
 }
 
 /**
@@ -627,6 +867,18 @@ object TouchTelemetry {
     /** True while a capture session exists, including its paused intervals. */
     fun hasSession(): Boolean = synchronized(lock) { started }
 
+    /**
+     * True when the most recent accepted tap came from [pkg] within the last
+     * [windowMs] before [nowUptime]. [PendingClick.source] carries the tap's
+     * package for both direct clicks and semantic activations.
+     */
+    fun hasRecentAcceptedClick(pkg: String, nowUptime: Long, windowMs: Long): Boolean =
+        synchronized(lock) {
+            val last = lastAcceptedClick ?: return@synchronized false
+            if (last.source != pkg) return@synchronized false
+            (nowUptime - last.atUptime) in 0L..windowMs
+        }
+
     /** Distinguish delayed callbacks from different takes and pause segments. */
     fun activeSegment(): Long? = activeSegmentFast
 
@@ -730,21 +982,29 @@ object TouchTelemetry {
         }
     }
 
-    /** An app-specific activation with verified bounds, but no physical down/up event. */
+    /**
+     * An app-specific activation with verified bounds, but no physical down/up event.
+     *
+     * Returns true when the activation was accepted as a tap, false when it
+     * was suppressed as a duplicate of a recent same-center tap (or rejected
+     * as stale/outside a session). Callers that latch per-window evaluation
+     * state (generic popup inference) use this to tell a real duplicate —
+     * which must not re-fire — from a conclusive emission.
+     */
     fun onSemanticActivation(
         event: AccessibilityEvent,
         rect: Rect,
         onlyIfNoRecentTap: Boolean = false,
-    ) = onSemanticActivation(event.eventTime, event.packageName?.toString(), rect, onlyIfNoRecentTap)
+    ): Boolean = onSemanticActivation(event.eventTime, event.packageName?.toString(), rect, onlyIfNoRecentTap)
 
     fun onSemanticActivation(
         atUptime: Long,
         source: String?,
         rect: Rect,
         onlyIfNoRecentTap: Boolean = false,
-    ) {
+    ): Boolean {
         val at = atUptime.takeIf { it > 0 } ?: android.os.SystemClock.uptimeMillis()
-        acceptClick(at, source, rect, semantic = true, onlyIfNoRecentTap = onlyIfNoRecentTap)
+        return acceptClick(at, source, rect, semantic = true, onlyIfNoRecentTap = onlyIfNoRecentTap)
     }
 
     private fun acceptClick(
@@ -753,14 +1013,14 @@ object TouchTelemetry {
         rect: Rect,
         semantic: Boolean,
         onlyIfNoRecentTap: Boolean = false,
-    ) {
-        if (rect.isEmpty) return
-        synchronized(lock) {
-            if (!started || paused) return
+    ): Boolean {
+        if (rect.isEmpty) return false
+        return synchronized(lock) {
+            if (!started || paused) return@synchronized false
             val effectiveAt = if (at < collectingSinceUptime) {
                 if (semantic && collectingSinceUptime - at <= 500L) collectingSinceUptime else {
                     countSignal("stale")
-                    return
+                    return@synchronized false
                 }
             } else {
                 at
@@ -808,7 +1068,7 @@ object TouchTelemetry {
                     // A semantic signal followed by its real click is now
                     // confirmed. A second real click is a new tap, even here.
                     if (!semantic) previous.semantic = false
-                    return
+                    return@synchronized false
                 }
             }
             flushLocked()
@@ -817,6 +1077,7 @@ object TouchTelemetry {
             pendingClick = click
             if (semantic) flushLocked(releaseUptime = effectiveAt)
             else handler?.postDelayed(releaseGrace, RELEASE_GRACE_MS)
+            true
         }
     }
 
@@ -931,12 +1192,39 @@ object TouchTelemetry {
  */
 class TelemetryAccessibilityService : AccessibilityService() {
 
+    private data class DiagReset(val header: String)
+    private object DiagFinish
+
     private data class ClickSnapshot(
         val startedAt: Long,
+        val finishedAt: Long,
         val windowId: Int,
         val packageName: String,
+        val windowType: Int,
         val bounds: Map<Long, Rect>,
+        /**
+         * Every visible interactive node's normalized rect, collected during
+         * the BFS whether or not a node id could be read for it. Popup-anchor
+         * inference runs on this list purely geometrically — the hidden
+         * `getSourceNodeId` reflection must never be a single point of
+         * failure for it. [bounds] remains the node-id lookup for clicks.
+         */
+        val rects: List<PopupAnchorInference.IntRect>,
         val chromeMenu: Rect?,
+        /** True iff the BFS drained its queue without hitting any cap or the time budget. */
+        val complete: Boolean,
+    )
+
+    /**
+     * One interactive rect handed to us directly by a WINDOW_CONTENT event's
+     * own source node (no tree walk). Buffered per window as a fallback
+     * anchor source when no snapshot contains the tapped control.
+     */
+    private data class EventRect(
+        val windowId: Int,
+        val packageName: String,
+        val atUptime: Long,
+        val rect: PopupAnchorInference.IntRect,
     )
 
     private val boundsRect = Rect()
@@ -955,6 +1243,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
     @Volatile
     private var cachedDisplaySizeAtUptimeMs = 0L
     private var clickSnapshots: List<ClickSnapshot> = emptyList()
+    // Small bounded ring of interactive rects from WIN_CONTENT event sources,
+    // keyed by windowId (insertion order, eldest window evicted first).
+    // Main-thread confined like [clickSnapshots]; cleared with the click cache.
+    private val recentEventRects = LinkedHashMap<Int, ArrayDeque<EventRect>>()
     @Volatile
     private var clickCacheGeneration = 0
     private var clickSnapshotsInFlight = 0
@@ -993,6 +1285,11 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private var segment: Long? = null
     private var keyboardPackage: String? = null
     private var lastChromeMenuWindowId: Int? = null
+    // Bounded FIFO of popup windowIds already evaluated by Heuristic A, so a
+    // duplicate WIN_STATE for the same open popup never re-fires. Cleared with
+    // the click cache (segment change and rotation both clear it), and capped
+    // so a reused windowId cannot stay blocked forever.
+    private val evaluatedPopupWindowIds = LinkedHashSet<Int>()
     private var chromeMenuAnchor: Rect? = null
     private var chromeToolbarWindowId: Int? = null
     private var chromeObservedWindowId: Int? = null
@@ -1007,6 +1304,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private var homeWindowId = -1
     private var homeEnteredAt = 0L
     private var homeClickSeen = false
+    private var lastHomeRefreshAttemptAt = 0L
     private var dockSplash: DockSplash? = null
     private var lastWindowPackage: String? = null
     private var lastActivityClass: String? = null
@@ -1020,6 +1318,29 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private val launchLabelExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "tap-launch-labels").apply { isDaemon = true }
     }
+
+    // DEBUG-only raw event dump (cache/touch-diag.txt) for diagnosing taps
+    // that never became telemetry on a real device. Lines are built on the
+    // service thread but written on [diagExecutor], mirroring
+    // [clickCacheExecutor]: nothing here may block the accessibility main
+    // thread or walk the node tree. Only lengths of text/contentDescription
+    // are recorded, never the strings themselves. [diagActive] and
+    // [diagSessionStartUptime] are main-thread confined (session changes
+    // arrive via [updateSegment] on the handler); [diagQueue] and
+    // [diagScheduled] are guarded by [diagLock]; [diagWriter] is only
+    // touched by the diag thread.
+    private val diagLock = Any()
+    private val diagQueue = ArrayDeque<Any>()
+    private var diagScheduled = false
+    @Volatile private var diagActive = false
+    private var diagSessionStartUptime = 0L
+    @Volatile private var diagCapped = false
+    private val diagOffered = AtomicInteger(0)
+    private val diagRect = Rect()
+    private val diagExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "touch-diag").apply { isDaemon = true }
+    }
+    private var diagWriter: java.io.BufferedWriter? = null
 
     private data class DockSplash(val target: String, val atUptime: Long)
 
@@ -1252,6 +1573,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
 
     private fun updateSegment(active: Long?) {
         if (active != segment) {
+            val previousSegment = segment
             segment = active
             clearClickCache()
             clearHome()
@@ -1278,6 +1600,11 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 // above for the segment change.
                 TouchTelemetry.setCurrentDisplaySize(displaySize.first, displaySize.second)
                 scheduleClickCacheRefresh()
+                // Fresh take (or a direct segment switch): restart the DEBUG
+                // dump. A resume after pause keeps the same file and header.
+                if (!diagActive || previousSegment != null) {
+                    resetDiagSession(active, displaySize)
+                }
                 if (!beatRunning) {
                     beatRunning = true
                     lastBeatUptime = SystemClock.uptimeMillis()
@@ -1287,13 +1614,111 @@ class TelemetryAccessibilityService : AccessibilityService() {
             } else {
                 beatRunning = false
                 handler.removeCallbacks(beat)
+                // A pause keeps the session (and its dump) open; only a real
+                // stop flushes and closes touch-diag.txt.
+                if (!TouchTelemetry.hasSession()) finishDiagSession()
             }
         }
     }
 
     private fun handleAccessibilityEvent(event: AccessibilityEvent) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            // Diag probe (see telemetry_accessibility.xml): count and log it,
+            // then stop before updateSegment — no segment handling, rotation
+            // tracking, or snapshot refresh may run off a windows-changed
+            // notification. One bounded exception: a newly *added* panel
+            // window while recording is probed for generic popup inference.
+            // That catches popups 27–50 ms before their WIN_STATE and
+            // non-focusable Compose popups that never emit one. Zero tree
+            // walks: package/type/bounds come from the windows list.
+            TouchTelemetry.countSignal("windowsChanged")
+            offerDiagLine(event, "windowsDiag")
+            val added = try {
+                event.windowChanges and AccessibilityEvent.WINDOWS_CHANGE_ADDED != 0
+            } catch (_: RuntimeException) {
+                false
+            }
+            if (added && event.windowId >= 0 && TouchTelemetry.activeSegment() != null) {
+                try {
+                    val window = windows.firstOrNull { it.id == event.windowId }
+                    val type = window?.type
+                    // Panel/sub-panel a11y window types are not exposed in
+                    // the compileSdk stub, so gate on "not a plain
+                    // application window": IME/system/own/Chrome packages
+                    // are excluded below, and isQualifyingPopup geometry
+                    // inside observeGenericPopup rejects anything that is
+                    // not popup-shaped.
+                    if (type != null && type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        var pkg = event.packageName?.toString()
+                        @Suppress("DEPRECATION")
+                        val winRoot = try {
+                            window?.root
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                        if (winRoot != null) {
+                            try {
+                                winRoot.packageName?.toString()?.let { pkg = it }
+                            } catch (_: RuntimeException) {
+                                // Keep the event package.
+                            } finally {
+                                @Suppress("DEPRECATION")
+                                winRoot.recycle()
+                            }
+                        }
+                        if (pkg != null && pkg != packageName && pkg != CHROME &&
+                            pkg != keyboardPackage && pkg !in SYSTEM_PACKAGES
+                        ) {
+                            val atUptime = event.eventTime.takeIf { it > 0L }
+                                ?: SystemClock.uptimeMillis()
+                            val size = currentDisplaySizePx()
+                            observeGenericPopup(
+                                event, pkg, atUptime, size.first, size.second,
+                                resources.displayMetrics.density,
+                            )
+                        }
+                    }
+                } catch (_: RuntimeException) {
+                    // Popup probing must never break event handling.
+                }
+            }
+            return
+        }
         val active = TouchTelemetry.activeSegment()
         updateSegment(active)
+        // The gate below must mirror the drop decisions further down: it is
+        // both the aggregate counter source and the DEBUG dump annotation.
+        // The SoftInputWindow branch is special-handled there, so it counts
+        // as passed rather than filteredKb.
+        var diagGate = "passed"
+        val diagPkg = event.packageName?.toString()
+        when {
+            active == null -> diagGate = "inactive"
+            event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ||
+                event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END -> {
+                diagGate = "touchShortcut"
+                TouchTelemetry.countSignal("touchEvents")
+            }
+            diagPkg == null -> {
+                diagGate = "nullPkg"
+                TouchTelemetry.countSignal("nullPkg")
+            }
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                event.className?.toString() == "android.inputmethodservice.SoftInputWindow" -> diagGate = "passed"
+            diagPkg == keyboardPackage -> {
+                diagGate = "filteredKb"
+                TouchTelemetry.countSignal("filteredKb")
+            }
+            diagPkg == packageName -> {
+                diagGate = "filteredOwn"
+                TouchTelemetry.countSignal("filteredOwn")
+            }
+            diagPkg in SYSTEM_PACKAGES -> {
+                diagGate = "filteredSys"
+                TouchTelemetry.countSignal("filteredSys")
+            }
+        }
+        offerDiagLine(event, diagGate)
         // Even bounds and control IDs are read only during active capture.
         if (active == null) return
         TouchTelemetry.countSignal("events")
@@ -1357,6 +1782,15 @@ class TelemetryAccessibilityService : AccessibilityService() {
             TouchTelemetry.countSignal("windows")
             handleHomeTransition(event, source)
             updateWindowTransitions(event, source)
+            // Heuristic A: generic popup anchors for every app except Chrome,
+            // whose verified id-based menu path must not double-emit.
+            if (source != CHROME) {
+                val atUptime = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+                observeGenericPopup(
+                    event, source, atUptime, displaySize.first, displaySize.second,
+                    resources.displayMetrics.density,
+                )
+            }
         }
 
         when (event.eventType) {
@@ -1384,10 +1818,13 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 }
             }
 
-            AccessibilityEvent.TYPE_VIEW_FOCUSED ->
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                TouchTelemetry.countSignal("focused")
                 focusedInputBounds(event, source)?.let { rect ->
+                    TouchTelemetry.countSignal("focusedAccepted")
                     TouchTelemetry.onSemanticActivation(event, rect, onlyIfNoRecentTap = true)
                 }
+            }
 
             AccessibilityEvent.TYPE_VIEW_SELECTED -> {
                 TouchTelemetry.countSignal("selections")
@@ -1398,6 +1835,14 @@ class TelemetryAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // Buffer this event's own interactive source rect (no tree
+                // walk): a later popup may need it when every snapshot missed
+                // the tapped control. Also gives a still-empty Home icon map
+                // another chance to settle once Home content actually arrives.
+                recordEventRect(event, source, displaySize.first, displaySize.second)
+                if (homePackageName == source && visibleHomeIcons.isEmpty()) {
+                    maybeRefreshHomeIcons(source)
+                }
                 if (source == CHROME) {
                     val now = SystemClock.uptimeMillis()
                     if (event.windowId != chromeObservedWindowId ||
@@ -1413,6 +1858,219 @@ class TelemetryAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> if (source == CHROME) observeChromeWindow(event)
+        }
+    }
+
+    // --- DEBUG-only touch-diag.txt (see the field block above) ------------
+
+    private fun resetDiagSession(segmentId: Long, displaySize: Pair<Int, Int>) {
+        if (!BuildConfig.DEBUG) return
+        diagSessionStartUptime = segmentId
+        diagOffered.set(1)
+        diagCapped = false
+        diagActive = true
+        val version = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull() ?: "-"
+        val eventTypes = try {
+            serviceInfo?.eventTypes ?: 0
+        } catch (_: RuntimeException) {
+            0
+        }
+        val header = "# touch-diag v1 wallMs=${System.currentTimeMillis()} " +
+            "uptimeMs=$segmentId pkg=$packageName version=$version " +
+            "display=${displaySize.first}x${displaySize.second} " +
+            "keyboardPkg=${keyboardPackage ?: "-"} " +
+            "eventTypes=0x${eventTypes.toString(16)} taps=${hasTapSubscription()}"
+        enqueueDiag(DiagReset(header))
+    }
+
+    private fun finishDiagSession() {
+        if (!BuildConfig.DEBUG || !diagActive) return
+        diagActive = false
+        enqueueDiag(DiagFinish)
+    }
+
+    private fun enqueueDiag(item: Any) {
+        var submit = false
+        synchronized(diagLock) {
+            diagQueue.addLast(item)
+            if (!diagScheduled) {
+                diagScheduled = true
+                submit = true
+            }
+        }
+        if (submit) {
+            try {
+                diagExecutor.execute(diagDrain)
+            } catch (_: RuntimeException) {
+                synchronized(diagLock) { diagScheduled = false }
+            }
+        }
+    }
+
+    private val diagDrain = Runnable {
+        while (true) {
+            val batch = synchronized(diagLock) {
+                if (diagQueue.isEmpty()) {
+                    diagScheduled = false
+                    null
+                } else {
+                    val drained = diagQueue.toList()
+                    diagQueue.clear()
+                    drained
+                }
+            } ?: break
+            for (item in batch) {
+                try {
+                    when (item) {
+                        is DiagReset -> {
+                            diagWriter?.close()
+                            val file = java.io.File(cacheDir, DIAG_FILE)
+                            diagWriter = java.io.BufferedWriter(java.io.FileWriter(file, false))
+                            diagWriter?.write(item.header)
+                            diagWriter?.newLine()
+                        }
+                        DiagFinish -> {
+                            diagWriter?.write("# END offered=${diagOffered.get()} capped=$diagCapped")
+                            diagWriter?.newLine()
+                            diagWriter?.flush()
+                            diagWriter?.close()
+                            diagWriter = null
+                        }
+                        is String -> {
+                            var writer = diagWriter
+                            if (writer == null) {
+                                val file = java.io.File(cacheDir, DIAG_FILE)
+                                writer = java.io.BufferedWriter(java.io.FileWriter(file, true))
+                                diagWriter = writer
+                            }
+                            writer.write(item)
+                            writer.newLine()
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Diagnostics must never break tap tracking.
+                }
+            }
+            try {
+                diagWriter?.flush()
+            } catch (_: Exception) {
+                // Diagnostics must never break tap tracking.
+            }
+        }
+    }
+
+    private fun offerDiagLine(event: AccessibilityEvent, gate: String) {
+        if (!BuildConfig.DEBUG || !diagActive) return
+        val line = buildDiagLine(event, gate) ?: return
+        offerDiagText(line)
+    }
+
+    /**
+     * Enqueues a pre-built DEBUG diag line under the same line cap as event
+     * lines. Safe from any thread (snapshot builds run on the cache worker);
+     * lengths/numbers/window ids only, never view content.
+     */
+    private fun offerDiagText(line: String) {
+        if (!BuildConfig.DEBUG || !diagActive) return
+        if (diagOffered.incrementAndGet() > DIAG_MAX_LINES) {
+            if (!diagCapped) {
+                diagCapped = true
+                enqueueDiag("# CAPPED maxLines=$DIAG_MAX_LINES")
+            }
+            return
+        }
+        enqueueDiag(line)
+    }
+
+    private fun diagTypeName(type: Int): String = when (type) {
+        AccessibilityEvent.TYPE_VIEW_CLICKED -> "CLICKED"
+        AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> "LONG_CLICKED"
+        AccessibilityEvent.TYPE_VIEW_SELECTED -> "SELECTED"
+        AccessibilityEvent.TYPE_VIEW_FOCUSED -> "FOCUSED"
+        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WIN_STATE"
+        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "WIN_CONTENT"
+        AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> "TOUCH_START"
+        AccessibilityEvent.TYPE_TOUCH_INTERACTION_END -> "TOUCH_END"
+        AccessibilityEvent.TYPE_VIEW_SCROLLED -> "SCROLLED"
+        AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> "TEXT_CHANGED"
+        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "WINDOWS"
+        AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "NOTIF"
+        else -> "0x" + type.toString(16)
+    }
+
+    /**
+     * One compact line per event. Reads only this event's own source node
+     * (recycled below) — no child/parent walks — and never the text or
+     * description strings, only their lengths.
+     */
+    private fun buildDiagLine(event: AccessibilityEvent, gate: String): String? {
+        return try {
+            val eventTime = event.eventTime
+            val effective = eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            val pkg = event.packageName?.toString()?.replace(' ', '_') ?: "-"
+            val cls = event.className?.toString()?.replace(' ', '_') ?: "-"
+            val textLen = try {
+                event.text?.sumOf { it.length } ?: 0
+            } catch (_: RuntimeException) {
+                -1
+            }
+            val descLen = try {
+                event.contentDescription?.length ?: 0
+            } catch (_: RuntimeException) {
+                -1
+            }
+            val act = try {
+                event.action
+            } catch (_: RuntimeException) {
+                -1
+            }
+            val source = try {
+                event.source
+            } catch (_: RuntimeException) {
+                null
+            }
+            var srcCls = "-"
+            var srcId = "-"
+            var srcBounds = "-"
+            var srcFlags = "-"
+            if (source != null) {
+                try {
+                    srcCls = source.className?.toString()?.replace(' ', '_') ?: "-"
+                    srcId = source.viewIdResourceName?.replace(' ', '_') ?: "-"
+                    source.getBoundsInScreen(diagRect)
+                    srcBounds = "${diagRect.left},${diagRect.top},${diagRect.right},${diagRect.bottom}"
+                    val flags = StringBuilder()
+                    if (source.isClickable) flags.append('C')
+                    if (source.isLongClickable) flags.append('L')
+                    if (source.isFocusable) flags.append('F')
+                    if (source.isSelected) flags.append('S')
+                    if (source.isCheckable) flags.append('K')
+                    if (source.isVisibleToUser) flags.append('V')
+                    if (flags.isNotEmpty()) srcFlags = flags.toString()
+                } catch (_: RuntimeException) {
+                    // A stale source keeps the "-" placeholders above.
+                } finally {
+                    @Suppress("DEPRECATION")
+                    source.recycle()
+                }
+            }
+            // TYPE_WINDOWS_CHANGED carries its payload in windowChanges, not
+            // contentChangeTypes (windowChanges needs API 28; minSdk is 29).
+            val chg = if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+                event.windowChanges
+            } else {
+                event.contentChangeTypes
+            }
+            "relMs=${effective - diagSessionStartUptime} eventTime=$eventTime " +
+                "type=${diagTypeName(event.eventType)} pkg=$pkg cls=$cls " +
+                "winId=${event.windowId} act=$act " +
+                "chg=0x${chg.toString(16)} gate=$gate " +
+                "textLen=$textLen descLen=$descLen srcNull=${source == null} " +
+                "srcCls=$srcCls srcId=$srcId srcBounds=$srcBounds srcFlags=$srcFlags"
+        } catch (_: RuntimeException) {
+            null
         }
     }
 
@@ -1462,6 +2120,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         serviceDestroyed = true
         disconnect("destroyed")
+        finishDiagSession()
+        diagExecutor.shutdown()
         clickCacheExecutor.shutdownNow()
         chromeProbeExecutor.shutdownNow()
         launchLabelExecutor.shutdownNow()
@@ -1485,6 +2145,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
     private fun clearClickCache() {
         clickCacheGeneration++
         clickSnapshots = emptyList()
+        recentEventRects.clear()
+        // Segment changes and rotations both reach here; bounds cached in the
+        // previous space are stale, and so is every evaluated popup windowId.
+        evaluatedPopupWindowIds.clear()
         clickCacheDirtySince = 0L
         clickCacheNeedsPrime = false
         lastClickSnapshotAt = 0L
@@ -1524,7 +2188,21 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 if (snapshot == null || generation != clickCacheGeneration ||
                     active != TouchTelemetry.activeSegment()
                 ) return@post
-                clickSnapshots = (listOf(snapshot) + clickSnapshots).take(MAX_CLICK_SNAPSHOTS)
+                // A popup-panel snapshot must never overwrite/evict the
+                // underlying TYPE_APPLICATION snapshot: popup inference needs
+                // the window *behind* the popup, and panel builds (triggered
+                // by the popup's own WIN_CONTENT) would otherwise push it out
+                // of the bounded list within a second of the popup opening.
+                val hasAppSnapshot = clickSnapshots.any {
+                    it.windowType == AccessibilityWindowInfo.TYPE_APPLICATION
+                }
+                if (snapshot.windowType != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    hasAppSnapshot
+                ) {
+                    // Keep the underlying app snapshot; drop this panel build.
+                } else {
+                    clickSnapshots = (listOf(snapshot) + clickSnapshots).take(MAX_CLICK_SNAPSHOTS)
+                }
                 if (chromeMenuAnchor == null && snapshot.chromeMenu != null &&
                     (lastWindowPackage == null || lastWindowPackage == CHROME)
                 ) {
@@ -1536,14 +2214,27 @@ class TelemetryAccessibilityService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun resolveExternalAppRoot(keyboard: String?): Pair<AccessibilityNodeInfo, String>? {
+    private fun resolveExternalAppRoot(
+        keyboard: String?,
+    ): Triple<AccessibilityNodeInfo, String, Int>? {
         fun isExternal(pkg: String?): Boolean =
             pkg != null && pkg != this.packageName && pkg != keyboard && pkg !in SYSTEM_PACKAGES
 
         val active = rootInActiveWindow
         if (active != null) {
             val pkg = active.packageName?.toString()
-            if (isExternal(pkg)) return active to pkg!!
+            if (isExternal(pkg)) {
+                // Record the window type so a panel snapshot can be told
+                // apart from the underlying application window at publish
+                // time. Graceful fallback: unknown type counts as an app.
+                val type = try {
+                    windows.firstOrNull { it.id == active.windowId }?.type
+                        ?: AccessibilityWindowInfo.TYPE_APPLICATION
+                } catch (_: RuntimeException) {
+                    AccessibilityWindowInfo.TYPE_APPLICATION
+                }
+                return Triple(active, pkg!!, type)
+            }
             active.recycle()
         }
         // When an IME (e.g. Gboard) or system overlay owns focus,
@@ -1560,7 +2251,9 @@ class TelemetryAccessibilityService : AccessibilityService() {
                 null
             } ?: continue
             val pkg = candidate.packageName?.toString()
-            if (isExternal(pkg)) return candidate to pkg!!
+            if (isExternal(pkg)) {
+                return Triple(candidate, pkg!!, AccessibilityWindowInfo.TYPE_APPLICATION)
+            }
             candidate.recycle()
         }
         return null
@@ -1571,9 +2264,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         fun isCurrent() = generation == clickCacheGeneration && active == TouchTelemetry.activeSegment()
         if (!isCurrent()) return null
         val startedAt = SystemClock.uptimeMillis()
-        val (root, packageName) = resolveExternalAppRoot(keyboard) ?: return null
+        val (root, packageName, windowType) = resolveExternalAppRoot(keyboard) ?: return null
         val windowId = root.windowId
         val bounds = HashMap<Long, Rect>()
+        val rects = ArrayList<PopupAnchorInference.IntRect>()
         var chromeMenu: Rect? = null
         // Breadth-first: toolbar and tab controls are shallow, while a
         // depth-first walk can spend the whole node budget inside one deep
@@ -1582,6 +2276,7 @@ class TelemetryAccessibilityService : AccessibilityService() {
         queue.addLast(root)
         var visited = 0
         var timedOut = false
+        var complete = false
         val deadline = startedAt + CLICK_CACHE_BUILD_BUDGET_MS
         try {
             while (queue.isNotEmpty() &&
@@ -1602,6 +2297,15 @@ class TelemetryAccessibilityService : AccessibilityService() {
                         val raw = Rect().also(node::getBoundsInScreen)
                         val normalized = TouchTelemetry.normalizeInteractiveBounds(raw)
                         if (normalized != null) {
+                            // Reflection-free: every normalized rect is kept
+                            // for popup inference even when no node id could
+                            // be read for this node.
+                            rects.add(
+                                PopupAnchorInference.IntRect(
+                                    normalized.left, normalized.top,
+                                    normalized.right, normalized.bottom,
+                                ),
+                            )
                             nodeSourceNodeId(node)?.let { bounds[it] = normalized }
                             if (packageName == CHROME && node.isClickable &&
                                 node.viewIdResourceName == "$CHROME:id/menu_button"
@@ -1632,17 +2336,28 @@ class TelemetryAccessibilityService : AccessibilityService() {
                     node.recycle()
                 }
             }
+            // Complete iff the queue drained on its own: no time-budget hit
+            // and no node/entry cap left nodes unvisited behind us.
+            complete = !timedOut && queue.isEmpty()
         } finally {
             while (queue.isNotEmpty()) queue.removeFirst().recycle()
         }
-        if (bounds.isEmpty() && chromeMenu == null) {
+        if (bounds.isEmpty() && rects.isEmpty() && chromeMenu == null) {
             if (timedOut) TouchTelemetry.countSignal("cacheTimeout")
             return null
         }
         // Keep a time-boxed partial snapshot: some current bounds are far
         // better than none when the app is slow to answer node queries.
         if (timedOut) TouchTelemetry.countSignal("cachePartial")
-        return ClickSnapshot(startedAt, windowId, packageName, bounds, chromeMenu)
+        val finishedAt = SystemClock.uptimeMillis()
+        offerDiagText(
+            "# SNAPSHOT winId=$windowId pkg=$packageName complete=$complete " +
+                "rects=${rects.size} nodes=$visited ms=${finishedAt - startedAt}",
+        )
+        return ClickSnapshot(
+            startedAt, finishedAt, windowId, packageName, windowType,
+            bounds, rects, chromeMenu, complete,
+        )
     }
 
     private fun cachedClickBounds(event: AccessibilityEvent): Rect? {
@@ -1651,7 +2366,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
         val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
         for (snapshot in clickSnapshots) {
             // A recycled node ID on the next screen is not the tapped view.
-            if (at - snapshot.startedAt !in 0L..CLICK_CACHE_MAX_AGE_MS) continue
+            // Age is measured from when the build finished, not started.
+            if (at - snapshot.finishedAt !in 0L..CLICK_CACHE_MAX_AGE_MS) continue
             if (snapshot.windowId != event.windowId || snapshot.packageName != packageName) continue
             val cached = snapshot.bounds[nodeId] ?: continue
             val normalized = TouchTelemetry.normalizeInteractiveBounds(Rect(cached))
@@ -1900,7 +2616,13 @@ class TelemetryAccessibilityService : AccessibilityService() {
                     val wid = homeWindowId
                     if (home != null && wid >= 0 && visibleHomeIcons.isEmpty()) {
                         val refreshed = readHomeIcons(wid, home)
-                        if (refreshed.isNotEmpty()) visibleHomeIcons = refreshed
+                        if (refreshed.isNotEmpty()) {
+                            visibleHomeIcons = refreshed
+                            offerDiagText(
+                                "# HOME action=refresh pkg=$home winId=$wid " +
+                                    "icons=${refreshed.size} reason=labelsReady",
+                            )
+                        }
                     }
                 }
             }
@@ -1960,19 +2682,29 @@ class TelemetryAccessibilityService : AccessibilityService() {
             visibleHomeIcons = readHomeIcons(windowId, source)
             TouchTelemetry.countSignal("home")
             if (visibleHomeIcons.isNotEmpty()) TouchTelemetry.countSignal("icons")
-            // Always schedule one settle refresh so page switches and "Apps list"
-            // drawer transitions update visible icon bounds cleanly.
-            val observedSegment = segment
-            handler.postDelayed({
-                if (generation == homeGeneration && TouchTelemetry.activeSegment() == observedSegment) {
-                    val refreshed = readHomeIcons(windowId, source)
-                    if (refreshed.isNotEmpty()) visibleHomeIcons = refreshed
-                }
-            }, 140L)
+            offerDiagText(
+                "# HOME action=enter pkg=$source winId=$windowId " +
+                    "icons=${visibleHomeIcons.size} reason=winState",
+            )
+            // Settle refreshes so page switches and "Apps list" drawer
+            // transitions update visible icon bounds cleanly — and, while the
+            // map is still empty, bounded retries: the WIN_STATE-time read
+            // races the active-window switch, the Home animation, and the
+            // asynchronously-built label cache, and a single 140 ms attempt
+            // was enough to leave every later Home visit icon-less.
+            scheduleHomeIconRefresh(generation, windowId, source, segment, 0)
             return
         }
         // Recents / non-home windows or already-clicked launcher launches must not synthesize another tap.
-        if (homePackageName == null || visibleHomeIcons.isEmpty()) return
+        if (homePackageName == null || visibleHomeIcons.isEmpty()) {
+            if (homePackageName != null && source != null && source != homePackageName) {
+                offerDiagText(
+                    "# HOME action=launchMiss pkg=$source homePkg=$homePackageName " +
+                        "icons=${visibleHomeIcons.size} reason=noIcons",
+                )
+            }
+            return
+        }
         if (homeClickSeen) {
             clearHome()
             return
@@ -1997,6 +2729,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         } else {
             (at - LAUNCH_TRANSITION_DELAY_MS).coerceAtLeast(homeEnteredAt)
         }
+        offerDiagText(
+            "# HOME action=launch pkg=${source ?: "-"} homePkg=${launcherPkg ?: "-"} " +
+                "icons=${visibleHomeIcons.size} matched=${icon != null}",
+        )
         clearHome()
         if (icon != null && launcherPkg != null) {
             TouchTelemetry.countSignal("launch")
@@ -2004,14 +2740,106 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Bounded settle-refresh chain for Home icons (see [HomeRefreshPolicy]):
+     * attempt 0 always runs at +140 ms; later attempts run only while the
+     * icon map is still empty. Guarded by home generation and recording
+     * segment so a launch, segment change, or rotation abandons the chain.
+     */
+    private fun scheduleHomeIconRefresh(
+        generation: Int,
+        windowId: Int,
+        homePkg: String,
+        observedSegment: Long?,
+        attempt: Int,
+    ) {
+        val delay = HomeRefreshPolicy.nextDelayMs(attempt, visibleHomeIcons.size) ?: return
+        handler.postDelayed({
+            if (generation != homeGeneration ||
+                TouchTelemetry.activeSegment() != observedSegment
+            ) {
+                return@postDelayed
+            }
+            val refreshed = readHomeIcons(windowId, homePkg)
+            if (refreshed.isNotEmpty()) {
+                visibleHomeIcons = refreshed
+                TouchTelemetry.countSignal("icons")
+                offerDiagText(
+                    "# HOME action=refresh pkg=$homePkg winId=$windowId " +
+                        "icons=${refreshed.size} reason=settle attempt=$attempt",
+                )
+            } else {
+                offerDiagText(
+                    "# HOME action=refreshEmpty pkg=$homePkg winId=$windowId " +
+                        "icons=0 reason=settle attempt=$attempt",
+                )
+                scheduleHomeIconRefresh(generation, windowId, homePkg, observedSegment, attempt + 1)
+            }
+        }, delay)
+    }
+
+    /**
+     * Throttled re-read when Home content changes arrive while the icon map
+     * is still empty (page settles, drawer opens). The bounded settle chain
+     * covers the common case; this covers a Home that settles late.
+     */
+    private fun maybeRefreshHomeIcons(homePkg: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastHomeRefreshAttemptAt < 300L) return
+        lastHomeRefreshAttemptAt = now
+        val windowId = homeWindowId
+        if (windowId < 0) return
+        val refreshed = readHomeIcons(windowId, homePkg)
+        if (refreshed.isNotEmpty()) {
+            visibleHomeIcons = refreshed
+            TouchTelemetry.countSignal("icons")
+            offerDiagText(
+                "# HOME action=refresh pkg=$homePkg winId=$windowId " +
+                    "icons=${refreshed.size} reason=winContent",
+            )
+        }
+    }
+
     private fun readHomeIcons(windowId: Int, homePkg: String): Map<String, Rect> {
-        val root = rootInActiveWindow
-            ?.takeIf { it.windowId == windowId && it.packageName?.toString() == homePkg }
-            ?: return emptyMap()
+        // Target the Home window directly: at WIN_STATE time (and briefly
+        // after) rootInActiveWindow can still be the previous app, which
+        // made every read on later Home visits come back empty. Fall back
+        // to the active window only when the targeted root is unavailable.
+        var root: AccessibilityNodeInfo? = null
+        try {
+            for (window in windows) {
+                if (window.id != windowId) continue
+                @Suppress("DEPRECATION")
+                val candidate = window.root ?: continue
+                if (candidate.packageName?.toString() == homePkg) {
+                    root = candidate
+                } else {
+                    @Suppress("DEPRECATION")
+                    candidate.recycle()
+                }
+                break
+            }
+        } catch (_: RuntimeException) {
+            // Fall through to the active-window root below.
+        }
+        if (root == null) {
+            val active = rootInActiveWindow
+            if (active != null) {
+                if (active.windowId == windowId &&
+                    active.packageName?.toString() == homePkg
+                ) {
+                    root = active
+                } else {
+                    @Suppress("DEPRECATION")
+                    active.recycle()
+                }
+            }
+        }
+        val homeRoot = root ?: return emptyMap()
         val labels = resolveLaunchLabels()
         if (labels.isEmpty()) {
             @Suppress("DEPRECATION")
-            root.recycle()
+            homeRoot.recycle()
             return emptyMap()
         }
         val matched = HashMap<String, Rect>()
@@ -2074,10 +2902,10 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
 
         try {
-            visit(root)
+            visit(homeRoot)
         } finally {
             @Suppress("DEPRECATION")
-            root.recycle()
+            homeRoot.recycle()
         }
         return matched
     }
@@ -2296,6 +3124,346 @@ class TelemetryAccessibilityService : AccessibilityService() {
         lastChromeMenuWindowId = null
         chromeMenuAnchor = null
         lastChromeProbeAt = 0L
+    }
+
+    private fun markGenericPopupEvaluated(windowId: Int) {
+        evaluatedPopupWindowIds.add(windowId)
+        while (evaluatedPopupWindowIds.size > MAX_EVALUATED_POPUP_WINDOW_IDS) {
+            val eldest = evaluatedPopupWindowIds.iterator().next()
+            evaluatedPopupWindowIds.remove(eldest)
+        }
+    }
+
+    /**
+     * Bounds of popup window [windowId], from the windows list by id,
+     * falling back to the originating event's source (first attempt only;
+     * retries pass a null event). Zero tree walks; the source node is
+     * recycled. Null when no bounds are readable yet.
+     */
+    @Suppress("DEPRECATION")
+    private fun popupRectForWindow(windowId: Int, event: AccessibilityEvent?): Rect? {
+        try {
+            for (window in windows) {
+                if (window.id != windowId) continue
+                val rect = Rect()
+                window.getBoundsInScreen(rect)
+                if (!rect.isEmpty) return rect
+                break
+            }
+        } catch (_: RuntimeException) {
+            // Fall through to the event source below.
+        }
+        if (event == null) return null
+        val source = eventSource(event) ?: return null
+        return try {
+            val rect = Rect()
+            source.getBoundsInScreen(rect)
+            if (rect.isEmpty) null else rect
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            source.recycle()
+        }
+    }
+
+    /**
+     * Heuristic A (generic popup-anchor inference): a qualifying popup window
+     * flush against exactly one control cluster in a pre-popup snapshot (or,
+     * failing that, in the WIN_CONTENT event-rect buffer) names the tap that
+     * opened it. App-agnostic; Chrome is skipped by the caller so its
+     * id-based menu path cannot double-emit.
+     *
+     * [evaluatedPopupWindowIds] is latched only on conclusive outcomes
+     * (matched, ambiguous in a complete snapshot, suppressed as a spatial
+     * duplicate). Inconclusive outcomes stay unlatched and retry twice
+     * shortly after, guarded by segment and cache generation, so a late
+     * snapshot or settled window bounds can still resolve the popup.
+     */
+    private fun observeGenericPopup(
+        event: AccessibilityEvent,
+        pkg: String,
+        atUptime: Long,
+        displayW: Int,
+        displayH: Int,
+        density: Float,
+    ) {
+        val windowId = event.windowId
+        if (windowId < 0 || windowId in evaluatedPopupWindowIds) return
+        evaluateGenericPopup(windowId, pkg, atUptime, displayW, displayH, density, 0, event)
+    }
+
+    private fun evaluateGenericPopup(
+        windowId: Int,
+        pkg: String,
+        atUptime: Long,
+        displayW: Int,
+        displayH: Int,
+        density: Float,
+        attempt: Int,
+        event: AccessibilityEvent?,
+    ) {
+        if (windowId < 0 || windowId in evaluatedPopupWindowIds) return
+        val popupRect = popupRectForWindow(windowId, event)
+        if (popupRect == null) {
+            // Bounds not readable yet: inconclusive, retry shortly.
+            offerPopupDiag(windowId, pkg, null, "none", 0, null, null, 0, "noBounds", -1, attempt)
+            schedulePopupRetry(windowId, pkg, atUptime, displayW, displayH, density, attempt)
+            return
+        }
+        val popup = PopupAnchorInference.IntRect(
+            popupRect.left, popupRect.top, popupRect.right, popupRect.bottom,
+        )
+        if (!PopupAnchorInference.isQualifyingPopup(popup, displayW, displayH, density)) {
+            // Not a popup-anchor-shaped window (full-screen activity, sheet,
+            // drawer…). Stay unlatched without retrying: a settled duplicate
+            // WIN_STATE re-evaluates it if the bounds were still animating.
+            offerPopupDiag(windowId, pkg, popup, "none", 0, null, null, 0, "notQualifying", -1, attempt)
+            return
+        }
+        if (attempt == 0) TouchTelemetry.countSignal("popupCandidate")
+        // Never merge candidates across snapshots. Complete snapshots are
+        // tried before partial ones; zero matches fall through, but genuine
+        // ambiguity in a complete snapshot stops the search immediately.
+        // No package-level recent-click gate: a real click on a *different*
+        // control moments earlier must not suppress this popup's anchor —
+        // only the same-center spatial dedupe inside onSemanticActivation
+        // (450 ms, onlyIfNoRecentTap) may suppress the duplicate.
+        val selection = PopupSnapshotSelector.select(
+            snapshots = clickSnapshots,
+            popupWindowId = windowId,
+            popupPackage = pkg,
+            atUptime = atUptime,
+            maxAgeMs = POPUP_SNAPSHOT_MAX_AGE_MS,
+            windowIdOf = { it.windowId },
+            packageOf = { it.packageName },
+            finishedAtOf = { it.finishedAt },
+            completeOf = { it.complete },
+            rectsOf = { it.rects },
+            popup = popup,
+            displayW = displayW,
+            displayH = displayH,
+            density = density,
+        )
+        when (selection) {
+            is PopupSnapshotSelector.Selection.Matched -> {
+                val snap = selection.snapshot
+                val outcome = emitPopupAnchor(windowId, pkg, selection.rect, atUptime)
+                offerPopupDiag(
+                    windowId, pkg, popup,
+                    if (snap.complete) "snapshotComplete" else "snapshotPartial",
+                    selection.tried, snap.complete, atUptime - snap.finishedAt,
+                    snap.rects.size, outcome, 1, attempt,
+                )
+            }
+            is PopupSnapshotSelector.Selection.AmbiguousComplete -> {
+                val snap = selection.snapshot
+                markGenericPopupEvaluated(windowId)
+                TouchTelemetry.countSignal("popupAmbiguous")
+                offerPopupDiag(
+                    windowId, pkg, popup, "snapshotComplete", selection.tried,
+                    true, atUptime - snap.finishedAt, snap.rects.size,
+                    "ambiguous", selection.clusterCount, attempt,
+                )
+            }
+            is PopupSnapshotSelector.Selection.Exhausted -> {
+                // Last resort: interactive rects WIN_CONTENT events handed us
+                // directly for the underlying window (most recent one only).
+                val candidates = recentEventRectCandidates(pkg, windowId, atUptime)
+                when (val evResult = PopupAnchorInference.findMatch(
+                    popup, candidates, displayW, displayH, density,
+                )) {
+                    is PopupAnchorInference.MatchResult.Matched -> {
+                        val outcome = emitPopupAnchor(windowId, pkg, evResult.rect, atUptime)
+                        offerPopupDiag(
+                            windowId, pkg, popup, "eventRect", selection.tried,
+                            null, null, candidates.size, outcome, 1, attempt,
+                        )
+                    }
+                    is PopupAnchorInference.MatchResult.Ambiguous -> {
+                        // Ambiguity outside a complete snapshot is not
+                        // conclusive: an in-flight snapshot may still settle.
+                        offerPopupDiag(
+                            windowId, pkg, popup, "eventRect", selection.tried,
+                            null, null, candidates.size, "ambiguousEventRect",
+                            evResult.clusterCount, attempt,
+                        )
+                        schedulePopupRetry(windowId, pkg, atUptime, displayW, displayH, density, attempt)
+                    }
+                    PopupAnchorInference.MatchResult.NoMatch -> {
+                        val outcome = when {
+                            selection.tried == 0 -> {
+                                TouchTelemetry.countSignal("popupNoSnapshot")
+                                "noSnapshot"
+                            }
+                            selection.incompleteAmbiguous > 0 -> "incompleteAmbiguous"
+                            else -> "zeroMatches"
+                        }
+                        offerPopupDiag(
+                            windowId, pkg, popup, "none", selection.tried,
+                            null, null, candidates.size, outcome, 0, attempt,
+                        )
+                        schedulePopupRetry(windowId, pkg, atUptime, displayW, displayH, density, attempt)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Emits the inferred anchor tap and latches the popup window as
+     * evaluated. Returns the conclusive outcome: "matched", or
+     * "suppressedSpatial" when the same-center dedupe recognised a real
+     * click on this very control (e.g. the popup's own CLICKED event).
+     */
+    private fun emitPopupAnchor(
+        windowId: Int,
+        pkg: String,
+        matched: PopupAnchorInference.IntRect,
+        atUptime: Long,
+    ): String {
+        // Bounds are current-display pixels; onSemanticActivation maps them
+        // into the locked capture frame exactly like a direct click.
+        val rect = Rect(matched.left, matched.top, matched.right, matched.bottom)
+        val tapAt = (atUptime - POPUP_OPEN_DELAY_MS).coerceAtLeast(0L)
+        val accepted = TouchTelemetry.onSemanticActivation(
+            tapAt, pkg, rect, onlyIfNoRecentTap = true,
+        )
+        markGenericPopupEvaluated(windowId)
+        return if (accepted) {
+            TouchTelemetry.countSignal("popupMatched")
+            "matched"
+        } else {
+            TouchTelemetry.countSignal("popupSuppressedSpatial")
+            "suppressedSpatial"
+        }
+    }
+
+    private fun schedulePopupRetry(
+        windowId: Int,
+        pkg: String,
+        atUptime: Long,
+        displayW: Int,
+        displayH: Int,
+        density: Float,
+        attempt: Int,
+    ) {
+        val delay = POPUP_RETRY_DELAYS_MS.getOrNull(attempt) ?: return
+        val observedSegment = segment ?: return
+        val generation = clickCacheGeneration
+        handler.postDelayed({
+            if (generation != clickCacheGeneration ||
+                TouchTelemetry.activeSegment() != observedSegment ||
+                windowId in evaluatedPopupWindowIds
+            ) {
+                return@postDelayed
+            }
+            evaluateGenericPopup(windowId, pkg, atUptime, displayW, displayH, density, attempt + 1, null)
+        }, delay)
+    }
+
+    private fun offerPopupDiag(
+        windowId: Int,
+        pkg: String,
+        popup: PopupAnchorInference.IntRect?,
+        src: String,
+        tried: Int,
+        complete: Boolean?,
+        ageMs: Long?,
+        rects: Int,
+        outcome: String,
+        matches: Int,
+        attempt: Int,
+    ) {
+        if (!BuildConfig.DEBUG) return
+        val popupText = popup?.let { "${it.left},${it.top},${it.right},${it.bottom}" } ?: "-"
+        offerDiagText(
+            "# POPUP winId=$windowId pkg=$pkg rect=$popupText src=$src tried=$tried " +
+                "complete=$complete ageMs=$ageMs rects=$rects " +
+                "evRects=${recentEventRects.values.sumOf { it.size }} outcome=$outcome " +
+                "matches=$matches attempt=$attempt",
+        )
+    }
+
+    /**
+     * Records the event's own source rect when it is a small visible
+     * interactive control. One node read, no tree walk; the node is recycled.
+     * The buffer is pruned on insert (age, per-window cap, window count).
+     */
+    @Suppress("DEPRECATION")
+    private fun recordEventRect(
+        event: AccessibilityEvent,
+        pkg: String,
+        displayW: Int,
+        displayH: Int,
+    ) {
+        val at = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+        val node = try {
+            event.source
+        } catch (_: RuntimeException) {
+            null
+        } ?: return
+        try {
+            if (!node.isVisibleToUser) return
+            if (!node.isClickable && !node.isLongClickable && !node.isCheckable) return
+            val raw = Rect().also(node::getBoundsInScreen)
+            if (raw.width() <= 0 || raw.height() <= 0) return
+            if (raw.width() > 0.28 * displayW || raw.height() > 0.20 * displayH) return
+            val normalized = TouchTelemetry.normalizeInteractiveBounds(raw) ?: return
+            val entry = EventRect(
+                event.windowId, pkg, at,
+                PopupAnchorInference.IntRect(
+                    normalized.left, normalized.top, normalized.right, normalized.bottom,
+                ),
+            )
+            val deque = recentEventRects.getOrPut(entry.windowId) {
+                if (recentEventRects.size >= EVENT_RECT_MAX_WINDOWS) {
+                    val eldest = recentEventRects.keys.first()
+                    recentEventRects.remove(eldest)
+                }
+                ArrayDeque()
+            }
+            while (deque.isNotEmpty() && at - deque.first().atUptime > EVENT_RECT_MAX_AGE_MS) {
+                deque.removeFirst()
+            }
+            // Redraws re-report the same control constantly: keep only the
+            // newest sighting of each rect.
+            deque.removeAll { it.rect == entry.rect }
+            deque.addLast(entry)
+            while (deque.size > EVENT_RECT_MAX_PER_WINDOW) deque.removeFirst()
+        } catch (_: RuntimeException) {
+            // A stale source keeps nothing.
+        } finally {
+            node.recycle()
+        }
+    }
+
+    /**
+     * Buffered rects for the most recently seen underlying window for [pkg]
+     * (never the popup window itself), within the age window.
+     */
+    private fun recentEventRectCandidates(
+        pkg: String,
+        popupWindowId: Int,
+        atUptime: Long,
+    ): List<PopupAnchorInference.IntRect> {
+        var bestWindowId: Int? = null
+        var bestAt = Long.MIN_VALUE
+        for ((wid, deque) in recentEventRects) {
+            if (wid == popupWindowId) continue
+            for (entry in deque) {
+                if (entry.packageName == pkg &&
+                    (atUptime - entry.atUptime) in 0L..EVENT_RECT_MAX_AGE_MS &&
+                    entry.atUptime > bestAt
+                ) {
+                    bestAt = entry.atUptime
+                    bestWindowId = wid
+                }
+            }
+        }
+        val wid = bestWindowId ?: return emptyList()
+        return recentEventRects[wid].orEmpty()
+            .filter { (atUptime - it.atUptime) in 0L..EVENT_RECT_MAX_AGE_MS }
+            .map { it.rect }
     }
 
     /**
@@ -2651,6 +3819,8 @@ class TelemetryAccessibilityService : AccessibilityService() {
         private const val MAX_CLICK_CACHE_SEARCH_NODES = 3_000
         private const val MAX_CLICK_CACHE_ENTRIES = 240
         private const val MAX_CLICK_CACHE_CHILDREN = 64
+        private const val DIAG_FILE = "touch-diag.txt"
+        private const val DIAG_MAX_LINES = 3_500
         private const val INVALID_NODE_ID = 0x7fffffff7fffffffL
         private val SOURCE_NODE_ID_METHOD: Method? = try {
             AccessibilityRecord::class.java.getMethod("getSourceNodeId")
@@ -2664,6 +3834,15 @@ class TelemetryAccessibilityService : AccessibilityService() {
         }
         private const val LAUNCH_TRANSITION_DELAY_MS = 220L
         private const val CHROME_MENU_OPEN_DELAY_MS = 220L
+        private const val POPUP_SNAPSHOT_MAX_AGE_MS = 12_000L
+        private const val POPUP_OPEN_DELAY_MS = 220L
+        // Inconclusive popup evaluations retry at +120 ms and +300 ms
+        // (cumulative from the first evaluation), segment/generation-guarded.
+        private val POPUP_RETRY_DELAYS_MS = listOf(120L, 180L)
+        private const val EVENT_RECT_MAX_PER_WINDOW = 64
+        private const val EVENT_RECT_MAX_WINDOWS = 4
+        private const val EVENT_RECT_MAX_AGE_MS = 12_000L
+        private const val MAX_EVALUATED_POPUP_WINDOW_IDS = 16
         private const val CHROME_TOOLBAR_RECOVERY_MS = 8_000L
         private const val TAB_SETTLE_AFTER_WINDOW_MS = 150L
         private const val FOCUS_WINDOW_SETTLE_MS = 350L
