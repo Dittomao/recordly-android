@@ -57,7 +57,9 @@ cd recordly-upstream; .\node_modules\.bin\tsc --noEmit
 `NativeBridge.kt`, and byte-compares the generated bridge assets.
 
 `node dev/verify-cut-room-ui.mjs` checks the built Android renderer in Chrome
-at 360, 390 and 430 px, using fixture media. It covers Home, library switching
+at 360, 390 and 430 px, using fixture media. Run it with
+`--library-deletion` to check a protected recording and confirm a deleted
+project stays gone across Studio and Home. The full run covers Home, library switching
 and search, recording/import calls, project opening, playback, ruler and empty
 Zoom-lane scrubbing, split/undo, compatible clip merge, temporary markers,
 timeline magnification and navigation, manual focus drag, zoom and audio

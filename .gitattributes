@@ -2,3 +2,4 @@
 # byte-for-byte. Windows checkouts with core.autocrlf=true would otherwise
 # convert it to CRLF and every hunk would fail. -text keeps the blob as-is.
 patches/*.patch -text
+graphify-out/graph.json merge=graphify

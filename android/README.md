@@ -93,13 +93,17 @@ treating the API level as the gate.
   lifts, blurs and dissolves for 380 ms while the editor settles in behind it
   for 520 ms. Reduced motion changes tabs without travel. Home uses a neutral
   gray surface; recording starts from Home's New recording control, not the bar.
-  The header holds the Library navigation (•••), the account/sign-in control and
-  Settings — there is no Resume arrow on Android Home. A tips carousel above
-  the bar uses the vendored Bencho `ToastStack` (MIT, bencho.dev/licence): it
-  shows the newest tip first, fans out on hover/tap, and the next tip rises when
-  one is dismissed. Its design tokens resolve locally to the Home
-  ink/surface/rule/accent roles. Selection, rename, folders, share links and the
-  overflow actions are unchanged. Editor uses the upstream
+  The header holds Library navigation, the account control and Settings.
+  The Bencho Tips stack above the bottom bar (MIT, bencho.dev/licence)
+  expands on hover or tap. Tapping outside folds the stack and still allows
+  the tapped control to act. Dismissing an individual tip brings up the
+  next one. Project names and metadata use compact spacing, with a 44 px
+  options button beside them. The menu is 204 px wide on phones where it
+  fits, with 44 px rows. Home Filters use a date range selector and a
+  separate row for sort, selection and cleanup. On Android, ordinary
+  thumbnail focus keeps a still image, and thumbnail frames use a simple
+  inset edge without the SVG backdrop filter. This avoids starting a live
+  preview or painting a filtered layer during touch interaction. Editor uses the upstream
   preview and timeline, with labeled tracks and a bottom rail for Trim, Zoom,
   Look, Audio and Clips. The same capture, editing and export commands sit
   behind the new controls.
@@ -372,10 +376,15 @@ treating the API level as the gate.
   `loadProjectFile(path)` returns a project document, and trash can remove the
   source recordings a deleted project owned while keeping sources referenced by
   surviving projects or listed as protected.
-- Library cleanup: deletion review counts owned/preserved sources, duplicate
-  detection hashes file contents, and raw recordings can be deleted with their
-  sidecars. `chooseRecordingsDirectory` reports "canceled" because Android
-  recordings stay in app-private storage.
+- Library cleanup: deletion review counts owned and preserved sources, and
+  duplicate detection hashes file contents. Android checks saved projects and
+  the loaded Studio source before deleting a recording and its sidecars.
+  Recordings kept in use appear in an informational notice. Project deletion
+  waits for pending saves. If the deleted project is open in Studio, its edit
+  stays available there and can only be saved as a new project explicitly.
+  Studio autosave and returning Home cannot recreate it in the library.
+  `chooseRecordingsDirectory` reports "canceled" because Android recordings
+  stay in app-private storage.
 - Reconnecting a project whose recording is missing (`relinkProjectRecording`):
   SAF picker, metadata probe, edit-length validation, atomic path update, then
   the loaded project is returned to the editor.
