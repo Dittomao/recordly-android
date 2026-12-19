@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TapSwoop launcher icon ground (White, exactly as the source logo). See docs/branding/APP-ICON.md. -->
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>

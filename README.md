@@ -18,6 +18,7 @@ capture, tap telemetry, project storage, a loopback media server, and export.
 | `recordly-upstream/` | pinned upstream checkout (own git repo, not tracked here) |
 | `scripts/` | renderer/APK build and parity checks |
 | `dev/` | emulator verifiers and inspection tools |
+| `docs/branding/` | TapSwoop app logo ("The Swoop Orbit"): masters, Play icon, preview, rationale |
 | `patches/` | renderer changes as a patch against the pinned upstream commit |
 | `PORTING-PLAN.md` | full bridge inventory, decisions, and history |
 | `AGENTS.md` | handoff: fresh checkout, gates, rules, known limits |
