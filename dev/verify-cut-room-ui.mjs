@@ -15,19 +15,63 @@ const server = spawn(process.execPath, ["dev/serve.mjs", "--port", String(port),
 const testHost = `
 const api = window.electronAPI;
 api.setAppSetting("recordly.tapswoop.onboarding.v1.seen", true);
+// Native settings retain objects. The browser-only shim stringifies them.
+const sharesKey = "recordly.project-share-links.v1";
+let shareLinks = {};
+const getStatus = api.getAppSettingWithStatus;
+const setSetting = api.setAppSetting;
+api.getAppSettingWithStatus = (key) => key === sharesKey
+	? { success: true, found: true, value: shareLinks }
+	: getStatus(key);
+api.setAppSetting = (key, value) => {
+	if (key !== sharesKey) return setSetting(key, value);
+	shareLinks = value;
+	return true;
+};
 const now = Date.now();
 const media = location.origin + "/fixtures/filmstrip.mp4";
 const raw = { name: "Clock tutorial.mp4", path: "/recordings/Clock tutorial.mp4", url: media, bytes: 47000, createdAt: now };
 window.__recordlyHost = { setHomeAtRoot: (root) => { window.__cutRoomTest.homeRoot = root; } };
 const projects = ["Metro walkthrough", "Settings guide"].map((name, i) => ({
-	name, path: "/projects/" + name + ".recordly", createdAt: now - i, updatedAt: now - i,
+	name, path: "/projects/" + name + ".recordly", createdAt: now - i * 10 * 86400000, updatedAt: now - i * 10 * 86400000,
 	thumbnailPath: location.origin + "/fixtures/recording-thumbnail.jpg",
 	isCurrent: false, isInProjectsDirectory: true,
 }));
 window.__cutRoomTest = { record: 0, picker: 0, open: 0 };
 api.getCurrentVideoPath = async () => ({ success: true, path: null });
 api.listProjectFiles = async () => ({ success: true, entries: projects });
+const summaryVideo = media + "?project-summary";
+api.getProjectPreview = async () => ({ success: true, value: {
+	videoUrl: summaryVideo, project: { version: 2, videoPath: media, editor: {} },
+} });
+const probeVideo = api.probeNativeVideoMetadata;
+api.probeNativeVideoMetadata = (path, ...args) => path === summaryVideo
+	? Promise.resolve({ success: true, metadata: { width: 872, height: 1920, frameRate: 60, hasAudio: false } })
+	: probeVideo(path, ...args);
 api.listRecordings = async () => ({ success: true, value: [raw] });
+api.trashRecordingSources = async () => ({ success: true, value: {
+	deleted: [], errors: ["Kept Clock tutorial.mp4: a saved project uses it. Delete the project first if you no longer need it."],
+} });
+api.reviewProjectDeletion = async () => ({ success: true, sourceCount: 1, preservedSourceCount: 1 });
+api.trashProjectFiles = async (paths) => {
+	const deleted = projects.filter((entry) => paths.includes(entry.path));
+	for (const entry of deleted) projects.splice(projects.indexOf(entry), 1);
+	window.__cutRoomTest.deletedProject = deleted[0]?.path;
+	return { success: true, deleted: deleted.map((entry) => entry.path), errors: [], sourcesKept: [raw.path] };
+};
+const saveProjectFile = api.saveProjectFile;
+api.saveProjectFile = async (...args) => {
+	const path = args[2];
+	const entry = projects.find((project) => project.path === path);
+	return entry
+		? { success: true, path, name: entry.name, updatedAt: entry.updatedAt }
+		: saveProjectFile(...args);
+};
+const createProjectFile = api.createProjectFile;
+api.createProjectFile = async (...args) => {
+	if (window.__cutRoomTest.deletedProject) window.__cutRoomTest.recreatedProject = true;
+	return createProjectFile(...args);
+};
 api.showRecordingHud = async () => { window.__cutRoomTest.record++; return { success: true }; };
 api.getAccessibilityPermissionStatus = async () => ({ success: true, trusted: true, enabled: true, connected: true, prompted: false });
 api.openAudioFilePicker = async () => ({ success: true, path: media });
@@ -46,6 +90,70 @@ async function withinViewport(page, locator, label) {
 	const viewport = page.viewportSize();
 	assert(rect && rect.x >= 0 && rect.x + rect.width <= viewport.width + 1 && rect.y >= 0 &&
 		rect.y + rect.height <= viewport.height + 1, `${label} exceeds the viewport: ${JSON.stringify(rect)}`);
+}
+
+async function verifyHomeControls(page, home, back, width) {
+	const library = home.getByRole("button", { name: "Library navigation", exact: true });
+	const drawer = page.getByRole("dialog", { name: "Library navigation", exact: true });
+	const toggleFilters = async () => {
+		await library.tap();
+		await drawer.getByRole("button", { name: "Filters", exact: true }).tap();
+		await drawer.waitFor({ state: "detached" });
+	};
+	await toggleFilters();
+	const filters = home.locator(".cut-filters-card");
+	const period = (name) => filters.getByRole("button", { name, exact: true });
+	const olderProject = home.getByText("Settings guide", { exact: true });
+	await period("Last 7 days").tap();
+	assert.equal(await period("Last 7 days").getAttribute("aria-pressed"), "true");
+	await olderProject.waitFor({ state: "hidden" });
+	await period("Last 30 days").tap();
+	await olderProject.waitFor();
+	await period("All").tap();
+
+	const sort = filters.locator(".cut-sort-trigger");
+	await sort.tap();
+	const sortMenu = page.getByRole("menu");
+	await sortMenu.getByRole("menuitemradio", { name: "Name", exact: true }).tap();
+	await sortMenu.waitFor({ state: "hidden" });
+	assert.match(await sort.textContent(), /Name/);
+	const direction = filters.locator(".cut-sort-direction");
+	const previousDirection = await direction.getAttribute("data-sort-direction");
+	await direction.tap();
+	assert.notEqual(await direction.getAttribute("data-sort-direction"), previousDirection);
+	await direction.tap();
+	await sort.tap();
+	await sortMenu.getByRole("menuitemradio", { name: "Last edited", exact: true }).tap();
+	await sortMenu.waitFor({ state: "hidden" });
+
+	const options = home.getByRole("button", { name: "Options for Metro walkthrough", exact: true });
+	const compact = page.locator(".cut-card-menu-compact");
+	for (const colorScheme of ["light", "dark"]) {
+		await page.emulateMedia({ colorScheme });
+		await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, colorScheme);
+		await withinViewport(page, filters, "Filters");
+		assert((await filters.boundingBox()).height <= 102, "Filters should fit in two compact rows");
+		for (const button of await filters.getByRole("button").all()) {
+			await withinViewport(page, button, "Filter control");
+			assert((await button.boundingBox()).height >= 44, "Filter controls need a full-height target");
+		}
+		await page.screenshot({ path: join(out, `filters-${colorScheme}-${width}.png`), animations: "disabled" });
+		await options.tap();
+		await compact.getByRole("menuitem", { name: "Delete project", exact: true }).waitFor();
+		await withinViewport(page, compact, "Compact project menu");
+		const box = await compact.boundingBox();
+		assert(box.width <= 206, `Project menu should be compact (got ${box.width}px)`);
+		assert(box.height <= 240, `Project menu should have compact spacing (got ${box.height}px)`);
+		for (const item of await compact.getByRole("menuitem").all()) {
+			assert((await item.boundingBox()).height >= 44, "Project menu items need a full-height target");
+		}
+		await page.screenshot({ path: join(out, `project-menu-${colorScheme}-${width}.png`), animations: "disabled" });
+		assert(await back(), "Android Back must close the compact project menu");
+		await compact.waitFor({ state: "hidden" });
+	}
+	await page.emulateMedia({ colorScheme: "light" });
+	await toggleFilters();
+	await filters.waitFor({ state: "hidden" });
 }
 
 async function dragTouch(cdp, x, y, endX, endY = y) {
@@ -215,7 +323,9 @@ try {
 	const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || "chrome" });
 	try {
 		const regressions = [];
-		for (const [width, height] of [[360, 720], [390, 790], [430, 850]]) {
+		const deletionOnly = process.argv.includes("--library-deletion");
+		const viewports = deletionOnly ? [[390, 790]] : [[360, 720], [390, 790], [430, 850]];
+		for (const [width, height] of viewports) {
 			const page = await browser.newPage({
 				viewport: { width, height }, hasTouch: true, isMobile: true, reducedMotion: "no-preference",
 			});
@@ -247,10 +357,46 @@ try {
 			await home.getByText("Metro walkthrough", { exact: true }).waitFor();
 			await page.waitForFunction(() => window.__cutRoomTest.homeRoot === true);
 			await home.locator(".cut-project-row img").first().waitFor();
+			const projectRow = home.locator(".cut-project-row").filter({ hasText: "Metro walkthrough" });
+			await projectRow.locator(".cut-row-meta").filter({ hasText: /60 fps/ }).waitFor();
+			assert((await projectRow.boundingBox()).height <= 78, "Project rows should stay compact with metadata");
+			const options = await projectRow.locator(".cut-row-options").boundingBox();
+			assert(options.width >= 44 && options.height >= 44, "Project options need a 44 px touch target");
+
+			const tips = home.locator(".tst");
+			const frontTip = tips.locator("[data-front] .tst-text");
+			const openTips = async () => {
+				await frontTip.tap();
+				await page.waitForFunction(() => document.querySelector(".tst")?.hasAttribute("data-open"));
+			};
+			const waitForCollapsedTips = () =>
+				page.waitForFunction(() => !document.querySelector(".tst")?.hasAttribute("data-open"));
+			const nav = await home.locator(".cut-home-nav").boundingBox();
+			for (const x of [4, width - 4]) {
+				await openTips();
+				await page.touchscreen.tap(x, nav.y + nav.height / 2);
+				await waitForCollapsedTips();
+			}
+			await openTips();
+			await home.getByRole("heading", { name: "Project library" }).tap();
+			await waitForCollapsedTips();
+			await openTips();
+			assert(await back(), "Android Back should dismiss expanded Tips");
+			await waitForCollapsedTips();
+			// Touch focus on a thumbnail should keep the static frame.
+			await projectRow.locator(".project-preview-glass").focus();
+			assert.equal(await projectRow.locator(".project-preview-glass-lens").evaluate((lens) =>
+				getComputedStyle(lens).backdropFilter), "none");
+			// Wait past the hover-preview dwell while the thumbnail stays focused.
+			await page.waitForTimeout(350);
+			assert.equal(await page.locator("[data-project-hover-preview]").count(), 0);
+			await verifyHomeControls(page, home, back, width);
 			// Home keeps search in the Library navigation sheet so the tab strip,
 			// rows and bottom bar stay identical to the approved layout. Opening
-			// it must expose the same searchbox.
+			// it must expose the same searchbox, even when Tips are expanded.
+			await openTips();
 			await home.getByRole("button", { name: "Library navigation", exact: true }).tap();
+			await waitForCollapsedTips();
 			const searchDrawer = page.getByRole("dialog", { name: "Library navigation", exact: true });
 			await searchDrawer.getByRole("button", { name: "Search library", exact: true }).tap();
 			await searchDrawer.waitFor({ state: "detached" });
@@ -288,6 +434,17 @@ try {
 			await search.fill("");
 			await home.getByRole("button", { name: "Recordings", exact: true }).tap();
 			await home.getByText("Clock tutorial.mp4", { exact: true }).waitFor();
+			if (width === 390) {
+				await home.getByRole("button", { name: "Options for Clock tutorial.mp4" }).tap();
+				await page.getByRole("menuitem", { name: "Delete…", exact: true }).tap();
+				const review = page.getByRole("dialog", { name: "Review deletion" });
+				await review.getByText(/Recordings used by a project or open in Studio are kept/).waitFor();
+				await review.getByRole("button", { name: "Delete permanently" }).tap();
+				await review.waitFor({ state: "hidden" });
+				await page.getByText("Recordings still in use", { exact: true }).waitFor();
+				assert.equal(await page.getByText("Could not delete recording.", { exact: true }).count(), 0);
+				await home.getByText("Clock tutorial.mp4", { exact: true }).waitFor();
+			}
 			await home.getByRole("button", { name: "Projects", exact: true }).tap();
 			await home.getByText("Metro walkthrough", { exact: true }).waitFor();
 			await page.waitForTimeout(260); // let the section entry fade finish
@@ -347,6 +504,33 @@ try {
 				await home.getByRole("button", { name: "Open Metro walkthrough", exact: true }).tap();
 				await home.waitFor({ state: "hidden" });
 				assert.equal(await page.evaluate(() => window.__cutRoomTest.open), 1);
+				const editorHome = page.locator(".cut-editor .editor-header").getByRole("button", { name: "Home", exact: true });
+				await editorHome.tap();
+				await home.getByText("Metro walkthrough", { exact: true }).waitFor();
+				await options.tap();
+				await menu.getByRole("menuitem", { name: "Delete project", exact: true }).tap();
+				const review = page.getByRole("dialog", { name: "Review deletion" });
+				await review.getByRole("button", { name: "Delete permanently" }).tap();
+				await review.waitFor({ state: "hidden" }).catch(async (error) => {
+					const details = await page.evaluate(() => ({
+						deletedProject: window.__cutRoomTest.deletedProject,
+						dialog: document.querySelector(".cut-confirm-dialog")?.innerText,
+					}));
+					throw new Error(JSON.stringify(details), { cause: error });
+				});
+				await home.getByText("Metro walkthrough", { exact: true }).waitFor({ state: "hidden" });
+				await home.getByRole("button", { name: "Studio", exact: true }).tap();
+				await home.waitFor({ state: "hidden" });
+				await editorHome.tap();
+				await home.getByText("Settings guide", { exact: true }).waitFor();
+				assert.equal(await home.getByText("Metro walkthrough", { exact: true }).count(), 0);
+				assert.equal(await page.evaluate(() => Boolean(window.__cutRoomTest.recreatedProject)), false);
+				console.log("Deletion: protected recording stays, deleted project stays gone across Studio and Home");
+				if (deletionOnly) {
+					assert.deepEqual(errors, [], "Library deletion must finish without page errors");
+					await page.close();
+					continue;
+				}
 				await page.reload();
 				await home.getByRole("heading", { name: "Project library" }).waitFor();
 			}
@@ -363,7 +547,8 @@ try {
 				});
 			});
 			await record.tap();
-			await page.waitForFunction(() => window.__cutRoomTest.record === 1);
+			await page.waitForFunction(() =>
+				window.__cutRoomTest.record === 1 && Boolean(window.__cutRoomTest.reveal));
 			assert.deepEqual(await page.evaluate(() => window.__cutRoomTest.reveal), importBefore);
 			assert.deepEqual(await importButton.boundingBox(), importBefore);
 			await importButton.tap();

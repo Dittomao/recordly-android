@@ -35,6 +35,13 @@ The Android build runs the upstream Recordly renderer from
 - Camera preview preference and native sync, scrollable recorder options above
   the action row, and webcam drag, resize and pinch previews
 - Android-only app display name, without changing desktop releases
+- TapSwoop app mark (`public/app-icons/recordly-mark.svg`, favicon
+  `public/app-icons/recordly-32.png`): the monochrome Swoop Orbit silhouette
+  (tap dot, two ripple arcs and an orbital swoosh) replaces the upstream
+  scalloped mark, matching the Android launcher icon (Ink on White). In-app
+  the mark's background is removed and it follows the theme via
+  `currentColor` (ink in light mode, white in dark mode)
+  (see `docs/branding/APP-ICON.md`)
 - Live Tap focus connection state in Home, the floating recorder, onboarding
   and Settings (reports `enabled`/`connected`, with one-tap Fix/Turn on)
 - touch auto-zoom scheduling, consistent 1.5× framing, 2000 ms / 250 ms
